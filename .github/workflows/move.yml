@@ -1,0 +1,30 @@
+# Installs virtax on a GitHub runner and moves a running container into it. Started by hand only.
+name: move
+on: { workflow_dispatch: {} }
+permissions: { contents: read }
+jobs:
+  first-move:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: room on the disk
+        run: |
+          df -h / | tail -1; lscpu | grep '^Model name'; nproc; free -h | sed -n 2p; uname -r
+          for d in /usr/local/lib/android /usr/share/dotnet /usr/share/swift /opt/hostedtoolcache/CodeQL /usr/local/.ghcup /opt/microsoft /opt/google; do sudo rm -rf $d & done; wait
+          df -h / | tail -1
+      - name: virtax, patched CRIU and the test's tools, side by side
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends openssh-server jq criu python3-pycriu >/dev/null
+          (docker build -q -o criu/out criu > criu.log 2>&1 && docker pull -q python:3.13-alpine; echo "criu build: $?") &
+          bash test/virtax-up.sh; wait; ls -l criu/out
+      - name: move
+        timeout-minutes: 5
+        run: sudo bash test/first-move.sh ~/virtax/virtax.env
+      - name: why
+        if: failure() || cancelled()
+        timeout-minutes: 2
+        run: |
+          set +e; df -h /; sudo journalctl -u virtax-storage --no-pager | grep -iE 'short|room|wait' | tail -5; . ~/virtax/virtax.env; sudo tail -3 /tmp/move/client.log; sudo criu check | tail -5; ip -br a; docker version --format '{{.Server.Version}}'
+          M=$(vx machine list --json | jq -r '.machines[0].id'); vx machine exec "$M" --no-terminal -- nsenter -t 1 -m sh -c 'tail -5 /root/move/runc.log; grep -aE "Error|Warn" /root/move/work/restore.log | tail -20; ip -br a; ip -n ctr -br a; mount | grep cgroup'
+          sudo grep -aE 'Error|Warn' /root/move/img/dump.log | tail; sudo journalctl -u 'virtax-*' -n 15 --no-pager

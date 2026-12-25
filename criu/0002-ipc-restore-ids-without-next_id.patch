@@ -1,0 +1,155 @@
+diff --git a/criu/ipc_ns.c b/criu/ipc_ns.c
+index 7e95be8..c9518d4 100644
+--- a/criu/ipc_ns.c
++++ b/criu/ipc_ns.c
+@@ -571,11 +571,28 @@ out:
+ 	return ret;
+ }
+ 
++/*
++ * Without CONFIG_CHECKPOINT_RESTORE there is no kernel/{shm,sem,msg}_next_id to ask
++ * for an id with. The kernel then gives ids out in rising order, from 0 in a new
++ * IPC namespace, so an object can be made and removed until the id is the one wanted.
++ */
++#define IPC_ID_TRIES (1 << 20)
++
++static int ipc_id_again(const char *what, int id, int want, int *tries)
++{
++	if (id == want)
++		return 0;
++	if (id < want && ++*tries < IPC_ID_TRIES)
++		return 1;
++	pr_err("Failed to restore %s id (%d instead of %d)\n", what, id, want);
++	return -EFAULT;
++}
++
+ static int prepare_ipc_sem_desc(struct cr_img *img, const IpcSemEntry *sem)
+ {
+-	int ret, id;
++	int ret, id, tries = 0;
+ 	struct sysctl_req req[] = {
+-		{ "kernel/sem_next_id", &sem->desc->id, CTL_U32, CTL_FLAGS_IPC_EACCES_SKIP },
++		{ "kernel/sem_next_id", &sem->desc->id, CTL_U32, CTL_FLAGS_IPC_EACCES_SKIP | CTL_FLAGS_OPTIONAL },
+ 	};
+ 	struct semid_ds semid;
+ 
+@@ -585,16 +602,23 @@ static int prepare_ipc_sem_desc(struct cr_img *img, const IpcSemEntry *sem)
+ 		return ret;
+ 	}
+ 
+-	id = semget(sem->desc->key, sem->nsems, sem->desc->mode | IPC_CREAT | IPC_EXCL);
+-	if (id == -1) {
+-		pr_perror("Failed to create sem set");
+-		return -errno;
+-	}
++	for (;;) {
++		id = semget(sem->desc->key, sem->nsems, sem->desc->mode | IPC_CREAT | IPC_EXCL);
++		if (id == -1) {
++			pr_perror("Failed to create sem set");
++			return -errno;
++		}
+ 
+-	if (id != sem->desc->id) {
+-		pr_err("Failed to restore sem id (%d instead of %d)\n", id, sem->desc->id);
+-		return -EFAULT;
++		ret = ipc_id_again("sem", id, sem->desc->id, &tries);
++		if (ret <= 0)
++			break;
++		if (semctl(id, 0, IPC_RMID) == -1) {
++			pr_perror("Failed to remove a spare sem");
++			return -errno;
++		}
+ 	}
++	if (ret < 0)
++		return ret;
+ 
+ 	ret = semctl(id, sem->nsems, IPC_STAT, &semid);
+ 	if (ret == -1) {
+@@ -706,9 +730,9 @@ static int prepare_ipc_msg_queue_messages(struct cr_img *img, const IpcMsgEntry
+ 
+ static int prepare_ipc_msg_queue(struct cr_img *img, const IpcMsgEntry *msq)
+ {
+-	int ret, id;
++	int ret, id, tries = 0;
+ 	struct sysctl_req req[] = {
+-		{ "kernel/msg_next_id", &msq->desc->id, CTL_U32, CTL_FLAGS_IPC_EACCES_SKIP },
++		{ "kernel/msg_next_id", &msq->desc->id, CTL_U32, CTL_FLAGS_IPC_EACCES_SKIP | CTL_FLAGS_OPTIONAL },
+ 	};
+ 	struct msqid_ds msqid;
+ 
+@@ -718,16 +742,23 @@ static int prepare_ipc_msg_queue(struct cr_img *img, const IpcMsgEntry *msq)
+ 		return ret;
+ 	}
+ 
+-	id = msgget(msq->desc->key, msq->desc->mode | IPC_CREAT | IPC_EXCL);
+-	if (id == -1) {
+-		pr_perror("Failed to create msg set");
+-		return -errno;
+-	}
++	for (;;) {
++		id = msgget(msq->desc->key, msq->desc->mode | IPC_CREAT | IPC_EXCL);
++		if (id == -1) {
++			pr_perror("Failed to create msg set");
++			return -errno;
++		}
+ 
+-	if (id != msq->desc->id) {
+-		pr_err("Failed to restore msg id (%d instead of %d)\n", id, msq->desc->id);
+-		return -EFAULT;
++		ret = ipc_id_again("msg", id, msq->desc->id, &tries);
++		if (ret <= 0)
++			break;
++		if (msgctl(id, IPC_RMID, NULL) == -1) {
++			pr_perror("Failed to remove a spare msg");
++			return -errno;
++		}
+ 	}
++	if (ret < 0)
++		return ret;
+ 
+ 	ret = msgctl(id, IPC_STAT, &msqid);
+ 	if (ret == -1) {
+@@ -844,9 +875,9 @@ static int prepare_ipc_shm_pages(struct cr_img *img, const IpcShmEntry *shm)
+ 
+ static int prepare_ipc_shm_seg(struct cr_img *img, const IpcShmEntry *shm)
+ {
+-	int ret, id, hugetlb_flag = 0;
++	int ret, id, tries = 0, hugetlb_flag = 0;
+ 	struct sysctl_req req[] = {
+-		{ "kernel/shm_next_id", &shm->desc->id, CTL_U32, CTL_FLAGS_IPC_EACCES_SKIP },
++		{ "kernel/shm_next_id", &shm->desc->id, CTL_U32, CTL_FLAGS_IPC_EACCES_SKIP | CTL_FLAGS_OPTIONAL },
+ 	};
+ 	struct shmid_ds shmid;
+ 
+@@ -862,16 +893,23 @@ static int prepare_ipc_shm_seg(struct cr_img *img, const IpcShmEntry *shm)
+ 	if (shm->has_hugetlb_flag)
+ 		hugetlb_flag = shm->hugetlb_flag;
+ 
+-	id = shmget(shm->desc->key, shm->size, hugetlb_flag | shm->desc->mode | IPC_CREAT | IPC_EXCL);
+-	if (id == -1) {
+-		pr_perror("Failed to create shm set");
+-		return -errno;
+-	}
++	for (;;) {
++		id = shmget(shm->desc->key, shm->size, hugetlb_flag | shm->desc->mode | IPC_CREAT | IPC_EXCL);
++		if (id == -1) {
++			pr_perror("Failed to create shm set");
++			return -errno;
++		}
+ 
+-	if (id != shm->desc->id) {
+-		pr_err("Failed to restore shm id (%d instead of %d)\n", id, shm->desc->id);
+-		return -EFAULT;
++		ret = ipc_id_again("shm", id, shm->desc->id, &tries);
++		if (ret <= 0)
++			break;
++		if (shmctl(id, IPC_RMID, NULL) == -1) {
++			pr_perror("Failed to remove a spare shm");
++			return -errno;
++		}
+ 	}
++	if (ret < 0)
++		return ret;
+ 
+ 	ret = shmctl(id, IPC_STAT, &shmid);
+ 	if (ret == -1) {

@@ -1,0 +1,51 @@
+diff --git a/criu/pie/restorer.c b/criu/pie/restorer.c
+index c6c9e2e..341a064 100644
+--- a/criu/pie/restorer.c
++++ b/criu/pie/restorer.c
+@@ -872,6 +872,23 @@ core_restore_end:
+ 	return -1;
+ }
+ 
++/*
++ * PR_SET_MM checks every start/end pair on every call, so no pair may be out
++ * of order between two calls: move the start out of the way, set the end, then
++ * set the start.
++ */
++#define MM_LOWEST_ADDR 0x10000UL
++
++static long set_mm_pair(int start_opt, unsigned long start, int end_opt, unsigned long end)
++{
++	long ret;
++
++	ret = sys_prctl_safe(PR_SET_MM, start_opt, MM_LOWEST_ADDR, 0);
++	ret |= sys_prctl_safe(PR_SET_MM, end_opt, end, 0);
++	ret |= sys_prctl_safe(PR_SET_MM, start_opt, start, 0);
++	return ret;
++}
++
+ static long restore_self_exe_late(struct task_restore_args *args)
+ {
+ 	int fd = args->fd_exe_link, ret;
+@@ -2581,17 +2598,12 @@ __visible long __export_restore_task(struct task_restore_args *args)
+ 		pr_debug("  .exe_fd = %" PRIu32 "\n", prctl_map.exe_fd);
+ 	}
+ 	if (ret == -EINVAL) {
+-		ret = sys_prctl_safe(PR_SET_MM, PR_SET_MM_START_CODE, (long)args->mm.mm_start_code, 0);
+-		ret |= sys_prctl_safe(PR_SET_MM, PR_SET_MM_END_CODE, (long)args->mm.mm_end_code, 0);
+-		ret |= sys_prctl_safe(PR_SET_MM, PR_SET_MM_START_DATA, (long)args->mm.mm_start_data, 0);
+-		ret |= sys_prctl_safe(PR_SET_MM, PR_SET_MM_END_DATA, (long)args->mm.mm_end_data, 0);
++		ret = set_mm_pair(PR_SET_MM_START_CODE, args->mm.mm_start_code, PR_SET_MM_END_CODE, args->mm.mm_end_code);
++		ret |= set_mm_pair(PR_SET_MM_START_DATA, args->mm.mm_start_data, PR_SET_MM_END_DATA, args->mm.mm_end_data);
++		ret |= set_mm_pair(PR_SET_MM_START_BRK, args->mm.mm_start_brk, PR_SET_MM_BRK, args->mm.mm_brk);
++		ret |= set_mm_pair(PR_SET_MM_ARG_START, args->mm.mm_arg_start, PR_SET_MM_ARG_END, args->mm.mm_arg_end);
++		ret |= set_mm_pair(PR_SET_MM_ENV_START, args->mm.mm_env_start, PR_SET_MM_ENV_END, args->mm.mm_env_end);
+ 		ret |= sys_prctl_safe(PR_SET_MM, PR_SET_MM_START_STACK, (long)args->mm.mm_start_stack, 0);
+-		ret |= sys_prctl_safe(PR_SET_MM, PR_SET_MM_START_BRK, (long)args->mm.mm_start_brk, 0);
+-		ret |= sys_prctl_safe(PR_SET_MM, PR_SET_MM_BRK, (long)args->mm.mm_brk, 0);
+-		ret |= sys_prctl_safe(PR_SET_MM, PR_SET_MM_ARG_START, (long)args->mm.mm_arg_start, 0);
+-		ret |= sys_prctl_safe(PR_SET_MM, PR_SET_MM_ARG_END, (long)args->mm.mm_arg_end, 0);
+-		ret |= sys_prctl_safe(PR_SET_MM, PR_SET_MM_ENV_START, (long)args->mm.mm_env_start, 0);
+-		ret |= sys_prctl_safe(PR_SET_MM, PR_SET_MM_ENV_END, (long)args->mm.mm_env_end, 0);
+ 		ret |= sys_prctl_safe(PR_SET_MM, PR_SET_MM_AUXV, (long)args->mm_saved_auxv, args->mm_saved_auxv_size);
+ 
+ 		/*
