@@ -5,7 +5,9 @@ set -euo pipefail
 version=${VIRTAX_VERSION:-0.1.21}; base=https://storage.googleapis.com/virtax-releases; dir=${VIRTAX_DIR:-$HOME/virtax}
 pool=${POOL:-12}   # GiB
 # virtax keeps 20 GiB of the disk free for itself. Below that a machine hangs at its first write, without a reason.
-free=$(df -BG --output=avail / | tail -1 | tr -dc 0-9); [ "$free" -ge $((pool + 22)) ] || { echo "needs $((pool + 22)) GiB free on /, has $free"; exit 1; }
+room() { [ "$(df -BG --output=avail / | tail -1 | tr -dc 0-9)" -ge $((pool + 22)) ]; }
+for _ in $(seq "${WAIT:-0}"); do room && break; sleep 1; done
+room || { echo "needs $((pool + 22)) GiB free on /"; df -h /; exit 1; }
 mkdir -p "$dir" ~/.ssh ~/.local/bin; cd "$dir"
 for f in virtax-install-linux-x86_64 vx-linux-x86_64.tar.gz SHA256SUMS; do curl -fsSLO --retry 3 "$base/releases/$version/$f" & done; wait
 grep -E ' \*?(virtax-install-linux-x86_64|vx-linux-x86_64\.tar\.gz)$' SHA256SUMS | sha256sum -c --quiet
