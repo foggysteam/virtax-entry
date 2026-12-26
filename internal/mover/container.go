@@ -220,7 +220,7 @@ func sharesFiles(ctx context.Context, i *inspected) error {
 	for n, a := range i.Mounts {
 		for _, b := range i.Mounts[:n] {
 			if a.Source != "" && b.Source != "" && (a.RW || b.RW) && overlap(a.Source, b.Source) {
-				return fmt.Errorf("%s and %s are the same files, and after the move each would be a copy of its own. If that is right, say -copy-shared", b.Destination, a.Destination)
+				return fmt.Errorf("%s and %s are the same files, and after the move each would be a copy of its own. If that is right, say --copy-shared", b.Destination, a.Destination)
 			}
 		}
 	}
@@ -236,7 +236,7 @@ func sharesFiles(ctx context.Context, i *inspected) error {
 		for _, theirs := range o.Mounts {
 			for _, ours := range i.Mounts {
 				if o.ID != i.ID && ours.Source != "" && theirs.Source != "" && (ours.RW || theirs.RW) && overlap(ours.Source, theirs.Source) {
-					return fmt.Errorf("it shares %s with the container %s, and after the move each would have its own copy. If that is right, say -copy-shared", ours.Destination, strings.TrimPrefix(strings.Join(o.Names, " "), "/"))
+					return fmt.Errorf("it shares %s with the container %s, and after the move each would have its own copy. If that is right, say --copy-shared", ours.Destination, strings.TrimPrefix(strings.Join(o.Names, " "), "/"))
 				}
 			}
 		}
