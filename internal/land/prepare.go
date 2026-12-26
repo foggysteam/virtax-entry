@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -41,6 +42,7 @@ func (a *agent) prepare(ctx context.Context, p wire.Prepare) error {
 	if err := mounts(p); err != nil {
 		return err
 	}
+	steadily(true)
 	s := &state{Prepare: p}
 	spec, masked, sysctls, err := bundle(p)
 	if err != nil {
@@ -65,6 +67,19 @@ func (a *agent) prepare(ctx context.Context, p wire.Prepare) error {
 		return err
 	}
 	return a.save()
+}
+
+// steadily makes this kernel write the files to the disk as they come. It would collect them and write them all at once, and
+// the container, which may be on the same disk, would have to wait for that.
+func steadily(yes bool) {
+	const dirty = "/proc/sys/vm/dirty_"
+	if yes {
+		os.WriteFile(dirty+"background_bytes", []byte(strconv.Itoa(8<<20)), 0)
+		os.WriteFile(dirty+"bytes", []byte(strconv.Itoa(32<<20)), 0)
+	} else { // the kernel's own values
+		os.WriteFile(dirty+"background_ratio", []byte("10"), 0)
+		os.WriteFile(dirty+"ratio", []byte("20"), 0)
+	}
 }
 
 // mounts makes the places that the container's volumes come from.
@@ -262,6 +277,7 @@ func (a *agent) release(ctx context.Context, args wire.Which) error {
 		go func() {
 			time.Sleep(time.Second)
 			asks(context.Background(), nets, "3", "1000") // as it is everywhere
+			steadily(false)
 		}()
 		go func() {
 			// What the restore did not need after all is taken again, before the host fetches it all at once.

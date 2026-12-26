@@ -36,6 +36,7 @@ type inode struct{ dev, ino uint64 }
 type Sender struct {
 	Trees []string // a directory each, or a single file
 	Skip  func(path string) bool
+	Pace  func(bytes int) // called after so much was read. It returns when the copy may go on
 
 	known []map[string]*known
 	seed  maphash.Seed
@@ -213,6 +214,9 @@ func (p *pass) file(full string, e entry, now, before *known) error {
 		n, err := io.ReadFull(f, p.buf)
 		if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
 			return fmt.Errorf("%s: %w", full, err)
+		}
+		if p.Pace != nil {
+			p.Pace(n)
 		}
 		start := -1 // the first of a run of blocks to send together
 		flush := func(end int) error {

@@ -30,6 +30,7 @@ type Options struct {
 	HeldAtMost time.Duration
 	CopyShared bool // take along files that another running container uses too
 	NoPrecopy  bool
+	FullSpeed  bool // copy files as fast as they go, however slow the container's disk gets
 	Rehearse   bool
 	Say        func(format string, args ...any)
 }
@@ -188,6 +189,12 @@ func (m *move) run(ctx context.Context) error {
 		}
 		warmed <- m.agent.Call(ctx, "warm", wire.Warm{Bytes: m.needs() + 64<<20, Leave: c.Memory + 128<<20}, nil)
 	}()
+	if !m.FullSpeed {
+		if p := newPace(c.dir()); p != nil {
+			defer p.probe.Close()
+			m.files.Pace = p.wait
+		}
+	}
 	err = m.step("files", func() error {
 		if err := m.sendFiles(ctx); err != nil {
 			return err
@@ -212,6 +219,7 @@ func (m *move) run(ctx context.Context) error {
 			return err
 		}
 	}
+	m.files.Pace = nil // what is left is little, and soon the container stands still for it
 	if err = m.step("sync", func() error {
 		if err := m.agent.Call(ctx, "sync", struct{}{}, nil); err != nil {
 			return err
