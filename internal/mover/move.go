@@ -67,6 +67,7 @@ type move struct {
 	agent  wire.Client
 	files  *mirror.Sender
 	mapped map[string]bool
+	still  bool // the container stands still, or soon will
 	r      Result
 }
 
@@ -247,6 +248,7 @@ func (m *move) run(ctx context.Context) error {
 	if err = m.step("hold", func() error { return c.holdNew(limited) }); err != nil {
 		return err
 	}
+	m.still = true
 	began := time.Now()
 	for try := 1; ; try++ {
 		began = time.Now()
@@ -377,7 +379,23 @@ func size(bytes int64) string {
 
 // stream sends a pass of files over a connection of its own and waits until the machine has all of it.
 func (m *move) stream(ctx context.Context, what wire.Files, send func(io.Writer) error) error {
-	conn, err := m.agent.Stream(ctx, "files", what)
+	agent := m.agent
+	if !m.still {
+		// While the program runs, a slow disk over there may take its time. So whether the machine lives has to be asked.
+		agent.Patient = true
+		watched, dead := context.WithCancelCause(ctx)
+		defer dead(nil)
+		ctx = watched
+		go func() {
+			for watched.Err() == nil {
+				if err := m.agent.Call(watched, "status", struct{}{}, nil); err != nil {
+					dead(err)
+				}
+				time.Sleep(time.Second)
+			}
+		}()
+	}
+	conn, err := agent.Stream(ctx, "files", what)
 	if err != nil {
 		return err
 	}

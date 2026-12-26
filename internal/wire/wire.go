@@ -159,6 +159,7 @@ type Status struct {
 type Client struct {
 	Address string // host:port
 	Token   string
+	Patient bool // wait for as long as the machine takes no data, which it also does when its disk is slow
 }
 
 // A machine that died answers nothing. This bounds how long the mover waits before it knows.
@@ -168,11 +169,13 @@ func (c Client) dial(ctx context.Context) (*net.TCPConn, error) {
 	d := net.Dialer{
 		Timeout:         silence,
 		KeepAliveConfig: net.KeepAliveConfig{Enable: true, Idle: time.Second, Interval: time.Second, Count: 3},
-		Control: func(_, _ string, raw syscall.RawConn) error {
+	}
+	if !c.Patient {
+		d.Control = func(_, _ string, raw syscall.RawConn) error {
 			return raw.Control(func(fd uintptr) {
 				unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_USER_TIMEOUT, int(silence.Milliseconds()))
 			})
-		},
+		}
 	}
 	conn, err := d.DialContext(ctx, "tcp", c.Address)
 	if err != nil {

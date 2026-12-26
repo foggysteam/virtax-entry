@@ -118,8 +118,9 @@ func (m *move) landingDisk(ctx context.Context, network string) (string, error) 
 	if err := vx(ctx, &builder, "machine", "create", disk.ID, "--name", name+"-builder", "--cpus", "2", "--memory", "1G", "--net", "eth0="+network, "--wait", "--", "sleep", "infinity"); err != nil {
 		return "", err
 	}
-	install := "export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq --no-install-recommends " + packages +
-		" && apt-get clean && rm -rf /var/lib/apt/lists/* && mkdir -p /var/lib/transplant && chmod 700 /var/lib/transplant"
+	// Its writes need not reach the disk one by one, because until the machine has stopped nobody uses it. Others wait less then.
+	install := "export DEBIAN_FRONTEND=noninteractive; echo force-unsafe-io > /etc/dpkg/dpkg.cfg.d/fast; apt-get update -qq && apt-get install -y -qq --no-install-recommends " + packages +
+		" && apt-get clean && rm -rf /var/lib/apt/lists/* /etc/dpkg/dpkg.cfg.d/fast && mkdir -p /var/lib/transplant && chmod 700 /var/lib/transplant && sync"
 	if err := vx(ctx, nil, "machine", "exec", builder.ID, "--no-terminal", "--", "sh", "-c", install); err != nil {
 		return "", err
 	}
