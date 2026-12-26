@@ -198,6 +198,7 @@ func (c *container) rebuild(ctx context.Context, machine string) error {
 	if err := nft(ctx, script); err != nil {
 		return err
 	}
+	c.refuseRivals(ctx)
 	return c.lead(ctx)
 }
 
@@ -225,8 +226,13 @@ func (c *container) lead(ctx context.Context) error {
 		return err
 	}
 	c.letNewIn(ctx)
-	// The original stays where it is, paused. If somebody starts it again, or gives its address to another container, that one
-	// gets a new device, which the gate does not know. So nothing else on these bridges may speak for the container.
+	return c.stopWaiting()
+}
+
+// refuseRivals is for later. The original stays where it is, paused. If somebody starts it again, or gives its address to
+// another container, that one gets a new device, which the gate does not know. So nothing else on these bridges may speak for
+// the container that moved.
+func (c *container) refuseRivals(ctx context.Context) {
 	rivals := fmt.Sprintf("add table bridge %[1]s\ndelete table bridge %[1]s\nadd table bridge %[1]s\nadd chain bridge %[1]s rivals { type filter hook prerouting priority -300; }\n", c.table())
 	for _, l := range c.Links {
 		for _, is := range []string{"ether saddr " + l.MAC, "ip saddr " + l.ip(), "arp saddr ip " + l.ip()} {
@@ -234,7 +240,6 @@ func (c *container) lead(ctx context.Context) error {
 		}
 	}
 	nft(ctx, rivals) // a kernel without nftables for bridges does without
-	return c.stopWaiting()
 }
 
 func (c *container) stopWaiting() error {

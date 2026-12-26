@@ -56,6 +56,9 @@ type spec struct {
 	Mounts []struct {
 		Destination, Type, Source string
 	}
+	Process struct {
+		Capabilities struct{ Bounding []string }
+	}
 	Linux struct {
 		MaskedPaths []string
 		Namespaces  []struct{ Type, Path string }
@@ -206,6 +209,9 @@ func (c *container) readBundle() error {
 		if ns.Type == "user" {
 			return errors.New("it runs in a user namespace, which this tool does not carry over yet")
 		}
+	}
+	if slices.Contains(s.Process.Capabilities.Bounding, "CAP_NET_ADMIN") {
+		return errors.New("it may change its own network (CAP_NET_ADMIN), and this tool does not carry such changes over")
 	}
 	root := s.Root.Path
 	if !filepath.IsAbs(root) {

@@ -11,9 +11,11 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -177,21 +179,24 @@ func (m *move) makeMachine(ctx context.Context) error {
 			return err
 		}
 	}
-	var raw json.RawMessage
-	if err := vx(ctx, &raw, "machine", "create", disk.ID, "--name", x.Name, "--label", x.label(), "--cpus", fmt.Sprint(m.CPUs), "--memory", fmt.Sprintf("%dM", (memory+mib-1)/mib),
-		"--net", "eth0="+network, "--command", "/usr/local/bin/transplant", "--wait", "--", "land"); err != nil {
-		return err
-	}
-	if err := json.Unmarshal(raw, &made); err != nil {
-		return err
+	for end := time.Now().Add(15 * time.Second); ; time.Sleep(500 * time.Millisecond) {
+		err := vx(ctx, &made, "machine", "create", disk.ID, "--name", x.Name, "--label", x.label(), "--cpus", fmt.Sprint(m.CPUs), "--memory", fmt.Sprintf("%dM", (memory+mib-1)/mib),
+			"--net", "eth0="+network, "--command", "/usr/local/bin/transplant", "--", "land")
+		if err == nil {
+			break
+		}
+		// No room. The memory of a machine that was just removed, such as a rehearsal's, comes back a little later.
+		var ended *exec.ExitError
+		if !errors.As(err, &ended) || ended.ExitCode() != 5 || time.Now().After(end) {
+			return err
+		}
 	}
 	x.ID = made.ID
-	if err := vx(ctx, &raw, "machine", "get", x.ID); err != nil {
+	if err := x.started(ctx); err != nil {
 		return err
 	}
-	if x.Address = addressIn(raw); x.Address == "" {
-		return fmt.Errorf("machine %s has no address: %s", x.ID, raw)
-	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 	if err := m.j.write(); err != nil {
 		return err
 	}
@@ -240,6 +245,27 @@ func diskUsed(path string) (total int64) {
 		return nil
 	})
 	return total
+}
+
+// started waits until the machine runs, and learns its address. vx can wait too, but it does not stop when the machine has
+// ended before it ever ran.
+func (x *machine) started(ctx context.Context) error {
+	for end := time.Now().Add(time.Minute); ; time.Sleep(50 * time.Millisecond) {
+		var raw json.RawMessage
+		if err := vx(ctx, &raw, "machine", "get", x.ID); err != nil {
+			return err
+		}
+		var now struct{ Phase string }
+		if err := json.Unmarshal(raw, &now); err != nil {
+			return err
+		}
+		if x.Address = addressIn(raw); now.Phase == "running" && x.Address != "" {
+			return nil
+		}
+		if now.Phase == "stopped" || now.Phase == "failed" || time.Now().After(end) {
+			return fmt.Errorf("machine %s does not start: it is %s", x.ID, now.Phase)
+		}
+	}
 }
 
 func (x machine) label() string { return "transplant=" + x.Mark }

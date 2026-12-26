@@ -106,6 +106,9 @@ func Move(ctx context.Context, o Options) (*Result, error) {
 	if _, err := readJournal(c.dir()); err == nil {
 		return nil, fmt.Errorf("an earlier move of %s did not end. Run: transplant recover", c.Name)
 	}
+	if err := c.addressIsFree(ctx); err != nil {
+		return nil, err
+	}
 	m := &move{Options: o, c: c, files: mirror.NewSender(c.Sources...), mapped: map[string]bool{}}
 	m.j = &journal{Container: *c, Boot: bootID(), Mover: os.Getpid(), Since: started(os.Getpid())}
 	m.r = Result{Container: c.Name, Rehearsal: o.Rehearse}
@@ -198,7 +201,13 @@ func (m *move) run(ctx context.Context) error {
 			return err
 		}
 	}
-	if err = m.step("sync", func() error { return m.agent.Call(ctx, "sync", struct{}{}, nil) }); err != nil {
+	if err = m.step("sync", func() error {
+		if err := m.agent.Call(ctx, "sync", struct{}{}, nil); err != nil {
+			return err
+		}
+		flush(10 * time.Second)
+		return nil
+	}); err != nil {
 		return err
 	}
 
@@ -250,7 +259,19 @@ func (m *move) run(ctx context.Context) error {
 	}
 	var back wire.Restored
 	err = m.step("restore", func() error {
-		return m.agent.Call(limited, "restore", wire.Restore{Round: last, Stdio: c.Stdio}, &back)
+		// If this host restarts in the middle of the commit, the original is gone and the copy is all there is. The disk has
+		// to say so before, and can be told now: until the commit, the gate or the machine still says that it has not moved.
+		written := make(chan error, 1)
+		next := *m.j
+		next.Step = "commit"
+		go func() {
+			if m.Rehearse {
+				written <- nil
+				return
+			}
+			written <- next.write()
+		}()
+		return errors.Join(m.agent.Call(limited, "restore", wire.Restore{Round: last, Stdio: c.Stdio}, &back), <-written)
 	})
 	if err != nil {
 		return err
@@ -270,19 +291,14 @@ func (m *move) run(ctx context.Context) error {
 
 	// Nothing may interrupt what follows, not even the user.
 	ctx = context.WithoutCancel(ctx)
-	if err = m.step("commit", func() error {
-		// If this host restarts in the middle, the original is gone and the copy is all there is. The disk has to say so.
-		if err := m.j.write(); err != nil {
-			return err
-		}
-		return c.commit(ctx)
-	}); err != nil {
+	if err = m.step("commit", func() error { return c.commit(ctx) }); err != nil {
 		return err
 	}
 	if err = m.step("release", func() error { return m.j.forward(ctx) }); err != nil {
 		return err
 	}
 	m.r.HeldMS = ms(time.Since(began))
+	c.refuseRivals(ctx)
 	m.j.Step = "done"
 	say("moved: %d processes, held still for %.0f ms", back.Processes, m.r.HeldMS)
 	return m.j.write()

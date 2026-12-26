@@ -25,12 +25,15 @@ def saw(kernel, secret, monotonic, waited):
         secrets.add(secret)
         kernels[kernel] = kernels.get(kernel, 0) + 1
         saw.last = kernel
-        longest = max(longest, waited)
+        longest, saw.ever = max(longest, waited), max(saw.ever, waited)
         offset = float(monotonic) - now
         if not clock:
             clock.append(offset)
-        elif abs(offset - clock[0]) > 1.5 + waited:
+        elif not -1.5 - saw.ever < offset - clock[0] < 1.5 + waited:  # it stands still while the program does
             wrong.append(f"the program's clock jumped by {offset - clock[0]:.2f} s") if len(wrong) < 20 else None
+
+
+saw.ever = 0
 
 
 def ask(number):

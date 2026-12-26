@@ -1,6 +1,6 @@
 # How long a container stands still against how much memory it has, with and without copying ahead. Every number is a real
 # move with clients connected, and "clients" is the longest that one of them waited for an answer. Runs as root on the old host.
-#   pause.py [--sizes 64,256,1024] [--rate 0,40] [--times 3] [--transplant PATH] -- FLAGS FOR transplant move
+#   pause.py [--sizes 64,256,1024] [--rates 0,40] [--times 3] [--transplant PATH] -- FLAGS FOR transplant move
 import argparse, json, os, statistics, subprocess, sys, time
 
 from moves import World, drop, sh
@@ -35,7 +35,11 @@ for rate in map(int, a.rates.split(",")):
                 if r.returncode or last["wrong"]:
                     failed += 1
                     print("FAIL", r.stderr, last["wrong"], flush=True)
-                    drop(a, None)
+                    if r.returncode == 0:
+                        sh(f"{a.transplant} forget ledger")
+                        drop(a, json.loads(r.stdout)["machine"])
+                    else:
+                        drop(a, None)
                     continue
                 m = json.loads(r.stdout)
                 step = {s["name"]: s["ms"] for s in m["steps"]}

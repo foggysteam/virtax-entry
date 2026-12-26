@@ -1,0 +1,27 @@
+net: leave tracked connections out of an external network namespace
+
+Everything else about a namespace that somebody else provides is skipped already.
+Its connection tracking table was still copied. That fails with ENOMEM where the
+new namespace may track fewer connections, and takes time while the tasks stand still.
+
+diff --git a/criu/net.c b/criu/net.c
+index d10f320..04577b8 100644
+--- a/criu/net.c
++++ b/criu/net.c
+@@ -3124,9 +3124,14 @@ int dump_net_ns(struct ns_id *ns)
+ 		pr_err("Unable to dump more than one netns if the --emptyns is set\n");
+ 		ret = -1;
+ 	}
+-	if (!ret)
++	/*
++	 * Tracked connections belong to the rules that track them. Whoever
++	 * provides an external namespace provides its rules, and there may be
++	 * more connections than the other namespace may track.
++	 */
++	if (!ret && !ns->ext_key)
+ 		ret = dump_nf_ct(fds, CR_FD_NETNF_CT);
+-	if (!ret)
++	if (!ret && !ns->ext_key)
+ 		ret = dump_nf_ct(fds, CR_FD_NETNF_EXP);
+ 
+ out:

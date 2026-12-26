@@ -164,6 +164,7 @@ func Recover(ctx context.Context, dir string, say func(string, ...any)) error {
 	if err := j.forward(ctx); err != nil {
 		return err
 	}
+	c.refuseRivals(ctx)
 	j.Step = "done"
 	return j.write()
 }
@@ -251,6 +252,25 @@ func Look(ctx context.Context) ([]Report, error) {
 		all = append(all, r)
 	}
 	return all, nil
+}
+
+// addressIsFree finds a trap: when somebody removes the original of a finished move from Docker, Docker gives its address to
+// the next container. But the address belongs to the copy, and this host keeps everybody else away from it.
+func (c *container) addressIsFree(ctx context.Context) error {
+	for _, dir := range Journals() {
+		j, err := readJournal(dir)
+		if err != nil || j.Container.ID == c.ID {
+			continue
+		}
+		for _, theirs := range j.Container.Links {
+			for _, l := range c.Links {
+				if l.ip() == theirs.ip() && l.Bridge == theirs.Bridge {
+					return fmt.Errorf("its address %s still belongs to %s, which moved to machine %s, and whose container was then removed from Docker. Run: transplant forget %s", l.ip(), j.Container.Name, j.Machine.Name, j.Container.Name)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // Forget removes what is left on this host of a finished move: the old copy, its gate and its journal. After it, this host

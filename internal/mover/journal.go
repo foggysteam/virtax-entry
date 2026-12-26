@@ -147,3 +147,20 @@ func holders(dir string) []int {
 	}
 	return pids
 }
+
+// flush writes out what this host still holds back for the disk. Later, while the container stands still, Docker and this
+// program both have to wait for the disk, and it should not be busy with old work then.
+func flush(limit time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if dir, err := os.Open(journals); err == nil {
+			unix.Syncfs(int(dir.Fd()))
+			dir.Close()
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(limit):
+	}
+}
