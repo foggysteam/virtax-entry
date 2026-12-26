@@ -52,6 +52,12 @@ type Result struct {
 	FilesBytes []int64 `json:"files_bytes"` // each pass, the last one while the container stood still
 	Steps      []Step  `json:"steps"`
 	Retries    int     `json:"retries,omitempty"`
+	// What the step "copy" was made of. The files go beside the memory, and the small images after it.
+	Copy struct {
+		FilesMS  int64 `json:"files_ms"`
+		MemoryMS int64 `json:"memory_ms"`
+		ImagesMS int64 `json:"images_ms"`
+	} `json:"copy"`
 	// What the step "restore" waited for. The disk is waited for after the processes, and the journal beside both.
 	Restore struct {
 		FitMS       int64 `json:"fit_ms"`
@@ -524,21 +530,24 @@ func (m *move) pause(ctx context.Context) error {
 func (m *move) copyLast(ctx context.Context, round int) error {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	files := make(chan error, 1)
+	files, began := make(chan error, 1), time.Now()
 	go func() {
 		err := m.sendFiles(ctx)
+		m.r.Copy.FilesMS = time.Since(began).Milliseconds()
 		if err != nil {
 			cancel(err)
 		}
 		files <- err
 	}()
 	d, err := m.dump(ctx, round, true)
+	m.r.Copy.MemoryMS = time.Since(began).Milliseconds()
 	if err == nil {
 		m.r.Rounds = append(m.r.Rounds, Round{d.Pages, 0})
 		err = m.stream(ctx, wire.Files{Images: true, Round: round}, func(w io.Writer) error {
 			_, err := mirror.NewSender(m.c.images(round)).Pass(w, nil)
 			return err
 		})
+		m.r.Copy.ImagesMS = time.Since(began).Milliseconds() - m.r.Copy.MemoryMS
 	}
 	if err != nil {
 		cancel(err)

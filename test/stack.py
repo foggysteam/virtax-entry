@@ -83,9 +83,10 @@ def back(old, what, limit=60):
         if now and now["life"] != old:
             took = time.monotonic() - began
             look()
-            for _ in range(70):  # a visitor whose web lost its power in the middle of an answer first waits its 5 seconds
+            for _ in range(70):  # a visitor whose web lost its power in the middle of an answer waits up to 5 seconds, and then has to hear of it
                 time.sleep(0.1)
-                if look()["answers"]:
+                seen = look()
+                if seen["answers"] and not seen["errors"] and seen["longest_ms"] < 500:  # neither of the two waits any more
                     break
             seen = visits(1.5)
             good = now["kept"] == notes and seen["answers"] > 20 and not seen["errors"] and now["kernel"] == there

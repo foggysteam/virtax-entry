@@ -1,0 +1,468 @@
+shmem: copy shared memory in rounds, by its content
+
+A pre-dump left out the memory that tasks share, whether from mmap, memfd_create
+or shmget. All of it was copied in the last round, while the tasks stood still.
+For a database that is most of its memory. Now a pre-dump copies it while the
+tasks run, and later rounds send the pages whose content has changed since.
+
+CRIU_TRACK_SHMEM looks at the soft-dirty marks of the tasks there are. It does not
+see what a task has written that ended before the next round.
+
+diff --git a/criu/cr-dump.c b/criu/cr-dump.c
+index aef7308..97572ab 100644
+--- a/criu/cr-dump.c
++++ b/criu/cr-dump.c
+@@ -1361,6 +1361,10 @@ static int pre_dump_one_task(struct pstree_item *item, InventoryEntry *parent_ie
+ 		goto err;
+ 	}
+ 
++	ret = predump_collect_shmem(pid, &vmas);
++	if (ret)
++		goto err_free;
++
+ 	ret = -1;
+ 	parasite_ctl = parasite_infect_seized(pid, item, &vmas);
+ 	if (!parasite_ctl) {
+@@ -1757,6 +1761,11 @@ static int cr_pre_dump_finish(int status, const InventoryEntry *parent_ie)
+ 			pr_err("Can't cure local: something happened with mapping?\n");
+ 	}
+ 
++	if (predump_shmem()) {
++		ret = -1;
++		goto err;
++	}
++
+ 	free_pstree(root_item);
+ 	seccomp_free_entries();
+ 
+diff --git a/criu/include/shmem.h b/criu/include/shmem.h
+index 6b92269..7d4fcd3 100644
+--- a/criu/include/shmem.h
++++ b/criu/include/shmem.h
+@@ -7,10 +7,13 @@
+ #include "pagemap-cache.h"
+ 
+ struct vma_area;
++struct vm_area_list;
+ 
+ extern int collect_shmem(int pid, struct vma_area *vma);
+ extern int collect_sysv_shmem(unsigned long shmid, unsigned long size);
+ extern int cr_dump_shmem(void);
++extern int predump_collect_shmem(pid_t pid, struct vm_area_list *vmas);
++extern int predump_shmem(void);
+ extern int add_shmem_area(pid_t pid, VmaEntry *vma, pmc_t *pmc);
+ extern int fixup_sysv_shmems(void);
+ extern int dump_one_memfd_shmem(int fd, unsigned long shmid, unsigned long size);
+diff --git a/criu/shmem.c b/criu/shmem.c
+index 442da9f..128c08d 100644
+--- a/criu/shmem.c
++++ b/criu/shmem.c
+@@ -3,6 +3,8 @@
+ #include <stdlib.h>
+ #include <fcntl.h>
+ #include <stdbool.h>
++#include <sys/stat.h>
++#include <sys/syscall.h>
+ 
+ #include "common/config.h"
+ #include "common/list.h"
+@@ -29,6 +31,7 @@
+ #include "images/pagemap.pb-c.h"
+ #include "namespaces.h"
+ #include "asyncd.h"
++#include "servicefd.h"
+ 
+ #ifndef SEEK_DATA
+ #define SEEK_DATA 3
+@@ -845,6 +848,368 @@ err:
+ 	return ret;
+ }
+ 
++/*
++ * Shared memory in rounds
++ *
++ * Which pages of it were written since the last round cannot be told from the
++ * page tables of the tasks: the task that wrote a page may be gone by now, and
++ * its marks with it. So the content is compared. A pre-dump keeps a tag of each
++ * page that it sent, and the next round sends the pages whose tag differs.
++ *
++ * A tag is the NH hash of UMAC, twice, with a random key that is made for the
++ * first round and stays in the images directory. For any two different pages the
++ * chance that their tags are the same is at most 2^-128, whatever is in them.
++ *
++ * A pre-dump does this while the tasks run. A page can change under it, so it is
++ * read once, and that copy is what gets the tag and what is sent. The tag thus
++ * always describes what the other side has, and the last round, for which the
++ * tasks stand still, finds all that is different by then.
++ */
++#define TAG_WORDS  4
++#define TAG_KEY    (2 * PAGE_SIZE / sizeof(u64))
++#define TAG_BATCH  64 /* pages read at once */
++#define TAG_FILE   "shmem-tags-%lu"
++
++struct shmem_tags {
++	u64 *map; /* the key, and then the tags */
++	size_t len;
++	unsigned long nr;
++};
++
++struct predump_shmem {
++	struct list_head l;
++	unsigned long shmid;
++	unsigned long size;
++	int fd;
++};
++
++static LIST_HEAD(predump_shmems);
++
++static void tag_page(const u64 *key, const u64 *page, u64 *tag)
++{
++	unsigned __int128 a = 0, b = 0;
++	unsigned long i, n = PAGE_SIZE / sizeof(u64);
++
++	for (i = 0; i < n; i += 2) {
++		a += (unsigned __int128)(page[i] + key[i]) * (page[i + 1] + key[i + 1]);
++		b += (unsigned __int128)(page[i] + key[n + i]) * (page[i + 1] + key[n + i + 1]);
++	}
++
++	tag[0] = a;
++	tag[1] = a >> 64;
++	tag[2] = b;
++	tag[3] = b >> 64;
++}
++
++static void close_tags(struct shmem_tags *t)
++{
++	if (t->map)
++		munmap(t->map, t->len);
++	t->map = NULL;
++}
++
++/* The tags of the round before. There may be none, and then all pages are sent. */
++static int open_parent_tags(unsigned long shmid, struct shmem_tags *t)
++{
++	char name[64];
++	struct stat st;
++	int dir, fd;
++
++	memset(t, 0, sizeof(*t));
++	if (open_parent(get_service_fd(IMG_FD_OFF), &dir))
++		return -1;
++	if (dir < 0)
++		return 0;
++
++	snprintf(name, sizeof(name), TAG_FILE, shmid);
++	fd = openat(dir, name, O_RDONLY);
++	close(dir);
++	if (fd < 0) {
++		if (errno == ENOENT)
++			return 0;
++		pr_perror("Can't open %s", name);
++		return -1;
++	}
++
++	if (fstat(fd, &st) || st.st_size < TAG_KEY * sizeof(u64)) {
++		pr_err("Bad %s\n", name);
++		close(fd);
++		return -1;
++	}
++
++	t->len = st.st_size;
++	t->nr = (t->len / sizeof(u64) - TAG_KEY) / TAG_WORDS;
++	t->map = mmap(NULL, t->len, PROT_READ, MAP_SHARED, fd, 0);
++	close(fd);
++	if (t->map == MAP_FAILED) {
++		t->map = NULL;
++		pr_perror("Can't map %s", name);
++		return -1;
++	}
++
++	return 0;
++}
++
++static int create_tags(unsigned long shmid, unsigned long nr, const struct shmem_tags *old, struct shmem_tags *t)
++{
++	size_t done = 0, key = TAG_KEY * sizeof(u64);
++	char name[64];
++	int fd;
++
++	snprintf(name, sizeof(name), TAG_FILE, shmid);
++	fd = openat(get_service_fd(IMG_FD_OFF), name, O_RDWR | O_CREAT | O_TRUNC, 0600);
++	if (fd < 0) {
++		pr_perror("Can't create %s", name);
++		return -1;
++	}
++
++	t->nr = nr;
++	t->len = key + nr * TAG_WORDS * sizeof(u64);
++	/* Room for all of it now: a write to a mapping cannot fail, only kill */
++	errno = posix_fallocate(fd, 0, t->len);
++	t->map = errno ? MAP_FAILED : mmap(NULL, t->len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++	close(fd);
++	if (t->map == MAP_FAILED) {
++		t->map = NULL;
++		pr_perror("Can't map %s", name);
++		return -1;
++	}
++
++	if (old->map) {
++		memcpy(t->map, old->map, key);
++		return 0;
++	}
++
++	while (done < key) {
++		ssize_t n = syscall(SYS_getrandom, (char *)t->map + done, key - done, 0);
++
++		if (n < 0 && errno != EINTR) {
++			pr_perror("Can't get a random key");
++			close_tags(t);
++			return -1;
++		}
++		done += n > 0 ? n : 0;
++	}
++
++	return 0;
++}
++
++/* Reads pages from the file. It may be shorter by now than it was: what is missing is zeroes. */
++static int read_shmem(int fd, void *buf, unsigned long pfn, unsigned long nr)
++{
++	size_t len = nr * PAGE_SIZE, done = 0;
++
++	while (done < len) {
++		ssize_t n = pread(fd, buf + done, len - done, pfn * PAGE_SIZE + done);
++
++		if (n < 0 && errno == EINTR)
++			continue;
++		if (n < 0) {
++			pr_perror("Can't read shmem");
++			return -1;
++		}
++		if (n == 0) {
++			memset(buf + done, 0, len - done);
++			break;
++		}
++		done += n;
++	}
++
++	return 0;
++}
++
++static int dump_shmem_by_content(int fd, unsigned long shmid, unsigned long size, const struct shmem_tags *old,
++				 struct shmem_tags *new)
++{
++	unsigned long nr = DIV_ROUND_UP(size, PAGE_SIZE), pfn, sent = 0, next_data = 0, next_hole = 0, from = 0, to = 0;
++	unsigned long pages[2] = {};
++	const u64 *key = new ? new->map : old->map;
++	struct page_xfer xfer;
++	struct page_pipe *pp;
++	void *buf, *copy;
++	int ret = -1;
++
++	/*
++	 * Pages on their way out are taken by reference. So each one that is
++	 * sent gets a page of its own here, which nobody writes to again.
++	 */
++	copy = mmap(NULL, nr * PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
++	if (copy == MAP_FAILED) {
++		pr_perror("Can't map room for shmem %lu", shmid);
++		return -1;
++	}
++	buf = mmap(NULL, TAG_BATCH * PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++	if (buf == MAP_FAILED) {
++		pr_perror("Can't map a buffer for shmem %lu", shmid);
++		goto err_copy;
++	}
++
++	pp = create_page_pipe((nr + 1) / 2, NULL, PP_CHUNK_MODE);
++	if (!pp)
++		goto err_buf;
++
++	if (open_page_xfer(&xfer, CR_FD_SHMEM_PAGEMAP, shmid))
++		goto err_pp;
++	xfer.offset = (unsigned long)copy;
++
++	for (pfn = 0; pfn < nr; pfn++) {
++		void *page, *own = copy + pfn * PAGE_SIZE;
++		u64 tag[TAG_WORDS];
++		bool same;
++
++		if (pfn >= next_hole && next_data_segment(fd, pfn, &next_data, &next_hole))
++			goto err_xfer;
++		if (pfn < next_data) {
++			/* Nothing here, which needs no word in the image either */
++			pfn = min(next_data, nr) - 1;
++			continue;
++		}
++
++		if (pfn >= to) {
++			from = pfn;
++			to = min(pfn + TAG_BATCH, nr);
++			if (next_hole > pfn)
++				to = min(to, next_hole);
++			else
++				to = pfn + 1;
++			if (read_shmem(fd, buf, from, to - from))
++				goto err_xfer;
++		}
++
++		page = buf + (pfn - from) * PAGE_SIZE;
++		tag_page(key, page, tag);
++		same = xfer.parent && pfn < old->nr && !memcmp(old->map + TAG_KEY + pfn * TAG_WORDS, tag, sizeof(tag));
++		if (new)
++			memcpy(new->map + TAG_KEY + pfn * TAG_WORDS, tag, sizeof(tag));
++		if (!same)
++			memcpy(own, page, PAGE_SIZE);
++again:
++		if (same)
++			ret = page_pipe_add_hole(pp, (unsigned long)own, PP_HOLE_PARENT);
++		else
++			ret = page_pipe_add_page(pp, (unsigned long)own, 0);
++		if (ret == -EAGAIN) {
++			ret = dump_pages(pp, &xfer);
++			if (ret)
++				goto err_xfer;
++			page_pipe_reinit(pp);
++			if (madvise(copy + sent * PAGE_SIZE, (pfn - sent) * PAGE_SIZE, MADV_DONTNEED)) {
++				pr_perror("Can't let go of copied shmem");
++				ret = -1;
++				goto err_xfer;
++			}
++			sent = pfn;
++			goto again;
++		} else if (ret)
++			goto err_xfer;
++
++		pages[!same]++;
++		ret = -1;
++	}
++
++	pr_info("Shmem %lu: %lu pages sent, %lu as they were\n", shmid, pages[1], pages[0]);
++	cnt_add(CNT_SHPAGES_SCANNED, nr);
++	cnt_add(CNT_SHPAGES_SKIPPED_PARENT, pages[0]);
++	cnt_add(CNT_SHPAGES_WRITTEN, pages[1]);
++
++	ret = dump_pages(pp, &xfer);
++
++err_xfer:
++	xfer.close(&xfer);
++err_pp:
++	destroy_page_pipe(pp);
++err_buf:
++	munmap(buf, TAG_BATCH * PAGE_SIZE);
++err_copy:
++	munmap(copy, nr * PAGE_SIZE);
++	return ret;
++}
++
++/* For the last round. Returns 1 when there was no round before that has seen this shmem. */
++static int dump_shmem_rest(int fd, unsigned long shmid, unsigned long size)
++{
++	struct shmem_tags old;
++	int ret;
++
++	if (open_parent_tags(shmid, &old))
++		return -1;
++	if (!old.map)
++		return 1;
++
++	ret = dump_shmem_by_content(fd, shmid, size, &old, NULL);
++	close_tags(&old);
++	return ret;
++}
++
++/* The tasks stand still here, so this only opens what predump_shmem() copies when they run again. */
++int predump_collect_shmem(pid_t pid, struct vm_area_list *vmas)
++{
++	struct vma_area *vma;
++
++	list_for_each_entry(vma, &vmas->h, list) {
++		struct predump_shmem *s;
++		unsigned long shmid;
++		struct stat st;
++		bool seen = false;
++
++		if (vma->e->flags & MAP_HUGETLB)
++			continue;
++		if (vma_area_is(vma, VMA_AREA_MEMFD) && vma->vmst)
++			shmid = (u32)vma->vmst->st_ino; /* as in dump_memfd_inode() */
++		else if (vma_area_is(vma, VMA_AREA_SYSVIPC))
++			shmid = vma->e->shmid;
++		else
++			continue;
++
++		list_for_each_entry(s, &predump_shmems, l)
++			seen |= s->shmid == shmid;
++		if (seen)
++			continue;
++
++		s = xmalloc(sizeof(*s));
++		if (!s)
++			return -1;
++		s->shmid = shmid;
++		s->fd = open_proc(pid, "map_files/%" PRIx64 "-%" PRIx64, vma->e->start, vma->e->end);
++		if (s->fd < 0 || fstat(s->fd, &st)) {
++			pr_perror("Can't open shmem %lu", shmid);
++			close_safe(&s->fd);
++			xfree(s);
++			return -1;
++		}
++		s->size = st.st_size;
++		list_add_tail(&s->l, &predump_shmems);
++	}
++
++	return 0;
++}
++
++int predump_shmem(void)
++{
++	struct predump_shmem *s;
++
++	list_for_each_entry(s, &predump_shmems, l) {
++		struct shmem_tags old, new;
++		int ret;
++
++		if (!s->size)
++			continue;
++		if (open_parent_tags(s->shmid, &old))
++			return -1;
++		if (create_tags(s->shmid, DIV_ROUND_UP(s->size, PAGE_SIZE), &old, &new)) {
++			close_tags(&old);
++			return -1;
++		}
++		ret = dump_shmem_by_content(s->fd, s->shmid, s->size, &old, &new);
++		close_tags(&old);
++		close_tags(&new);
++		if (ret)
++			return -1;
++	}
++
++	return 0;
++}
++
+ static int dump_one_shmem(struct shmem_info *si)
+ {
+ 	int fd, ret = -1;
+@@ -918,6 +1283,11 @@ int dump_one_memfd_shmem(int fd, unsigned long shmid, unsigned long size)
+ 	if (size == 0)
+ 		return 0;
+ 
++	ret = dump_shmem_rest(fd, shmid, size);
++	if (ret <= 0)
++		return ret;
++	ret = -1;
++
+ 	memset(&si, 0, sizeof(si));
+ 	si.shmid = shmid;
+ 	si.size = size;
+@@ -954,7 +1324,9 @@ int dump_one_sysv_shmem(void *addr, unsigned long size, unsigned long shmid)
+ 	if (fd < 0)
+ 		return -1;
+ 
+-	ret = do_dump_one_shmem(fd, addr, si);
++	ret = dump_shmem_rest(fd, shmid, si->size);
++	if (ret > 0)
++		ret = do_dump_one_shmem(fd, addr, si);
+ 	close(fd);
+ 	return ret;
+ }
