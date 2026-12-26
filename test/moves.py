@@ -29,7 +29,7 @@ def drop(options, machine):
                 return json.loads(s.makefile("rb").read()[4:])
         order("drop", {"Move": order("status", {})["Result"]["Move"]})
     elif machine:
-        sh(f"vx machine stop {machine} --force --wait; vx machine remove {machine} --disks all")
+        sh(f"for p in $(vx port list --machine {machine} --json | jq -r '.ports[].id'); do vx port release $p; done; vx machine stop {machine} --force --wait; vx machine remove {machine} --disks all")
         time.sleep(2)  # virtax gives the memory back a moment later, and a small host has no room for the next machine before
 
 

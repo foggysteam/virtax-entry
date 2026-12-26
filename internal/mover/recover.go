@@ -150,7 +150,7 @@ func Recover(ctx context.Context, dir string, say func(string, ...any)) error {
 	held, err := lock(dir, 0)
 	if err != nil {
 		for _, pid := range holders(dir) {
-			cut(pid)
+			cut(pid, j.Machine.Agent)
 		}
 		held, err = lock(dir, 15*time.Second)
 	}
@@ -187,7 +187,7 @@ func Recover(ctx context.Context, dir string, say func(string, ...any)) error {
 			return err
 		}
 		say("%s: it has moved, but this host's way to it was wiped. It is made again", c.Name)
-		return c.rebuild(ctx, j.Machine.Address)
+		return c.rebuild(ctx, j.Machine.Tunnel)
 	}
 	say("%s: stopped after the commit. The copy goes on", c.Name)
 	if err := j.forward(ctx); errors.Is(err, errNeverSpoke) {
@@ -336,6 +336,11 @@ func Forget(ctx context.Context, name string) error {
 		}
 		for _, l := range c.Links {
 			run.Out(ctx, "ip", "neigh", "del", l.ip(), "dev", l.Bridge)
+		}
+		if !j.Machine.near() {
+			if err := j.Machine.closePorts(ctx); err != nil {
+				return err
+			}
 		}
 		os.RemoveAll(c.scratch())
 		return os.RemoveAll(dir)

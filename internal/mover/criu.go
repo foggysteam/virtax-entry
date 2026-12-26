@@ -104,7 +104,7 @@ func (m *move) dump(ctx context.Context, round int, last bool) (ckpt.Dumped, err
 }
 
 // cut ends a CRIU that has lost its mover, in the way that dump does.
-func cut(pid int) {
+func cut(pid int, agent string) {
 	if name, _ := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid)); !strings.HasPrefix(string(name), "criu") {
 		return
 	}
@@ -119,7 +119,7 @@ func cut(pid int) {
 	}
 	defer unix.Close(fd)
 	if peer, err := unix.Getpeername(fd); err == nil {
-		if to, ok := peer.(*unix.SockaddrInet4); ok && to.Port == wire.Port {
+		if to, ok := peer.(*unix.SockaddrInet4); ok && strings.HasSuffix(agent, fmt.Sprintf(":%d", to.Port)) {
 			unix.Shutdown(fd, unix.SHUT_RDWR)
 		}
 	}

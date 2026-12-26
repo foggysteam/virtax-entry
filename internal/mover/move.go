@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -24,6 +26,8 @@ type Options struct {
 	TokenFile  string
 	Machine    string // the new machine's name
 	Network    string // the virtax network it joins
+	Range      string // of public ports, for a host that is no virtax worker. Empty: the first
+	As         string // this host's address as virtax sees it, if not its own
 	CPUs       int
 	Memory     int64 // bytes, 0: by what the container uses
 	CRIU       string
@@ -168,21 +172,26 @@ func (m *move) run(ctx context.Context) error {
 		return err
 	}
 	m.r.Machine, m.r.Kernel, m.r.Address = m.j.Machine.ID, host.Kernel, m.j.Machine.Address
-	say("machine %s at %s, kernel %s", m.j.Machine.Name, m.j.Machine.Address, host.Kernel)
+	way := ""
+	if x := m.j.Machine; !x.near() {
+		way = fmt.Sprintf(", by way of %s and %s", x.Agent, x.Tunnel)
+	}
+	say("machine %s at %s%s, kernel %s", m.j.Machine.Name, m.j.Machine.Address, way, host.Kernel)
 
 	err = m.step("prepare", func() error {
-		self, device, err := pathTo(ctx, m.j.Machine.Address)
+		_, port, err := net.SplitHostPort(m.j.Machine.Tunnel)
 		if err != nil {
 			return err
 		}
-		p := wire.Prepare{Move: m.j.Machine.Mark, Name: c.Name, Spec: c.Spec, Cgroup: c.Cgroup, Trees: c.Trees, Ports: c.Ports, Private: c.Private, Names: c.Names, Restart: c.Restart.Name, Retries: c.Restart.MaximumRetryCount, StopSignal: c.Stop, OldHost: self, Machine: m.j.Machine.Address, Keep: !m.j.Machine.Made}
+		p := wire.Prepare{Move: m.j.Machine.Mark, Name: c.Name, Spec: c.Spec, Cgroup: c.Cgroup, Trees: c.Trees, Ports: c.Ports, Private: c.Private, Names: c.Names, Restart: c.Restart.Name, Retries: c.Restart.MaximumRetryCount, StopSignal: c.Stop, OldHost: m.j.Machine.Host, Machine: m.j.Machine.Address, Keep: !m.j.Machine.Made}
+		p.Tunnel, _ = strconv.Atoi(port)
 		for _, l := range c.Links {
 			p.Nets = append(p.Nets, l.Net)
 		}
 		if err := m.agent.Call(ctx, "prepare", p, nil); err != nil {
 			return err
 		}
-		return c.buildGate(ctx, m.j.Machine.Address, self, device)
+		return c.buildGate(ctx, m.j.Machine.Tunnel)
 	})
 	if err != nil {
 		return err
@@ -366,6 +375,9 @@ func (m *move) reachMachine(ctx context.Context) error {
 		}
 		token = strings.TrimSpace(string(raw))
 		m.j.Machine = machine{Name: m.To, Address: m.To, Token: token, Mark: newToken()[:16]}
+		if err := m.find(ctx); err != nil {
+			return err
+		}
 		if err := m.j.write(); err != nil {
 			return err
 		}
@@ -374,6 +386,9 @@ func (m *move) reachMachine(ctx context.Context) error {
 	// The machine runs. Its agent may need a moment more.
 	for end := time.Now().Add(20 * time.Second); ; time.Sleep(50 * time.Millisecond) {
 		err := m.agent.Call(ctx, "status", struct{}{}, nil)
+		if err != nil && time.Now().After(end) && !m.j.Machine.near() {
+			return fmt.Errorf("%w. The port lets in only %s. If virtax sees this host at another address, say which with --as", err, m.j.Machine.Host)
+		}
 		if err == nil || time.Now().After(end) || ctx.Err() != nil {
 			return err
 		}

@@ -1,6 +1,6 @@
 # What a container gets from having moved into a machine: it is moved under load, then forked, hibernated and rolled back.
 # The program under test keeps everything in memory, so only the memory itself can give the answers that are checked here.
-# Runs as root on the old host, which is the virtax node.   payoff.py [--forks 2] [--asleep 5] [--transplant PATH]
+# Runs as root on the old host, be it a virtax worker or not.   payoff.py [--forks 2] [--asleep 5] [--transplant PATH]
 import argparse, json, os, socket, subprocess, sys, time
 
 from moves import World, drop, sh
@@ -36,7 +36,7 @@ class Asker:
 
     def __init__(self, address, outside=False, probes=False):
         # From outside this host it is a process of its own, because the network namespace is another one.
-        code = ("import socket, sys\ns = socket.create_connection((sys.argv[1], 7000), 10); s.settimeout(30); f = s.makefile('r'); s.sendall(b'ask\\n'); print('open', flush=True)\n"
+        code = ("import socket, sys\nhost, _, port = sys.argv[1].partition(':'); s = socket.create_connection((host, int(port or 7000)), 10); s.settimeout(30); f = s.makefile('r'); s.sendall(b'ask\\n'); print('open', flush=True)\n"
                 f"for option in {[(1, 9, 1), (6, 4, 1), (6, 5, 1), (6, 6, 100)] if probes else []}: s.setsockopt(*option)\n"
                 "for line in sys.stdin:\n  try:\n    s.sendall(line.encode()); print(f.readline().strip() or 'closed', flush=True)\n  except OSError as e:\n    print('broken', e, flush=True)\n")
         self.p = subprocess.Popen([*(["ip", "netns", "exec", "outside"] if outside else []), "python3", "-u", "-c", code, address],
@@ -73,6 +73,21 @@ def address_of(machine):
     return find(vx(f"machine get {machine}"))
 
 
+def ways(machine):
+    """The public ports that lead to it."""
+    return vx(f"port list --machine {machine}")["ports"]
+
+
+def reach(m):
+    """Where this host reaches the program in a fork. Only a virtax worker has a route to machines. Others take a public port, as transplant did."""
+    address = address_of(m)
+    if " dev virtax" in sh(f"ip route get {address}"):
+        return address
+    taken = ways(machine)[0]
+    port = vx(f"port allocate {taken['range']} tcp --to {m}:eth0:7000 --from {taken['from'][0]}")
+    return f"{port['address']}:{port['port']}"
+
+
 OUTSIDE = "192.0.2.1"
 # From within the container's own network, found by its program.
 INTERNET = 'for p in /proc/[0-9]*; do grep -qs "ledger[.]py" $p/cmdline && exec nsenter --net=$p/ns/net timeout 5 bash -c "exec 3<>/dev/tcp/1.1.1.1/443 && echo reached"; done; echo no such program here'
@@ -101,7 +116,7 @@ check(not seen["wrong"], f"captured a point in {1000 * capture:.0f} ms, and the 
 forks, at_point = [], None
 for i in range(a.forks):
     m, took = make(point, f"ledger-fork-{i + 1}")
-    where = address_of(m)
+    where = reach(m)
     asker, got = None, {}
     for _ in range(50):
         asker = Asker(where)
@@ -139,9 +154,12 @@ check(not last["wrong"], f"after the fork and the hibernation: {last['answered']
 # Roll back.
 late = Asker(OUTSIDE, outside=True)
 latest = late.ask()
+lead = ways(machine)
 began = time.monotonic()
 sh(f"vx machine stop {machine} --force --wait; vx machine remove {machine} --disks all")
 machine, took = make(point, "ledger-back", f":{home}")
+for port in lead:
+    vx(f"port route {port['id']} --to {machine}:eth0:{port['to']['port']}")
 got = {}
 for _ in range(50):
     fresh = Asker(OUTSIDE, outside=True)

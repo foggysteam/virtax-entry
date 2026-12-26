@@ -6,8 +6,11 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"transplant/internal/run"
 )
@@ -28,10 +31,7 @@ const (
 	moved    owner = "moved"
 )
 
-const (
-	innerMTU = 1400 // what fits into the tunnel on virtax's networks of 1450
-	port     = 4789
-)
+const innerMTU = 1400 // what fits into the tunnel on virtax's networks of 1450
 
 func (c *container) table() string { return "transplant_" + c.short() }
 
@@ -69,16 +69,25 @@ func (c *container) holds(ctx context.Context) (owner, error) {
 
 // buildGate makes the tunnels as further ports of the container's own bridges. Docker's rules lead there already, whatever
 // they are. Each tunnel is shut before it is connected.
-func (c *container) buildGate(ctx context.Context, machine, self, device string) error {
+func (c *container) buildGate(ctx context.Context, tunnel string) error {
+	machine, port, err := net.SplitHostPort(tunnel)
+	if err != nil {
+		return err
+	}
+	self, device, err := pathTo(ctx, machine)
+	if err != nil {
+		return err
+	}
+	first, _ := strconv.Atoi(port)
 	var links strings.Builder
 	script := fmt.Sprintf("add table netdev %[1]s\nadd chain netdev %[1]s original\n", c.table())
 	// Tunnel packets are taken from this one machine. A fork of it holds the same tunnel, and must not get through.
 	outside := fmt.Sprintf("add table inet %[1]s\nadd chain inet %[1]s input { type filter hook input priority -300; }\n", c.table())
 	for i, l := range c.Links {
 		fmt.Fprintf(&links, "link add %s mtu %d type vxlan id %d local %s remote %s dstport %d srcport %d %d dev %s nolearning\n",
-			l.Tunnel, l.BridgeMTU, l.VNI, self, machine, port, port, port+1, device)
+			l.Tunnel, l.BridgeMTU, l.VNI, self, machine, first, first, first+1, device)
 		script += c.drop("new", l.Tunnel, i)
-		outside += fmt.Sprintf("add rule inet %s input udp dport %d @th,96,24 %d ip saddr != %s drop\n", c.table(), port, l.VNI, machine)
+		outside += fmt.Sprintf("add rule inet %s input udp dport %d @th,96,24 %d ip saddr != %s drop\n", c.table(), first, l.VNI, machine)
 	}
 	if len(c.Links) > 0 {
 		if _, err := run.In(ctx, links.String(), "ip", "-batch", "-"); err != nil {
@@ -94,7 +103,7 @@ func (c *container) buildGate(ctx context.Context, machine, self, device string)
 		// A new port with a smaller size would shrink the whole bridge. Saying the size once more keeps it.
 		fmt.Fprintf(&links, "link set %s mtu %d\n", l.Bridge, l.BridgeMTU)
 	}
-	_, err := run.In(ctx, links.String(), "ip", "-batch", "-")
+	_, err = run.In(ctx, links.String(), "ip", "-batch", "-")
 	return err
 }
 
@@ -224,18 +233,14 @@ func (c *container) takeBack(ctx context.Context) error {
 }
 
 // rebuild makes the gate and the tunnels of a finished move again, after something on this host wiped them.
-func (c *container) rebuild(ctx context.Context, machine string) error {
-	self, device, err := pathTo(ctx, machine)
-	if err != nil {
-		return err
-	}
+func (c *container) rebuild(ctx context.Context, tunnel string) error {
 	for _, l := range c.Links {
 		run.Out(ctx, "ip", "link", "del", l.Tunnel)
 	}
 	if err := nft(ctx, c.noTables()); err != nil {
 		return err
 	}
-	if err := c.buildGate(ctx, machine, self, device); err != nil {
+	if err := c.buildGate(ctx, tunnel); err != nil {
 		return err
 	}
 	script := fmt.Sprintf("delete chain netdev %[1]s original\nadd chain netdev %[1]s moved\n", c.table())
@@ -275,8 +280,38 @@ func (c *container) lead(ctx context.Context) error {
 	if _, err := run.In(ctx, links.String(), "ip", "-batch", "-"); err != nil {
 		return err
 	}
+	if err := c.knock(); err != nil {
+		return err
+	}
 	c.letNewIn(ctx)
 	return c.stopWaiting()
+}
+
+// knock sends the first packet through the tunnels. virtax lets a machine only answer, so without it a container that speaks
+// first after the move, such as a client of somebody else, would not be heard. Its type is one that every kernel ignores.
+func (c *container) knock() error {
+	const experimental = 0x88B5
+	fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	for _, l := range c.Links {
+		tunnel, err := net.InterfaceByName(l.Tunnel)
+		if err != nil {
+			return err
+		}
+		mac, err := net.ParseMAC(l.MAC)
+		if err != nil {
+			return err
+		}
+		to := unix.SockaddrLinklayer{Protocol: experimental>>8 | experimental&0xff<<8, Ifindex: tunnel.Index, Halen: 6}
+		copy(to.Addr[:], mac)
+		if err := unix.Sendto(fd, make([]byte, 46), 0, &to); err != nil {
+			return fmt.Errorf("first packet through %s: %w", l.Tunnel, err)
+		}
+	}
+	return nil
 }
 
 // endOriginal is for later, when the gate may be gone, because somebody loaded another firewall. The original stays where it

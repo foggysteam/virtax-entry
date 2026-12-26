@@ -18,7 +18,8 @@ import (
 )
 
 const (
-	Port    = 4787
+	Port    = 4787 // of the agent
+	Tunnel  = 4789 // of the tunnels, where the old host reaches the machine at its own address
 	largest = 16 << 20
 )
 
@@ -101,6 +102,7 @@ type Prepare struct {
 	Nets       []Net
 	Ports      []int
 	OldHost    string              // where the tunnels lead
+	Tunnel     int                 // their port, on both ends
 	Machine    string              // this machine's own address: when it changes, this is a fork
 	Private    []int               // ports that only this machine itself may reach: those that were not published to the outside
 	Names      map[string][]string // addresses of the containers that Docker let this one find by name, if it did

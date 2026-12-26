@@ -37,10 +37,74 @@ type machine struct {
 	Token   string
 	Made    bool   // by this move, so it goes with it
 	Mark    string // the move's own mark on what it brings. It is a label in virtax, where names need not be unique
+	Agent   string // host:port where this host reaches its agent
+	Tunnel  string // host:port where the tunnels lead. Both ends use the same port
+	Host    string // this host's address, as the machine sees it
 }
 
 func (x machine) client() wire.Client {
-	return wire.Client{Address: fmt.Sprintf("%s:%d", x.Address, wire.Port), Token: x.Token}
+	return wire.Client{Address: x.Agent, Token: x.Token}
+}
+
+// near says that this host reaches the machine at its own address.
+func (x machine) near() bool { return strings.HasPrefix(x.Tunnel, x.Address+":") }
+
+// find learns how this host reaches the machine. A virtax worker has a route to it. Any other host goes through two public
+// ports, for the agent and the tunnels, which let in nobody but this host. So a Docker host needs nothing of virtax but vx.
+func (m *move) find(ctx context.Context) error {
+	x := &m.j.Machine
+	x.Agent, x.Tunnel = fmt.Sprintf("%s:%d", x.Address, wire.Port), fmt.Sprintf("%s:%d", x.Address, wire.Tunnel)
+	self, device, err := pathTo(ctx, x.Address)
+	if x.Host = self; !x.Made || err == nil && strings.HasPrefix(device, "virtax") {
+		return err
+	}
+	var all struct {
+		Ranges []struct {
+			Name, Use string
+			Blocks    []string
+		}
+	}
+	if err := vx(ctx, &all, "range", "list"); err != nil {
+		return err
+	}
+	for _, r := range all.Ranges {
+		if r.Use != "ports" || len(r.Blocks) == 0 || m.Range != "" && m.Range != r.Name {
+			continue
+		}
+		if x.Host = m.As; x.Host == "" {
+			outside, _, _ := strings.Cut(r.Blocks[0], "/")
+			if x.Host, _, err = pathTo(ctx, outside); err != nil {
+				return err
+			}
+		}
+		var agent, tunnel struct {
+			ID, Address string
+			Port        int
+		}
+		open := []string{"port", "allocate", r.Name, "--name", x.Name, "--label", x.label(), "--from", x.Host + "/32"}
+		if err := vx(ctx, &agent, append(open, "tcp", "--to", fmt.Sprintf("%s:eth0:%d", x.ID, wire.Port))...); err != nil {
+			return err
+		}
+		if err := vx(ctx, &tunnel, append(open, "udp")...); err != nil {
+			return err
+		}
+		x.Agent, x.Tunnel = fmt.Sprintf("%s:%d", agent.Address, agent.Port), fmt.Sprintf("%s:%d", tunnel.Address, tunnel.Port)
+		return vx(ctx, nil, "port", "route", tunnel.ID, "--to", fmt.Sprintf("%s:eth0:%d", x.ID, tunnel.Port))
+	}
+	return errors.New("this host is no virtax worker, so it can reach the machine only through public ports, and virtax has no range for them (vx range list)")
+}
+
+// closePorts gives back what find took.
+func (x machine) closePorts(ctx context.Context) error {
+	var all struct{ Ports []named }
+	if err := vx(ctx, &all, "port", "list", "--label", x.label()); err != nil {
+		return err
+	}
+	var errs []error
+	for _, p := range all.Ports {
+		errs = append(errs, vx(ctx, nil, "port", "release", p.ID))
+	}
+	return errors.Join(errs...)
 }
 
 func vx(ctx context.Context, into any, args ...string) error {
@@ -198,6 +262,9 @@ func (m *move) makeMachine(ctx context.Context) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+	if err := m.find(ctx); err != nil {
+		return err
+	}
 	if err := m.j.write(); err != nil {
 		return err
 	}
@@ -283,7 +350,7 @@ func (x machine) giveUp(ctx context.Context) error {
 	if err := vx(ctx, &machines, "machine", "list", "--label", x.label()); err != nil {
 		return err
 	}
-	var errs []error
+	errs := []error{x.closePorts(ctx)}
 	for _, found := range machines.Machines {
 		vx(ctx, nil, "machine", "stop", found.ID, "--force", "--wait")
 		errs = append(errs, vx(ctx, nil, "machine", "remove", found.ID))

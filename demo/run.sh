@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Moves a Postgres that is in use from Docker into a virtax machine. Then forks it, puts it to sleep, and undoes a mistake.
-# Run it on a virtax node that has Docker:  demo/run.sh
+# Run it on a server that has Docker and vx, be it a virtax worker or not:  demo/run.sh
 # It removes what it made at the end, but not with KEEP=1. Every check prints ok or FAIL, and one FAIL makes it exit with 1.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -43,6 +43,13 @@ start() { # NAME [:ADDRESS]: a machine that goes on from the point
   disk=$(run vx disk copy "$boot" --name "$1" --json | jq -r .id); vx disk wait "$disk" >/dev/null
   run vx machine create "$disk" --point "$point" --name "$1" --net "eth0=$network${2:-}" --wait --json | jq -r .id
 }
+ways() { vx port list --machine "$1" --json | jq -r '.ports[] | "\(.id) \(.to.port)"'; } # the public ports that lead to it
+at() { # MACHINE PORT: where this host reaches it. Only a virtax worker has a route to machines. Others take a public port
+  local address; address=$(vx machine get "$1" --json | jq -r '[.. | .address? | strings][0] | sub("/.*"; "")')
+  if ip route get "$address" | grep -q ' dev virtax'; then echo "$address $2"; return; fi
+  read -r range from < <(vx port list --machine "$machine" --json | jq -r '.ports[0] | "\(.range) \(.from[0])"') # as the move took it
+  run vx port allocate "$range" tcp --to "$1:eth0:$2" --from "$from" --json | jq -r '"\(.address) \(.port)"'
+}
 gone() { [ -z "$1" ] || { vx machine stop "$1" --force --wait; vx machine remove "$1" --disks all; } >/dev/null 2>&1; }
 clean() {
   local code=$?; trap - EXIT; set +e; quiet; [ -z "${psql_PID:-}" ] || kill "$psql_PID" 2>/dev/null
@@ -51,6 +58,7 @@ clean() {
       "  out/transplant forget $db; PGPASSWORD=x docker compose -f demo/compose.yaml down -v"
     exit $code
   fi
+  [ -z "$fork" ] || ways "$fork" | while read -r id _; do vx port release "$id" >/dev/null; done
   gone "$fork"; gone "$machine"; for p in "${points[@]}"; do vx point remove "$p" >/dev/null 2>&1; done
   transplant forget $db >/dev/null 2>&1; "${compose[@]}" down -v --timeout 1 >/dev/null 2>&1; rm -rf "$work"
   exit $code
@@ -91,7 +99,7 @@ title "4. A fork: a second database with the same memory, while the first goes o
 forked=$(date +%s)
 capture demo-live
 t=$(now); fork=$(start demo-fork)
-where="$(vx machine get "$fork" --json | jq -r '[.. | .address? | strings][0] | sub("/.*"; "")') 5432"
+where=$(at "$fork" 5432)
 until said=$(ask $where "$life" 2>/dev/null); do sleep 0.1; [ $(($(now) - t)) -lt 30000 ] || break; done
 check "the fork answers at ${where% *} after $(since "$t"): $said" [ "$said" = "$after" ]
 # The fork has the shop's sessions in its memory too, some in the middle of a payment, but nobody is at their other end.
@@ -100,7 +108,7 @@ sum="SELECT (SELECT sum(abalance) FROM pgbench_accounts) = (SELECT sum(delta) FR
 check "its books balance: every payment is there with both its sides" [ "$(ask $where "$sum")" = t ]
 run ask $where "DROP TABLE pgbench_accounts, pgbench_history" 2>/dev/null
 check "all accounts are dropped in the fork, and the live database has its 500000" [ "$(ask $where "SELECT count(*) FROM pg_tables WHERE tablename = 'pgbench_accounts'") $(ask $here "SELECT count(*) FROM pgbench_accounts")" = "0 500000" ]
-gone "$fork"; fork=''
+ways "$fork" | while read -r id _; do vx port release "$id" >/dev/null; done; gone "$fork"; fork=''
 
 asleep=$(date +%s)
 title "5. Sleep: the live database uses no processor and no memory for 3 seconds, with its connections open"
@@ -132,7 +140,9 @@ total="SELECT sum(abs(abalance)) FROM pgbench_accounts"; money=$(ask $here "$tot
 capture demo-before-the-mistake
 run ask $here "UPDATE pgbench_accounts SET abalance = 0"
 echo "db    all accounts together: $(ask $here "$total"), before it was $money"
+lead=$(ways "$machine")
 t=$(now); gone "$machine"; machine=$(start demo-back ":$address")
+while read -r id port; do [ -z "$id" ] || run vx port route "$id" --to "$machine:eth0:$port" >/dev/null; done <<<"$lead"
 until said=$(ask $here "$total" 2>/dev/null); do sleep 0.1; [ $(($(now) - t)) -lt 30000 ] || break; done
 check "rolled back in $(since "$t"): all accounts together: $said, at the same address and port" [ "$said" = "$money" ]
 t=$(now); session "SELECT format('server process %s', pg_backend_pid());"
