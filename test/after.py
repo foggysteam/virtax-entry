@@ -100,6 +100,14 @@ else:
 last = world.end()
 check(not last["wrong"], f"{last['answered']} requests answered, none lost or repeated {last['wrong'] or ''}")
 
+# Somebody restarts the original, which has not forgotten its address. New clients must get the copy, every time.
+sh("docker unpause ledger; docker restart -t 1 ledger")
+answers = sh("for i in $(seq 30); do ip netns exec outside python3 -c 'import socket; s = socket.create_connection((\"192.0.2.1\", 7000), 5); s.sendall(b\"ask\\n1\\n\"); print(s.makefile().readline())' "
+             "| grep . || echo none; sleep 0.05; done").splitlines()
+good = [x for x in answers if len(x.split()) == 6 and x.split()[4] == last["last"]]
+runs = sh("docker inspect -f '{{.State.Running}}' ledger")
+check(runs == "true" and len(good) == 30, f"with the original restarted by hand, {len(good)} of {len(answers)} new clients reach the copy {'' if len(good) == 30 else answers[:5]}")
+
 # Forget: nothing of the move is left on this host.
 r = run("forget", "ledger")
 left = sh("nft list tables | grep transplant_; ip -o link | grep ' tp[0-9a-f]'; ip rule | grep fwmark; docker ps -aq --filter name=ledger", check=False)
