@@ -4,6 +4,7 @@ package wire
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -161,6 +162,7 @@ type Status struct {
 type Client struct {
 	Address string // host:port
 	Token   string
+	Sealed  bool // encrypt, because the way leaves this host
 	Patient bool // wait for as long as the machine takes no data, which it also does when its disk is slow
 }
 
@@ -180,10 +182,22 @@ func (c Client) dial(ctx context.Context) (*net.TCPConn, error) {
 		}
 	}
 	conn, err := d.DialContext(ctx, "tcp", c.Address)
+	if err != nil || !c.Sealed {
+		tcp, _ := conn.(*net.TCPConn)
+		return tcp, err
+	}
+	config, err := sealed(c.Token)
 	if err != nil {
 		return nil, err
 	}
-	return conn.(*net.TCPConn), nil
+	t := tls.Client(conn, config)
+	ctx, cancel := context.WithTimeout(ctx, silence)
+	defer cancel()
+	if err := t.HandshakeContext(ctx); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return unwrap(t)
 }
 
 // Stream starts a request that takes the connection over. The agent has said it is ready when this returns.

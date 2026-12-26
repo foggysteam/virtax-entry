@@ -1,9 +1,11 @@
 package wire
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net"
+	"strings"
 	"testing"
 	"time"
 )
@@ -40,5 +42,62 @@ func TestPatient(t *testing.T) {
 	conn.Close()
 	if n := <-got; n != size {
 		t.Fatalf("%d of %d bytes arrived", n, size)
+	}
+}
+
+// The memory that crosses a network must not be readable there, and nobody without the token may take it or give it.
+func TestSealed(t *testing.T) {
+	const token, secret = "0123456789abcdef0123456789abcdef", "the program's memory"
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	seen := make(chan string, 1) // by somebody on the way
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				tap, _ := net.Listen("tcp4", "127.0.0.1:0")
+				go func() {
+					c, _ := tap.Accept()
+					agent, err := Accept(c.(*net.TCPConn), token)
+					if err != nil {
+						c.Close()
+						return
+					}
+					defer agent.Close()
+					var q Request
+					if Read(agent, &q) == nil && q.Token == token {
+						Write(agent, Reply{Result: q.Args})
+					}
+				}()
+				on, _ := net.Dial("tcp4", tap.Addr().String())
+				var all bytes.Buffer
+				go func() { io.Copy(conn, on); conn.Close() }()
+				io.Copy(on, io.TeeReader(conn, &all))
+				on.Close()
+				select {
+				case seen <- all.String():
+				default:
+				}
+			}()
+		}
+	}()
+	var got string
+	if err := (Client{Address: l.Addr().String(), Token: token, Sealed: true}).Call(context.Background(), "x", secret, &got); err != nil || got != secret {
+		t.Fatalf("got %q, %v", got, err)
+	}
+	if on := <-seen; len(on) < 100 || strings.Contains(on, secret) || strings.Contains(on, token) {
+		t.Fatalf("on the way one can read %q", on)
+	}
+	if err := (Client{Address: l.Addr().String(), Token: "another token, which is just as long", Sealed: true}).Call(context.Background(), "x", secret, &got); err == nil {
+		t.Fatal("somebody without the token was answered")
+	}
+	if err := (Client{Address: l.Addr().String(), Token: token}).Call(context.Background(), "x", secret, &got); err != nil {
+		t.Fatalf("within one host it goes as it is, but: %v", err)
 	}
 }

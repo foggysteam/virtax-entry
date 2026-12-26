@@ -116,15 +116,21 @@ func (a *agent) save() error {
 }
 
 func (a *agent) serve(conn *net.TCPConn) {
-	defer conn.Close()
+	defer func() { conn.Close() }()
 	var q wire.Request
+	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	token, terr := os.ReadFile(at("token"))
+	if plain, err := wire.Accept(conn, string(token)); err != nil {
+		return
+	} else {
+		conn = plain
+	}
 	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 	if err := wire.Read(conn, &q); err != nil {
 		return
 	}
 	conn.SetReadDeadline(time.Time{})
-	token, err := os.ReadFile(at("token"))
-	if err != nil || len(token) < 32 || subtle.ConstantTimeCompare(token, []byte(q.Token)) != 1 {
+	if terr != nil || len(token) < 32 || subtle.ConstantTimeCompare(token, []byte(q.Token)) != 1 {
 		wire.Write(conn, wire.Reply{Error: "wrong token"})
 		return
 	}
