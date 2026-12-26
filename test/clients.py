@@ -1,5 +1,6 @@
 # Load on test/ledger.py, and the judge of it. Connections are opened once and never again, so one that breaks is seen.
 # Prints a line of JSON for each line it reads from its standard input. "mark" starts the measurement of the longest wait anew.
+# "slept" says that the machine has just woken up.
 import json, socket, sys, threading, time
 
 host, workers = sys.argv[1], int(sys.argv[2])
@@ -121,6 +122,11 @@ for command in sys.stdin:
         with lock:
             longest = slowest = 0.0
             kernels.clear()
+    if command.strip() == "slept":
+        # The program's clock stands still while its machine sleeps, as on any computer. It is compared from here on.
+        with lock:
+            clock.clear()
+            wrong[:] = [w for w in wrong if "clock jumped by -" not in w]
     if command.strip() == "end":
         # With nothing under way, the program's total has to be exactly what was asked here.
         stop = True

@@ -5,6 +5,6 @@ RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq 
     libnftables-dev libgnutls28-dev uuid-dev libbsd-dev libaio-dev >/dev/null
 RUN git clone -q --depth 1 -b v4.3.1 https://github.com/checkpoint-restore/criu.git /criu && [ "$(git -C /criu rev-parse HEAD)" = 3ce556b7e8291c1bfdca974962f6282d7802b69f ]
 COPY *.patch /patches/
-RUN cd /criu && git apply --verbose /patches/*.patch && make -j6 criu 2>&1 | tail -3 && strip criu/criu && criu/criu --version
+RUN cd /criu && git apply --verbose /patches/*.patch && { make -j6 criu >log 2>&1 || { grep -m5 "error:" log; exit 1; }; } && strip criu/criu && criu/criu --version
 FROM scratch
 COPY --from=build /criu/criu/criu /

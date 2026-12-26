@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 
@@ -70,8 +71,21 @@ func (m *move) dump(ctx context.Context, round int, last bool) (ckpt.Dumped, err
 	}
 	cmd := exec.CommandContext(ctx, m.CRIU, args...)
 	cmd.ExtraFiles = []*os.File{socket}
-	out, err := cmd.CombinedOutput()
+	// CRIU has helpers, and one that lost its CRIU can stay for ever. So nothing here waits for a pipe that such a helper
+	// holds, and all of them end when CRIU does.
+	said, err := os.Create(filepath.Join(dir, "said"))
 	if err != nil {
+		return ckpt.Dumped{}, err
+	}
+	defer said.Close()
+	cmd.Stdout, cmd.Stderr = said, said
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err = cmd.Start(); err == nil {
+		err = cmd.Wait()
+		unix.Kill(-cmd.Process.Pid, unix.SIGKILL)
+	}
+	if err != nil {
+		out, _ := os.ReadFile(said.Name())
 		if ctx.Err() != nil {
 			err = context.Cause(ctx)
 		}

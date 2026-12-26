@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -45,6 +46,8 @@ type inspected struct {
 	}
 }
 
+var errNotThere = errors.New("the Docker engine")
+
 func engine(ctx context.Context, method, path string, body, into any) error {
 	var send io.Reader
 	if body != nil {
@@ -71,6 +74,9 @@ func engine(ctx context.Context, method, path string, body, into any) error {
 	if r.StatusCode >= 300 {
 		var e struct{ Message string }
 		json.Unmarshal(raw, &e)
+		if r.StatusCode == http.StatusNotFound {
+			return fmt.Errorf("%w: %s", errNotThere, e.Message)
+		}
 		return fmt.Errorf("the Docker engine: %s: %s", r.Status, e.Message)
 	}
 	if into != nil {

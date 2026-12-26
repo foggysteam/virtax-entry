@@ -178,9 +178,6 @@ func (m *move) run(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			if err := m.agent.Call(ctx, "warm", wire.Warm{Bytes: int64(m.r.Rounds[0].Pages) * page}, nil); err != nil {
-				return err
-			}
 			return m.sendFiles(ctx)
 		})
 		if err != nil {
@@ -381,6 +378,12 @@ func (m *move) sendMemory(ctx context.Context) (int, error) {
 		m.Say("memory, round %d: %s, with a stop of %.0f ms", round+1, size(int64(d.Pages)*page), float64(d.FrozenUS)/1000)
 		if d.Pages <= fewPages || round+1 == mostRounds || round > 0 && d.Pages > before.Pages*3/4 {
 			return round + 1, nil
+		}
+		// The restore will need this much again. It takes a while, so a round comes after it.
+		if round == 0 {
+			if err := m.agent.Call(ctx, "warm", wire.Warm{Bytes: int64(d.Pages)*page + 64<<20}, nil); err != nil {
+				return 0, err
+			}
 		}
 		before = d
 	}

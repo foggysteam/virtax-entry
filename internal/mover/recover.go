@@ -45,11 +45,18 @@ func (j *journal) undo(ctx context.Context, say func(string, ...any)) error {
 		return errors.New("the move was committed: the copy has the connection, and the original may not have it back")
 	}
 	i, err := inspect(ctx, c.ID)
-	if err != nil {
+	gone := errors.Is(err, errNotThere)
+	if err != nil && !gone {
 		return err
 	}
 	alive := i.State.Running && i.State.Pid == c.PID
 	if alive {
+		if i.State.Paused {
+			// A CRIU that was killed leaves the container thawed, whatever Docker thinks. It must not run before all is well.
+			if err := os.WriteFile(filepath.Join("/sys/fs/cgroup", c.Cgroup, "cgroup.freeze"), []byte("1"), 0); err != nil {
+				return err
+			}
+		}
 		mended, err := c.mend()
 		if err != nil {
 			return err
@@ -66,7 +73,7 @@ func (j *journal) undo(ctx context.Context, say func(string, ...any)) error {
 			return err
 		}
 	}
-	if !c.OneTime {
+	if !c.OneTime && !gone {
 		if err := setRestart(ctx, c.ID, c.Restart); err != nil {
 			return err
 		}
@@ -149,7 +156,7 @@ func (j *journal) afterRestart(ctx context.Context, say func(string, ...any)) er
 		return fmt.Errorf("this host has restarted since %s moved. The copy in machine %s (%s) is the only one. This host does not lead its address there any more: point its clients at the machine", c.Name, j.Machine.Name, j.Machine.Address)
 	}
 	say("%s: this host restarted during the move. Its restart policy is set back", c.Name)
-	if !c.OneTime {
+	if _, err := inspect(ctx, c.ID); err == nil && !c.OneTime {
 		if err := setRestart(ctx, c.ID, c.Restart); err != nil {
 			return err
 		}
@@ -229,7 +236,7 @@ func Forget(ctx context.Context, name string) error {
 			return fmt.Errorf("%s has not moved", name)
 		}
 		// The original first. As long as it exists, the gate has to keep it silent.
-		if err := engine(ctx, "DELETE", "/containers/"+c.ID+"?force=true", nil, nil); err != nil {
+		if err := engine(ctx, "DELETE", "/containers/"+c.ID+"?force=true", nil, nil); err != nil && !errors.Is(err, errNotThere) {
 			return err
 		}
 		if err := c.reopen(ctx); err != nil {

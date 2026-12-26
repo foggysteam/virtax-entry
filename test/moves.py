@@ -28,6 +28,7 @@ def drop(options, machine):
             s.recv(1 << 16)
     elif machine:
         sh(f"vx machine stop {machine} --force --wait; vx machine remove {machine} --disks all")
+        time.sleep(2)  # virtax gives the memory back a moment later, and a small host has no room for the next machine before
 
 
 class World:

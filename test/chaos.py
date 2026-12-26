@@ -9,6 +9,7 @@ here = os.path.dirname(os.path.abspath(__file__))
 p = argparse.ArgumentParser()
 p.add_argument("--steps", action="store_true", help="die once before and once after every step, with and without the guard")
 p.add_argument("--random", type=int, default=0, help="this many kills at random moments")
+p.add_argument("--only", default="", help="of the ways to kill at random, only this one")
 p.add_argument("--seed", type=int, default=int(time.time()))
 p.add_argument("--workers", type=int, default=6)
 p.add_argument("--transplant", default=os.path.join(here, "..", "out", "transplant"))
@@ -26,11 +27,27 @@ def status():
 
 
 def kill(pattern):
+    hit = 0
     for pid in sh(f"pgrep -f '{pattern}'", check=False).split():
         try:
             os.kill(int(pid), signal.SIGKILL)
+            hit += 1
         except ProcessLookupError:
             pass
+    return hit
+
+
+def last_dump(move):
+    """Waits for the CRIU that takes the frozen container's state, and returns its process."""
+    while move.poll() is None:
+        for pid in filter(str.isdigit, os.listdir("/proc")):
+            try:
+                words = open(f"/proc/{pid}/cmdline").read().split("\0")
+            except OSError:
+                continue
+            if words[0].endswith("criu") and words[1] == "dump":
+                return int(pid)
+        time.sleep(0.001)
 
 
 def leftovers():
@@ -60,7 +77,15 @@ def trial(world, how, when, guard=True):
     log = open("/tmp/chaos.log", "w")
     world.say("mark")
     move = subprocess.Popen([a.transplant, "move", NAME, *a.flags], env=env, stdout=log, stderr=log)
-    if how != "step":
+    trial.hit = True
+    if how == "mid-dump":
+        pid = last_dump(move)
+        time.sleep(when)
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, TypeError):
+            trial.hit = False
+    elif how != "step":
         time.sleep(when)
         if how == "worker":
             for pid in sh(f"pgrep -P {move.pid}", check=False).split():
@@ -72,7 +97,7 @@ def trial(world, how, when, guard=True):
                 except ProcessLookupError:
                     pass
         elif how == "criu":
-            kill("criu (pre-)?dump")
+            trial.hit = kill("criu (pre-)?dump") > 0
         elif how == "all of it":
             kill("transplant move|criu (pre-)?dump|nft -f|ip -batch")
         elif how == "the machine":
@@ -86,6 +111,7 @@ def trial(world, how, when, guard=True):
     recovered = subprocess.run([a.transplant, "recover"], capture_output=True, text=True)
     log.write(recovered.stderr)
     log.close()
+    trial.mended = "mended" in open("/tmp/chaos.log").read()
     wrong = [f"recover: {recovered.stderr}"] if recovered.returncode else []
     s = status()
     owner = s["Owner"] if s else "original"
@@ -95,6 +121,8 @@ def trial(world, how, when, guard=True):
             wrong.append(f"the move ended with {move.returncode} before it came to {when}")
         if (owner == "moved") != (when in ("commit:after", "release:before", "release:after")):
             wrong.append(f"{owner} has the connection after a kill at {when}")
+    elif how == "mid-dump" and trial.hit and (move.returncode != 1 or owner != "original"):
+        wrong.append(f"the move ended with {move.returncode} although its CRIU was killed")
     elif move.returncode == 1 and how in ("worker", "mover and guard"):
         wrong.append("the move failed by itself")
     time.sleep(0.6)
@@ -122,18 +150,21 @@ def trial(world, how, when, guard=True):
 plan = []
 if a.steps:
     plan += [("step", f"{s}:{w}", g) for s in STEPS for w in ("before", "after") for g in (True, False)]
-hows = ["worker", "mover and guard", "criu", "all of it"] + (["the machine", "the agent"] if virtax else [])
+hows = ["worker", "mover and guard", "criu", "mid-dump", "all of it"] + (["the machine", "the agent"] if virtax else [])
+hows = [a.only] if a.only else hows
 world = World(workers=a.workers)
-t = time.time()
 if a.random:
-    # One move that nobody disturbs says how long a move takes, so that the kills fall all over it.
-    r = subprocess.run([a.transplant, "move", NAME, *a.flags, "--rehearse"], capture_output=True, text=True)
+    # One move that nobody disturbs says how long a move and its last copy take, so that the kills fall all over them.
+    r = subprocess.run([a.transplant, "move", NAME, *a.flags, "--rehearse", "--json"], capture_output=True, text=True)
     if r.returncode:
         raise SystemExit("the rehearsal failed: " + r.stderr)
-    span = float(re.search(r"([\d.]+)s  rehearsal", r.stderr)[1])
-    plan += [(rng.choice(hows), rng.uniform(0, span * 1.05), True) for _ in range(a.random)]
+    took = {s["name"]: s["ms"] / 1000 for s in json.loads(r.stdout)["steps"]}
+    span = sum(took.values())
+    for i in range(a.random):
+        how = hows[i % len(hows)]
+        plan.append((how, rng.uniform(0, took["copy"] * 0.8 if how == "mid-dump" else span * 1.05), True))
 rng.shuffle(plan)
-tally, failed, waits, requests = collections.Counter(), 0, [], 0
+tally, hits, failed, waits, requests = collections.Counter(), collections.Counter(), 0, [], 0
 for i, (how, when, guard) in enumerate(plan):
     if a.seconds and time.time() - began > a.seconds:
         print(f"stopped by the clock after {i} of {len(plan)}")
@@ -141,8 +172,9 @@ for i, (how, when, guard) in enumerate(plan):
     owner, wrong = trial(world, how, when, guard)
     tally[owner] += 1
     waits.append(getattr(trial, "held", 0))
-    label = when if how == "step" else f"{how} at {when:.2f} s"
-    print(f"{'FAIL' if wrong else 'ok  '} {i + 1:3} {label:28} {'' if guard else 'no guard':9} -> {owner}, longest wait {waits[-1]} ms, new connections {trial.new} ms", flush=True)
+    label = when if how == "step" else f"{how} at {when:.3f} s"
+    print(f"{'FAIL' if wrong else 'ok  '} {i + 1:3} {label:28} {'' if guard else 'no guard':9} -> {owner}, longest wait {waits[-1]} ms, new connections {trial.new} ms{'' if trial.hit else ', the kill hit nothing'}{', sockets mended' if trial.mended else ''}", flush=True)
+    hits["missed" if not trial.hit else "mended" if trial.mended else "hit"] += 1
     for w in wrong:
         print("       ", w)
     if wrong:
@@ -161,5 +193,5 @@ for i, (how, when, guard) in enumerate(plan):
             drop(a, s.get("MachineID") if owner == "moved" else None)
         if i + 1 < len(plan):
             world = World(workers=a.workers)
-print(json.dumps({"kills": sum(tally.values()), "failed": failed, "ended": dict(tally), "requests_answered": requests, "longest_wait_ms": max(waits, default=0), "seed": a.seed, "seconds": round(time.time() - began)}))
+print(json.dumps({"kills": sum(tally.values()), "failed": failed, "ended": dict(tally), "landed": dict(hits), "requests_answered": requests, "longest_wait_ms": max(waits, default=0), "seed": a.seed, "seconds": round(time.time() - began)}))
 sys.exit(1 if failed else 0)

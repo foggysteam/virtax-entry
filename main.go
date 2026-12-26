@@ -152,6 +152,8 @@ func move(args []string) error {
 // guard lets a second process do the move, and cleans up if that one is killed. If both are killed at once, transplant
 // recover does the same later.
 func guard(self string) error {
+	// If memory runs out during a move, the kernel should not pick the mover, or a CRIU at work in the container.
+	os.WriteFile("/proc/self/oom_score_adj", []byte("-1000"), 0)
 	signals := make(chan os.Signal, 4)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
 	cmd := exec.Command(self, os.Args[1:]...)

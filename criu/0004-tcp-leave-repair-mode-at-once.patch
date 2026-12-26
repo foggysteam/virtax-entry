@@ -1,0 +1,91 @@
+tcp: leave repair mode right after a socket was read, and keep the tasks frozen meanwhile
+
+With --leave-running and --network-lock skip nothing needs the sockets in repair
+mode until the end of the dump. If criu is killed in between, its tasks run on
+with them, get errors and close connections that were fine. The cgroup is frozen
+for as long as a socket is in repair mode, so that not even then a task can see it.
+
+diff --git a/criu/include/seize.h b/criu/include/seize.h
+index ccfbfda..0201f34 100644
+--- a/criu/include/seize.h
++++ b/criu/include/seize.h
+@@ -6,6 +6,7 @@ extern int checkpoint_devices(void);
+ struct pstree_item;
+ extern void pstree_switch_state(struct pstree_item *root_item, int st);
+ extern const char *get_real_freezer_state(void);
++extern int freezer_hold(bool hold);
+ extern bool alarm_timeouted(void);
+ 
+ extern char *task_comm_info(pid_t pid, char *comm, size_t size);
+diff --git a/criu/seize.c b/criu/seize.c
+index 6fc0942..4966165 100644
+--- a/criu/seize.c
++++ b/criu/seize.c
+@@ -264,6 +264,27 @@ static int freezer_restore_state(void)
+ 	return ret;
+ }
+ 
++/*
++ * Between seizing and the end of the dump the cgroup is thawed, for the
++ * parasites have to run, and only ptrace holds the tasks. It lets them go
++ * when criu is killed. While criu has something of theirs in a state they must
++ * not see, the cgroup is frozen again, and that outlives criu.
++ */
++int freezer_hold(bool hold)
++{
++	int fd, ret;
++
++	if (!opts.freeze_cgroup || !cgroup_v2 || origin_freezer_state != FROZEN)
++		return 0;
++
++	fd = freezer_open();
++	if (fd < 0)
++		return -1;
++	ret = freezer_write_state(fd, hold ? FROZEN : THAWED);
++	close(fd);
++	return ret;
++}
++
+ static FILE *freezer_open_thread_list(char *root_path)
+ {
+ 	char path[PATH_MAX];
+diff --git a/criu/sk-tcp.c b/criu/sk-tcp.c
+index 9c8bad1..73bbc23 100644
+--- a/criu/sk-tcp.c
++++ b/criu/sk-tcp.c
+@@ -23,6 +23,7 @@
+ #include "kerndat.h"
+ #include "restorer.h"
+ #include "rst-malloc.h"
++#include "seize.h"
+ 
+ #include "protobuf.h"
+ #include "images/tcp-stream.pb-c.h"
+@@ -253,6 +254,27 @@ int dump_one_tcp(int fd, struct inet_sk_desc *sk, SkOptsEntry *soe)
+ 
+ 	pr_info("Dumping TCP connection\n");
+ 
++	/*
++	 * If the tasks live on, and somebody else keeps the network quiet,
++	 * there is no reason to hold the socket in repair mode any longer than
++	 * it takes to read it. A task that ran with such a socket, because criu
++	 * was killed, would get errors from it and close it.
++	 */
++	if (opts.final_state == TASK_ALIVE && opts.network_lock_method == NETWORK_LOCK_SKIP) {
++		int ret;
++
++		if (freezer_hold(true))
++			return -1;
++		ret = tcp_repair_established(fd, sk);
++		if (!ret) {
++			ret = dump_tcp_conn_state(sk);
++			tcp_unlock_one(sk);
++		}
++		if (freezer_hold(false))
++			return -1;
++		return ret;
++	}
++
+ 	if (tcp_repair_established(fd, sk))
+ 		return -1;
+ 
