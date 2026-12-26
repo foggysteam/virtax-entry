@@ -1,0 +1,228 @@
+package land
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"golang.org/x/sys/unix"
+
+	"transplant/internal/run"
+	"transplant/internal/wire"
+)
+
+const netns = "ctr"
+
+// prepare does everything that can be done before the container stops: directories, cgroup, network, runtime bundle.
+func (a *agent) prepare(ctx context.Context, p wire.Prepare) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.state != nil {
+		return errors.New("this machine already holds a container")
+	}
+	if err := clean(ctx); err != nil {
+		return err
+	}
+	for _, dir := range []string{"rootfs", "binds", "images", "bundle"} {
+		if err := os.MkdirAll(at(dir), 0o755); err != nil {
+			return err
+		}
+	}
+	// The runtime mounts volumes as slaves, and a slave needs a shared mount to belong to.
+	if err := unix.Mount(at("binds"), at("binds"), "", unix.MS_BIND, ""); err != nil {
+		return err
+	}
+	if err := unix.Mount("", at("binds"), "", unix.MS_SHARED, ""); err != nil {
+		return err
+	}
+	for i, t := range p.Trees {
+		if t.Memory > 0 {
+			if err := os.MkdirAll(tree(i), 0o755); err != nil {
+				return err
+			}
+			if err := unix.Mount("shm", tree(i), "tmpfs", unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, fmt.Sprintf("size=%d", t.Memory)); err != nil {
+				return err
+			}
+		}
+	}
+	s := &state{Prepare: p}
+	spec, masked, sysctls, err := bundle(p)
+	if err != nil {
+		return err
+	}
+	host, err := hello(wire.Hello{Masked: masked})
+	if err != nil {
+		return err
+	}
+	s.AppArmor, s.Missing = host.AppArmor, host.Missing
+	if err := os.WriteFile(at("bundle", "config.json"), spec, 0o600); err != nil {
+		return err
+	}
+	if err := makeCgroup(p.Cgroup); err != nil {
+		return err
+	}
+	if err := network(ctx, p, sysctls); err != nil {
+		return err
+	}
+	a.state = s
+	return a.save()
+}
+
+// bundle fits the runtime's own description of the container to this machine.
+func bundle(p wire.Prepare) (spec []byte, masked []string, sysctls map[string]string, err error) {
+	var c map[string]any
+	d := json.NewDecoder(bytes.NewReader(p.Spec))
+	d.UseNumber() // limits such as 9223372036854771712 do not survive a float
+	if err := d.Decode(&c); err != nil {
+		return nil, nil, nil, err
+	}
+	object := func(v any) map[string]any { m, _ := v.(map[string]any); return m }
+	list := func(v any) []any { l, _ := v.([]any); return l }
+	root, linux, process := object(c["root"]), object(c["linux"]), object(c["process"])
+	if root == nil || linux == nil || process == nil {
+		return nil, nil, nil, errors.New("the runtime's config.json has no root, linux or process")
+	}
+	delete(c, "hooks")
+	root["path"] = tree(0)
+	if lsm, _ := os.ReadFile("/sys/kernel/security/lsm"); !strings.Contains(string(lsm), "apparmor") {
+		delete(process, "apparmorProfile")
+	}
+	for _, ns := range list(linux["namespaces"]) {
+		if n := object(ns); n["type"] == "network" {
+			n["path"] = "/run/netns/" + netns
+		}
+	}
+	next := 1
+	for _, m := range list(c["mounts"]) {
+		if mount := object(m); mount["type"] == "bind" {
+			if next >= len(p.Trees) || p.Trees[next].At != mount["destination"] {
+				return nil, nil, nil, fmt.Errorf("no files were announced for %v", mount["destination"])
+			}
+			mount["source"] = tree(next)
+			next++
+		}
+	}
+	linux["cgroupsPath"] = p.Cgroup
+	for _, path := range list(linux["maskedPaths"]) {
+		if text, ok := path.(string); ok {
+			masked = append(masked, text)
+		}
+	}
+	sysctls = map[string]string{}
+	for name, value := range object(linux["sysctl"]) {
+		if text, ok := value.(string); ok && strings.HasPrefix(name, "net.") {
+			sysctls[name] = text
+		}
+	}
+	spec, err = json.Marshal(c)
+	return spec, masked, sysctls, err
+}
+
+// makeCgroup gives the container the cgroup path it had, with every controller this kernel has.
+func makeCgroup(path string) error {
+	const mount = "/sys/fs/cgroup"
+	if _, err := os.Stat(mount + "/cgroup.controllers"); err != nil {
+		if err := os.MkdirAll(mount, 0o755); err != nil {
+			return err
+		}
+		if err := unix.Mount("cgroup2", mount, "cgroup2", 0, ""); err != nil {
+			return fmt.Errorf("mount cgroup2: %w", err)
+		}
+	}
+	dir := mount
+	for _, part := range append([]string{""}, strings.Split(strings.Trim(filepath.Dir(path), "/."), "/")...) {
+		dir = filepath.Join(dir, part)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+		controllers, err := os.ReadFile(dir + "/cgroup.controllers")
+		if err != nil {
+			return err
+		}
+		for _, c := range strings.Fields(string(controllers)) {
+			// One at a time: a controller that cannot be passed on must not keep the others back.
+			os.WriteFile(dir+"/cgroup.subtree_control", []byte("+"+c), 0)
+		}
+	}
+	return nil
+}
+
+// network gives the container's network namespace the interfaces it had, each at the end of a tunnel to the bridge it was on.
+// Its first packets wait in the kernel's queue for the gateway's hardware address, which release fills in.
+func network(ctx context.Context, p wire.Prepare, sysctls map[string]string) error {
+	run.Out(ctx, "ip", "netns", "del", netns)
+	if _, err := run.Out(ctx, "ip", "netns", "add", netns); err != nil {
+		return err
+	}
+	var routes []struct{ Dev string }
+	if err := run.JSON(ctx, &routes, "ip", "-j", "route", "get", p.OldHost); err != nil || len(routes) == 0 {
+		return fmt.Errorf("no route to the old host %s: %v", p.OldHost, err)
+	}
+	var lines strings.Builder
+	for i, n := range p.Nets {
+		fmt.Fprintf(&lines, "link add tp%d mtu %d type vxlan id %d remote %s dstport 4789 srcport 4789 4790 dev %s nolearning\n", i, n.MTU, n.VNI, p.OldHost, routes[0].Dev)
+		fmt.Fprintf(&lines, "link set tp%d netns %s name %s\n", i, netns, n.Name)
+	}
+	if _, err := run.In(ctx, lines.String(), "ip", "-batch", "-"); err != nil {
+		return err
+	}
+	for name, value := range sysctls {
+		if _, err := run.In(ctx, value, "ip", "netns", "exec", netns, "tee", "/proc/sys/"+strings.ReplaceAll(name, ".", "/")); err != nil {
+			return err
+		}
+	}
+	for _, n := range p.Nets {
+		if _, err := run.In(ctx, "3600", "ip", "netns", "exec", netns, "tee", "/proc/sys/net/ipv4/neigh/"+n.Name+"/mcast_solicit"); err != nil {
+			return err
+		}
+	}
+	if _, err := run.In(ctx, "link set lo up\n"+addresses(p), "ip", "-n", netns, "-batch", "-"); err != nil {
+		return err
+	}
+	return nil
+}
+
+func addresses(p wire.Prepare) string {
+	var lines strings.Builder
+	for _, n := range p.Nets {
+		fmt.Fprintf(&lines, "link set %s address %s up\n", n.Name, n.MAC)
+		fmt.Fprintf(&lines, "addr add %s dev %s\n", n.Address, n.Name)
+	}
+	for _, n := range p.Nets {
+		for _, r := range n.Routes {
+			if r.Via != "" {
+				fmt.Fprintf(&lines, "route replace %s via %s dev %s\n", r.To, r.Via, n.Name)
+			} else {
+				fmt.Fprintf(&lines, "route replace %s dev %s\n", r.To, n.Name)
+			}
+		}
+	}
+	return lines.String()
+}
+
+// release lets the copy speak. The mover calls it only after it opened the gate on the old host, so a packet sent before
+// that would have been dropped there anyway.
+func (a *agent) release(ctx context.Context) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.state == nil {
+		return errors.New("nothing to release")
+	}
+	var lines strings.Builder
+	for _, n := range a.state.Nets {
+		if n.Gateway != "" {
+			fmt.Fprintf(&lines, "neigh replace %s lladdr %s dev %s nud reachable\n", n.Gateway, n.GatewayMAC, n.Name)
+		}
+	}
+	if _, err := run.In(ctx, lines.String(), "ip", "-n", netns, "-batch", "-"); err != nil {
+		return err
+	}
+	a.state.Released = true
+	a.openPorts()
+	return a.save()
+}

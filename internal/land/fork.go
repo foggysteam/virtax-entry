@@ -1,0 +1,148 @@
+package land
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"os"
+	"runtime"
+	"strings"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"transplant/internal/run"
+)
+
+// A fork wakes up in the middle of the original's life: same processes, same open connections, same tunnel. What it must
+// never do is answer the original's clients. Two walls stand in its way before this code runs at all: virtax drops what a
+// machine sends to a host that did not write to it first, and the old host takes tunnel packets from one machine only.
+// So this is not what keeps a fork quiet. It gives the fork a network of its own, so that it is of use.
+func (a *agent) watchForFork() {
+	for range time.Tick(100 * time.Millisecond) {
+		a.mu.Lock()
+		if s := a.state; s != nil && s.Released && !s.Fork {
+			if own := ownAddress(); own != "" && own != s.Machine {
+				if err := a.becomeFork(context.Background(), own); err != nil {
+					fmt.Fprintln(os.Stderr, "transplant: this fork has no network:", err)
+				}
+			}
+		}
+		a.mu.Unlock()
+	}
+}
+
+func ownAddress() string {
+	all, err := net.InterfaceAddrs()
+	if err != nil {
+		return ""
+	}
+	for _, x := range all {
+		n, ok := x.(*net.IPNet)
+		if ok && n.IP.To4() != nil && !n.IP.IsLoopback() && !strings.HasPrefix(n.IP.String(), "169.254.") {
+			return n.IP.String()
+		}
+	}
+	return ""
+}
+
+// becomeFork swaps each tunnel for a pair of interfaces that ends in this machine. The container keeps its addresses, new
+// connections leave under the fork's own address, and the original's connections are reset when the fork tries to use them.
+func (a *agent) becomeFork(ctx context.Context, own string) error {
+	s := a.state
+	s.Fork, s.Machine = true, own
+	if err := a.save(); err != nil {
+		return err
+	}
+	var outside, inside, rules strings.Builder
+	for i, n := range s.Nets {
+		fmt.Fprintf(&inside, "link del %s\n", n.Name)
+		fmt.Fprintf(&outside, "link add fk%d mtu %d type veth peer name %s mtu %d netns %s\n", i, n.MTU, n.Name, n.MTU, netns)
+		if n.GatewayMAC != "" {
+			fmt.Fprintf(&outside, "link set fk%d address %s\n", i, n.GatewayMAC)
+		}
+		fmt.Fprintf(&outside, "link set fk%d up\n", i)
+		if n.Gateway != "" {
+			fmt.Fprintf(&outside, "addr add %s/32 dev fk%d\n", n.Gateway, i)
+		}
+		ip, _, _ := strings.Cut(n.Address, "/")
+		fmt.Fprintf(&outside, "route replace %s/32 dev fk%d\n", ip, i)
+		fmt.Fprintf(&rules, "  chain in%d { type filter hook forward priority 0; iifname \"fk%d\" meta l4proto tcp ct state invalid reject with tcp reset; }\n", i, i)
+		fmt.Fprintf(&rules, "  chain out%d { type nat hook postrouting priority 100; ip saddr %s oifname != \"fk%d\" masquerade; }\n", i, ip, i)
+	}
+	if _, err := run.In(ctx, inside.String(), "ip", "-n", netns, "-batch", "-"); err != nil {
+		return err
+	}
+	if _, err := run.In(ctx, outside.String(), "ip", "-batch", "-"); err != nil {
+		return err
+	}
+	if _, err := run.In(ctx, addresses(s.Prepare), "ip", "-n", netns, "-batch", "-"); err != nil {
+		return err
+	}
+	os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1"), 0)
+	if _, err := run.In(ctx, "table inet fork\ndelete table inet fork\ntable inet fork {\n"+rules.String()+"}\n", "nft", "-f", "-"); err != nil {
+		return err
+	}
+	// A connection this machine never saw begin is not picked up in the middle: that is what makes it invalid above.
+	return os.WriteFile("/proc/sys/net/netfilter/nf_conntrack_tcp_loose", []byte("0"), 0)
+}
+
+// openPorts makes the container's ports answer at the machine's own address too, as vx machine tunnel and forks need.
+func (a *agent) openPorts() {
+	if len(a.state.Nets) == 0 {
+		return
+	}
+	ip, _, _ := strings.Cut(a.state.Nets[0].Address, "/")
+	for _, port := range a.state.Ports {
+		if a.ports[port] != nil {
+			continue
+		}
+		l, err := net.Listen("tcp4", fmt.Sprintf(":%d", port))
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "transplant:", err)
+			continue
+		}
+		a.ports[port] = l
+		go func() {
+			for {
+				conn, err := l.Accept()
+				if err != nil {
+					return
+				}
+				go func() {
+					to, err := dialInside(fmt.Sprintf("%s:%d", ip, port))
+					if err != nil {
+						conn.Close()
+						return
+					}
+					copyBoth(conn, to)
+				}()
+			}
+		}()
+	}
+}
+
+// dialInside connects from within the container's network namespace. The thread that entered it is thrown away afterwards.
+func dialInside(address string) (net.Conn, error) {
+	type result struct {
+		conn net.Conn
+		err  error
+	}
+	got := make(chan result, 1)
+	go func() {
+		runtime.LockOSThread()
+		ns, err := os.Open("/run/netns/" + netns)
+		if err == nil {
+			err = unix.Setns(int(ns.Fd()), unix.CLONE_NEWNET)
+			ns.Close()
+		}
+		if err != nil {
+			got <- result{err: err}
+			return
+		}
+		conn, err := net.DialTimeout("tcp4", address, 3*time.Second)
+		got <- result{conn, err}
+	}()
+	r := <-got
+	return r.conn, r.err
+}

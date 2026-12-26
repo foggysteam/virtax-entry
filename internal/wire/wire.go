@@ -1,0 +1,218 @@
+// Package wire is how the mover on the old host speaks to the agent inside the machine: one request per TCP connection, a
+// length and then JSON, with the token both know. Some requests then hand the connection over to a stream.
+package wire
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+const (
+	Port    = 4787
+	largest = 16 << 20
+)
+
+type Request struct {
+	Token string
+	Op    string
+	Args  json.RawMessage
+}
+
+type Reply struct {
+	Error  string          `json:",omitempty"`
+	Result json.RawMessage `json:",omitempty"`
+}
+
+func Write(w io.Writer, v any) error {
+	body, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	_, err = w.Write(append(binary.BigEndian.AppendUint32(nil, uint32(len(body))), body...))
+	return err
+}
+
+func Read(r io.Reader, into any) error {
+	var head [4]byte
+	if _, err := io.ReadFull(r, head[:]); err != nil {
+		return err
+	}
+	size := binary.BigEndian.Uint32(head[:])
+	if size > largest {
+		return fmt.Errorf("a message of %d bytes is too large", size)
+	}
+	body := make([]byte, size)
+	if _, err := io.ReadFull(r, body); err != nil {
+		return err
+	}
+	return json.Unmarshal(body, into)
+}
+
+// Hello is what the mover asks first, and Host what it learns from it.
+type Hello struct {
+	Masked []string // paths the container's runtime hides
+}
+
+type Host struct {
+	Kernel   string
+	AppArmor bool
+	Missing  []string // which of Masked this kernel does not have
+	Disk     int64    // bytes free
+	Memory   int64    // bytes free
+}
+
+// Tree is one directory or file that belongs to the container. Number 0 is its root file system.
+type Tree struct {
+	At     string // where the container sees it
+	Memory int64  // more than 0: it is a file system in memory of this size, and must be one again
+}
+
+type Route struct{ To, Via string }
+
+// Net is one network interface of the container, with the tunnel that carries it.
+type Net struct {
+	Name       string
+	MAC        string
+	MTU        int
+	Address    string // with its prefix length
+	Gateway    string
+	GatewayMAC string
+	Routes     []Route
+	VNI        int
+}
+
+// Prepare is everything about the container that does not change while it is copied.
+type Prepare struct {
+	Name    string
+	Spec    json.RawMessage // the runtime's config.json
+	Cgroup  string
+	Trees   []Tree
+	Nets    []Net
+	Ports   []int
+	OldHost string // where the tunnels lead
+	Machine string // this machine's own address: when it changes, this is a fork
+}
+
+type Files struct {
+	Images bool // a checkpoint of this round, and not the container's own files
+	Round  int
+}
+
+type Pages struct{ Round int }
+
+type Restore struct {
+	Round int
+	Stdio []string // what the container's first three descriptors were
+}
+
+type Restored struct {
+	Processes int
+	Changed   []string // what had to be left behind for this kernel
+	FitMS     int64
+	RestoreMS int64
+}
+
+type Status struct {
+	Name     string
+	Running  bool
+	Released bool
+	Fork     bool
+	PID      int
+}
+
+// Client reaches the agent of one machine.
+type Client struct {
+	Address string // host:port
+	Token   string
+}
+
+// A machine that died answers nothing. This bounds how long the mover waits before it knows.
+const silence = 4 * time.Second
+
+func (c Client) dial(ctx context.Context) (*net.TCPConn, error) {
+	d := net.Dialer{
+		Timeout:         silence,
+		KeepAliveConfig: net.KeepAliveConfig{Enable: true, Idle: time.Second, Interval: time.Second, Count: 3},
+		Control: func(_, _ string, raw syscall.RawConn) error {
+			return raw.Control(func(fd uintptr) {
+				unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_USER_TIMEOUT, int(silence.Milliseconds()))
+			})
+		},
+	}
+	conn, err := d.DialContext(ctx, "tcp", c.Address)
+	if err != nil {
+		return nil, err
+	}
+	return conn.(*net.TCPConn), nil
+}
+
+// Stream starts a request that takes the connection over. The agent has said it is ready when this returns.
+func (c Client) Stream(ctx context.Context, op string, args any) (*net.TCPConn, error) {
+	body, err := json.Marshal(args)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := c.dial(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("the machine's agent: %w", err)
+	}
+	stop := context.AfterFunc(ctx, func() { conn.SetDeadline(time.Unix(1, 0)) })
+	defer stop()
+	if err = Write(conn, Request{Token: c.Token, Op: op, Args: body}); err == nil {
+		err = Answer(conn, nil)
+	}
+	if err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("%s: %w", op, err)
+	}
+	return conn, nil
+}
+
+// Call makes a request and waits for its answer.
+func (c Client) Call(ctx context.Context, op string, args, result any) error {
+	body, err := json.Marshal(args)
+	if err != nil {
+		return err
+	}
+	conn, err := c.dial(ctx)
+	if err != nil {
+		return fmt.Errorf("the machine's agent: %w", err)
+	}
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { conn.SetDeadline(time.Unix(1, 0)) })
+	defer stop()
+	if err = Write(conn, Request{Token: c.Token, Op: op, Args: body}); err == nil {
+		err = Answer(conn, result)
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			err = context.Cause(ctx)
+		}
+		return fmt.Errorf("%s: %w", op, err)
+	}
+	return nil
+}
+
+// Answer reads one reply.
+func Answer(r io.Reader, result any) error {
+	var reply Reply
+	if err := Read(r, &reply); err != nil {
+		return fmt.Errorf("no answer from the machine: %w", err)
+	}
+	if reply.Error != "" {
+		return errors.New(reply.Error)
+	}
+	if result != nil {
+		return json.Unmarshal(reply.Result, result)
+	}
+	return nil
+}
