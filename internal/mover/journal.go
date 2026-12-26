@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -29,12 +30,25 @@ type journal struct {
 }
 
 // started says when a process started, in the kernel's words, or nothing if there is none. With the number it makes sure
-// that a process is still the same one.
+// that a process is still the same one. One that was killed may be there for some time yet, while the kernel ends what it was
+// doing, such as a write to a slow disk. It counts as gone.
 func started(pid int) string {
 	raw, _ := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
 	f := strings.Fields(string(raw[strings.LastIndexByte(string(raw), ')')+1:]))
 	if len(f) < 20 || f[0] == "Z" {
 		return ""
+	}
+	const exiting, kill = 4, 1 << (unix.SIGKILL - 1)
+	if flags, _ := strconv.ParseUint(f[6], 10, 64); flags&exiting != 0 {
+		return ""
+	}
+	status, _ := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+	for _, line := range strings.Split(string(status), "\n") {
+		if name, value, _ := strings.Cut(line, ":"); name == "SigPnd" || name == "ShdPnd" {
+			if pending, _ := strconv.ParseUint(strings.TrimSpace(value), 16, 64); pending&kill != 0 {
+				return ""
+			}
+		}
 	}
 	return f[19]
 }

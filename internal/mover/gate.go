@@ -129,7 +129,10 @@ add rule netdev %[1]s old_new_%[2]d tcp flags & (syn | ack) == syn drop
 		return err
 	}
 	for began := time.Now(); time.Since(began) < time.Second; time.Sleep(500 * time.Microsecond) {
-		half, unaccepted, _ := c.connections()
+		half, unaccepted, _, err := c.connections()
+		if err != nil {
+			return err
+		}
 		if half+unaccepted == 0 || half == 0 && time.Since(began) > 300*time.Millisecond {
 			break
 		}

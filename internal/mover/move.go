@@ -306,7 +306,7 @@ func (m *move) run(ctx context.Context) error {
 	}
 	if m.Rehearse {
 		m.r.HeldMS = ms(time.Since(began))
-		say("rehearsal: the copy runs in the machine with %d processes, after %.0f ms. Now it is given up", back.Processes, m.r.HeldMS)
+		say("rehearsal: the copy runs in the machine with %s, after %.0f ms. Now it is given up", processes(back.Processes), m.r.HeldMS)
 		return nil
 	}
 
@@ -321,7 +321,7 @@ func (m *move) run(ctx context.Context) error {
 	m.r.HeldMS = ms(time.Since(began))
 	c.endOriginal(ctx)
 	m.j.Step = "done"
-	say("moved: %d processes, held still for %.0f ms", back.Processes, m.r.HeldMS)
+	say("moved: %s, held still for %.0f ms", processes(back.Processes), m.r.HeldMS)
 	return m.j.write()
 }
 
@@ -445,6 +445,13 @@ func (m *move) sendMemory(ctx context.Context) (int, error) {
 	}
 }
 
+func processes(n int) string {
+	if n == 1 {
+		return "1 process"
+	}
+	return fmt.Sprint(n, " processes")
+}
+
 // needs is how much memory the processes will take in the machine, with their page tables, and CRIU while it makes them.
 func (m *move) needs() int64 { return m.c.Memory + m.c.Memory/64 + 64<<20 }
 
@@ -459,10 +466,11 @@ func (m *move) pause(ctx context.Context) error {
 	if len(others) > 0 {
 		return fmt.Errorf("%w: %s", errStrangers, strings.Join(others, ", "))
 	}
-	if _, unaccepted, _ := m.c.connections(); unaccepted > 0 {
-		return errUnaccepted
+	_, unaccepted, _, err := m.c.connections()
+	if err == nil && unaccepted > 0 {
+		err = errUnaccepted
 	}
-	return nil
+	return err
 }
 
 // copyLast sends what is left, memory and files side by side, while nothing in the container moves.

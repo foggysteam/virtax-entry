@@ -466,32 +466,8 @@ func (c *container) here(path string) string {
 // settle waits until everything the container has written to its connections is acknowledged, but not longer than most.
 func (c *container) settle(most time.Duration) {
 	for end := time.Now().Add(most); time.Now().Before(end); time.Sleep(500 * time.Microsecond) {
-		if _, _, unacknowledged := c.connections(); unacknowledged == 0 {
+		if _, _, unacknowledged, err := c.connections(); err != nil || unacknowledged == 0 {
 			return
 		}
 	}
-}
-
-// connections counts those that are half open, those that wait to be accepted, and those with data on its way.
-func (c *container) connections() (half, unaccepted, unacknowledged int) {
-	for _, name := range []string{"tcp", "tcp6"} {
-		raw, _ := os.ReadFile(fmt.Sprintf("/proc/%d/net/%s", c.PID, name))
-		for _, line := range strings.Split(string(raw), "\n") {
-			// number, local address, remote address, state, bytes to send:bytes to read
-			f := strings.Fields(line)
-			if len(f) < 5 {
-				continue
-			}
-			send, read, _ := strings.Cut(f[4], ":")
-			switch {
-			case f[3] == "03":
-				half++
-			case f[3] == "0A" && read != "00000000": // of a listening socket, this is how many wait
-				unaccepted++
-			case f[3] == "01" && send != "00000000":
-				unacknowledged++
-			}
-		}
-	}
-	return
 }
