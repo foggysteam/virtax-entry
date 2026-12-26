@@ -27,7 +27,7 @@ import (
 // the patched CRIU and this program.
 const (
 	baseImage = "docker.io/library/ubuntu:26.04"
-	packages  = "runc iproute2 nftables ca-certificates criu"
+	packages  = "runc iproute2 nftables ca-certificates"
 )
 
 type machine struct {

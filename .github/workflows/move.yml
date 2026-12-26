@@ -1,10 +1,10 @@
-name: move
+name: demo
 on:
   workflow_dispatch:
     inputs:
       run:
-        description: what to run as root, with virtax installed and transplant built
-        default: python3 -u test/chaos.py --steps --seconds 240
+        description: the demo, or a test such as python3 -u test/chaos.py --steps --seconds 240
+        default: demo/run.sh
 permissions:
   contents: read
 jobs:
@@ -14,24 +14,29 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: test -z "$(gofmt -l .)" && go vet ./... && sudo env PATH="$PATH" GOCACHE="$(go env GOCACHE)" GOMODCACHE="$(go env GOMODCACHE)" go test ./...
-  move:
+  virtax:
     runs-on: ubuntu-26.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
-      - name: virtax, transplant, patched CRIU and room on the disk, side by side
+      - name: install virtax, build transplant and its CRIU, make room on the disk, side by side
         run: |
           df -h / | tail -1; lscpu | grep '^Model name'; nproc; free -h | sed -n 2p; uname -r
           for d in /usr/local/lib/android /usr/share/dotnet /usr/share/swift /opt/hostedtoolcache/CodeQL /usr/local/.ghcup /opt/microsoft /opt/google; do sudo rm -rf $d & done
-          mkdir -p out
-          (CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o out/transplant .; docker build -q -o out criu > criu.log 2>&1 || tail -20 criu.log; ls -l out) &
+          (docker build -q -o out . > build.log 2>&1 || tail -20 build.log; ls -l out) &
           (for i in python:3.13-alpine postgres:18-alpine redis:8-alpine node:24-alpine; do docker pull -q $i; done) &
-          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends openssh-server jq criu nftables >/dev/null
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends openssh-server jq nftables >/dev/null
           WAIT=120 bash test/virtax-up.sh; wait; df -h / | tail -1
       - name: run
+        shell: bash
         env:
           RUN: ${{ inputs.run }}
-        run: sudo bash -c '. "$0"; eval "$1"' ~/virtax/virtax.env "$RUN"
+        run: | # the demo as anybody would start it, and the tests as root
+          . ~/virtax/virtax.env
+          case "$RUN" in demo/*) $RUN;; *) sudo bash -c '. "$0"; eval "$1"' ~/virtax/virtax.env "$RUN";; esac 2>&1 | tee run.log
+      - name: summary
+        if: always()
+        run: (echo '```'; sed 's/\x1b\[[0-9;]*m//g' run.log | tail -300; echo '```') >> "$GITHUB_STEP_SUMMARY"
       - name: why
         if: failure() || cancelled()
         timeout-minutes: 2

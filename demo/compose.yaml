@@ -1,0 +1,26 @@
+# An ordinary stack. Nothing in it knows about transplant or virtax. Only db will move.
+name: transplant-demo
+services:
+  db:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment: {POSTGRES_PASSWORD: "${PGPASSWORD:?}"}
+    ports: ["54320:5432"]
+    volumes: ["data:/var/lib/postgresql"]
+    healthcheck: {test: pg_isready -h 127.0.0.1 -U postgres, interval: 5s, start_period: 60s, start_interval: 500ms}
+  # Postgres's own benchmark as the customers: 8 connections, each opened once, that pay amounts into accounts. It finds db by name.
+  # If a connection broke, or an answer were wrong, it would say so. At the end it says how many payments were confirmed.
+  shop:
+    image: postgres:18-alpine
+    environment: {PGHOST: db, PGUSER: postgres, PGPASSWORD: "${PGPASSWORD:?}"}
+    depends_on: {db: {condition: service_healthy}}
+    command: ["sh", "-c", "pgbench -i -q -s 5 && exec pgbench -n -c 8 -j 2 -R 300 -T 3600 -P 1 -l --log-prefix=/tmp/payments"]
+  # Somebody with psql, outside the stack, who comes in through the published port.
+  you:
+    image: postgres:18-alpine
+    network_mode: host
+    init: true
+    environment: {PGUSER: postgres, PGPASSWORD: "${PGPASSWORD:?}", PGCONNECT_TIMEOUT: 10}
+    command: sleep infinity
+volumes:
+  data:
