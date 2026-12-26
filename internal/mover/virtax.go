@@ -228,8 +228,8 @@ func (m *move) makeMachine(ctx context.Context) error {
 	}
 	memory := m.Memory
 	if memory == 0 {
-		// Twice: the checkpoint and the processes made from it are there at the same time.
-		memory = max(1<<30, m.c.Memory*2+768<<20)
+		// Twice: the checkpoint and the processes made from it are there at the same time. And what the rounds send again.
+		memory = max(1<<30, m.c.Memory*2+m.c.Memory/16+768<<20)
 	}
 	const mib = 1 << 20
 	var disk, made named

@@ -48,3 +48,35 @@ func TestFeed(t *testing.T) {
 	// Without anything to give, it ends all the same.
 	w.feed(func() int64 { return 0 })()
 }
+
+// What is freed for a restore never makes up a whole block, which the host would take back. In the end nothing stays.
+func TestHollow(t *testing.T) {
+	w := &warmth{}
+	w.gather(64<<20, 0, 0)
+	before, present := map[uint64]bool{}, 0
+	for _, b := range w.parts {
+		for _, at := range frames(b) {
+			if at != 0 {
+				before[at/block], present = true, present+1
+			}
+		}
+	}
+	if present == 0 {
+		t.Skip("only an administrator learns where in memory a page is")
+	}
+	w.spend(1 << 40)
+	after, left := map[uint64]bool{}, 0
+	for _, b := range w.spent {
+		for _, at := range frames(b) {
+			if at != 0 {
+				after[at/block], left = true, left+1
+			}
+		}
+	}
+	if len(after) != len(before) || left != len(after) {
+		t.Errorf("%d pages in %d blocks were there, and %d pages in %d blocks stayed", present, len(before), left, len(after))
+	}
+	if present < 64<<20/page {
+		t.Errorf("only %d pages of 64 MiB were there", present)
+	}
+}

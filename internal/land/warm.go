@@ -1,25 +1,35 @@
 package land
 
 import (
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
 
 // A machine has to fetch each page of memory from its host the first time it uses it, which takes most of the time of a
 // restore. So the agent fetches as much as the restore will need while the container still runs elsewhere. It has to hold on
-// to it until then: memory that is free for two seconds goes back to the host.
+// to it until then: memory that is free for two seconds goes back to the host. The host takes whole blocks only, of 2 MiB or
+// more. So what is freed for the restore is freed with holes: one page of each such block stays here until the end.
 type warmth struct {
-	mu    sync.Mutex
-	parts [][]byte
+	mu     sync.Mutex
+	parts  [][]byte
+	spent  [][]byte        // they still hold a page here and there
+	blocks map[uint64]bool // of the machine's memory, that have such a page
 }
 
-const part = 4 << 20
+const (
+	part = 4 << 20
+	page = 4 << 10
+	// 2 MiB, in pages
+	block = 512
+)
 
 func (w *warmth) gather(bytes, leave, need int64) {
 	victim("1000")
@@ -56,8 +66,10 @@ func (w *warmth) spend(bytes int64) bool {
 	defer w.mu.Unlock()
 	any := len(w.parts) > 0
 	for ; bytes > 0 && len(w.parts) > 0; bytes -= part {
-		unix.Munmap(w.parts[len(w.parts)-1])
+		b := w.parts[len(w.parts)-1]
 		w.parts = w.parts[:len(w.parts)-1]
+		w.hollow(b)
+		w.spent = append(w.spent, b)
 	}
 	if len(w.parts) == 0 {
 		victim("0")
@@ -65,10 +77,46 @@ func (w *warmth) spend(bytes int64) bool {
 	return any
 }
 
+// hollow frees b, but for the first page it has in each block that has none yet.
+func (w *warmth) hollow(b []byte) {
+	if w.blocks == nil {
+		w.blocks = map[uint64]bool{}
+	}
+	from := 0
+	for i, at := range frames(b) {
+		if n := at / block; at != 0 && !w.blocks[n] {
+			w.blocks[n] = true
+			if i > from {
+				unix.Madvise(b[from*page:i*page], unix.MADV_DONTNEED)
+			}
+			from = i + 1
+		}
+	}
+	if from*page < len(b) {
+		unix.Madvise(b[from*page:], unix.MADV_DONTNEED)
+	}
+}
+
+// frames says where in the machine's memory each page of b is, or 0 for one that is nowhere.
+func frames(b []byte) []uint64 {
+	at := make([]uint64, len(b)/page)
+	f, err := os.Open("/proc/self/pagemap")
+	if err != nil {
+		return at
+	}
+	defer f.Close()
+	raw := make([]byte, 8*len(at))
+	f.ReadAt(raw, int64(uintptr(unsafe.Pointer(&b[0]))/page*8))
+	for i := range at {
+		if entry := binary.LittleEndian.Uint64(raw[8*i:]); entry>>63 == 1 {
+			at[i] = entry & (1<<55 - 1)
+		}
+	}
+	return at
+}
+
 // feed frees the warmed memory while a restore uses it up, until stop is called. There is always a little more free than there
-// was at the start. Not less, because what was free then is with the host already, and would have to be fetched. And not much
-// more: every two seconds the host takes back whatever is free, and the container stands still meanwhile. If all of it were
-// free, and the host looked just then, the restore would have to fetch everything again and take three times as long.
+// was at the start: what was free then is with the host already, and would have to be fetched.
 func (w *warmth) feed(free func() int64) (stop func()) {
 	const more = 24 << 20
 	start, end, ended := free(), make(chan struct{}), make(chan struct{})
@@ -100,8 +148,22 @@ func (w *warmth) giveBack() {
 			time.Sleep(50 * time.Millisecond)
 		}
 	}
-	for w.spend(part) {
-		pause()
+	w.mu.Lock()
+	all := append(w.parts, w.spent...)
+	w.parts, w.spent, w.blocks = nil, nil, nil
+	w.mu.Unlock()
+	victim("0")
+	for i, b := range all {
+		n := 0
+		for _, at := range frames(b) {
+			if at != 0 {
+				n++
+			}
+		}
+		unix.Munmap(b)
+		if n > block || i%8 == 7 {
+			pause()
+		}
 	}
 	files, _ := filepath.Glob(at("images", "*", "*"))
 	for _, name := range files {
