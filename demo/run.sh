@@ -72,6 +72,7 @@ session "BEGIN; CREATE TABLE note (words text); INSERT INTO note VALUES ('writte
 mine=$REPLY; echo "psql  has a transaction open: $mine"
 
 title "2. A rehearsal: all of a move but the last step, and then the original goes on"
+rehearsal=$(date +%s)
 run transplant move $db --rehearse
 
 title "3. The move into a virtax machine, while the shop goes on paying"
@@ -116,8 +117,9 @@ check "no connection broke, and no payment failed" eval '[ "$code" = 0 ] && grep
 check "the shop had $paid payments confirmed, and the database has exactly as many: none lost, none made twice" [ "$(ask $here "SELECT count(*) FROM pgbench_history")" = "$paid" ]
 check "the books balance" [ "$(ask $here "$sum")" = t ]
 docker cp -q transplant-demo-shop-1:/tmp - | tar -xC "$work"
-longest=$(cat "$work"/tmp/payments* | awk -v from="$began" -v to="$ended" '$5 >= from && $5 <= to && $3 > most { most = $3 } END { printf "%.2f", most / 1e6 }')
-echo "      while the database moved, the slowest payment took $longest s. It stood still for $(jq '.held_ms / 1000 * 100 | round / 100' "$work/move.json") s"
+slowest() { cat "$work"/tmp/payments* | awk -v from="$1" -v to="$2" '$5 >= from && $5 < to && $3 > most { most = $3 } END { printf "%.2f s", most / 1e6 }'; }
+echo "      the slowest payment, from when it was due: $(slowest "$began" "$ended") while the database moved, $(slowest "$rehearsal" "$began") during the rehearsal"
+echo "      the database stood still for $(jq '.held_ms / 1000 * 100 | round / 100' "$work/move.json") s"
 echo "      of that, in ms: $(jq -r '[.steps[] | select(.name | IN("pause", "close", "copy", "restore", "commit", "release")) | "\(.name) \(.ms | round)"] | join(", ")' "$work/move.json")"
 
 title "7. A mistake, and back: UPDATE without WHERE"

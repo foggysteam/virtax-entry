@@ -281,7 +281,7 @@ func (a *agent) release(ctx context.Context, args wire.Which) error {
 		}()
 		go func() {
 			// What the restore did not need after all is taken again, before the host fetches it all at once.
-			a.warmth.gather(128<<20, meminfo("MemTotal")/16)
+			a.warmth.gather(128<<20, 32<<20)
 			a.warmth.giveBack()
 		}()
 	}

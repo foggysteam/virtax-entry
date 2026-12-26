@@ -58,12 +58,12 @@ func (w *warmth) spend(bytes int64) bool {
 }
 
 // giveBack frees what the move needed and the container does not: what is left of the warmed memory, and the checkpoint. It
-// takes its time. The host takes back everything that was freed in the last two seconds at once, and while it does the
-// container waits, which can be longer than it waited for the whole move.
+// takes its time. The host takes back everything that was freed in the last two seconds at once, and while it does both have
+// no processor left for the container: on a small server that is 0.2 seconds for each 30 MiB.
 func (w *warmth) giveBack() {
 	pause := func() {
-		for range 10 {
-			if meminfo("MemAvailable") < meminfo("MemTotal")/8 {
+		for range 20 {
+			if meminfo("MemAvailable") < 64<<20 {
 				return // somebody needs it now
 			}
 			time.Sleep(50 * time.Millisecond)
