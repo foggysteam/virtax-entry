@@ -325,7 +325,7 @@ def echo():
     final.append(check)
 
 
-def shared(places="24576 shared pages", asked="writes by processes that ended"):
+def shared(places="32768 shared pages", asked="writes by processes that ended"):
     s, f = connect(5400)
     before, secrets = [0], set()
 
