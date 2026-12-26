@@ -37,7 +37,7 @@ func (j *journal) undo(ctx context.Context, say func(string, ...any)) error {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	c := &j.Container
-	who, err := c.holds(ctx)
+	who, err := j.owner(ctx)
 	if err != nil {
 		return err
 	}
@@ -99,6 +99,11 @@ func (j *journal) resume(ctx context.Context) error {
 			quiet = 0
 			continue
 		}
+		// A CRIU that was killed while it stopped the processes for a round of copying leaves them stopped, and Docker knows
+		// nothing of it.
+		if err := j.Container.thaw(); err != nil {
+			return err
+		}
 		if quiet++; quiet < 2 {
 			time.Sleep(50 * time.Millisecond)
 		}
@@ -108,6 +113,17 @@ func (j *journal) resume(ctx context.Context) error {
 
 // Recover ends a move whose mover was killed: forward if it was committed, back if not. dir is where its journal is.
 func Recover(ctx context.Context, dir string, say func(string, ...any)) error {
+	j, err := readJournal(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if j.Boot == bootID() && j.Mover != os.Getpid() && j.Since != "" && started(j.Mover) == j.Since {
+		say("%s: a move of it is under way", j.Container.Name)
+		return nil
+	}
 	held, err := lock(dir, 15*time.Second)
 	if err != nil {
 		for _, pid := range holders(dir) {
@@ -119,27 +135,30 @@ func Recover(ctx context.Context, dir string, say func(string, ...any)) error {
 		}
 	}
 	defer held.Close()
-	j, err := readJournal(dir)
-	if errors.Is(err, os.ErrNotExist) {
+	// Again, now that nobody else can write it.
+	if j, err = readJournal(dir); errors.Is(err, os.ErrNotExist) {
 		return nil
-	}
-	if err != nil {
+	} else if err != nil {
 		return err
 	}
 	c := &j.Container
-	if j.Boot != bootID() {
-		return j.afterRestart(ctx, say)
-	}
-	who, err := c.holds(ctx)
+	who, err := j.owner(ctx)
 	if err != nil {
 		return err
+	}
+	if j.Boot != bootID() {
+		return j.afterRestart(ctx, who, say)
 	}
 	if who != moved {
 		say("%s: it had not moved yet. The original goes on", c.Name)
 		return j.undo(ctx, say)
 	}
 	if j.Step == "done" {
-		return nil
+		if gate, err := c.holds(ctx); err != nil || gate == moved {
+			return err
+		}
+		say("%s: it has moved, but this host's way to it was wiped. It is made again", c.Name)
+		return c.rebuild(ctx, j.Machine.Address)
 	}
 	say("%s: stopped after the commit. The copy goes on", c.Name)
 	if err := j.forward(ctx); err != nil {
@@ -149,11 +168,22 @@ func Recover(ctx context.Context, dir string, say func(string, ...any)) error {
 	return j.write()
 }
 
+// thaw lets the processes run, whoever stopped them.
+func (c *container) thaw() error {
+	err := os.WriteFile(filepath.Join("/sys/fs/cgroup", c.Cgroup, "cgroup.freeze"), []byte("0"), 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
 // afterRestart is for a move that this host's own restart cut off. The original's memory is gone with it.
-func (j *journal) afterRestart(ctx context.Context, say func(string, ...any)) error {
+func (j *journal) afterRestart(ctx context.Context, who owner, say func(string, ...any)) error {
 	c := &j.Container
-	if j.Step == "commit" || j.Step == "release" || j.Step == "done" {
-		return fmt.Errorf("this host has restarted since %s moved. The copy in machine %s (%s) is the only one. This host does not lead its address there any more: point its clients at the machine", c.Name, j.Machine.Name, j.Machine.Address)
+	if who == moved {
+		say("%s: this host has restarted since it moved. The copy in machine %s (%s) is the only one. This host does not lead its address there any more: point its clients at the machine", c.Name, j.Machine.Name, j.Machine.Address)
+		j.Step = "done"
+		return j.write()
 	}
 	say("%s: this host restarted during the move. Its restart policy is set back", c.Name)
 	if _, err := inspect(ctx, c.ID); err == nil && !c.OneTime {
@@ -170,6 +200,16 @@ func (j *journal) afterRestart(ctx context.Context, say func(string, ...any)) er
 		say("the machine %s is left over: %v", j.Machine.Name, err)
 	}
 	return os.Remove(filepath.Join(c.dir(), "journal.json"))
+}
+
+// RecoverOf ends the move that the process with this number did, if it left one behind.
+func RecoverOf(ctx context.Context, mover int, say func(string, ...any)) error {
+	for _, dir := range Journals() {
+		if j, err := readJournal(dir); err == nil && j.Mover == mover && j.Step != "done" {
+			return Recover(ctx, dir, say)
+		}
+	}
+	return nil
 }
 
 // Journals are the directories of moves that are under way, dead or done.
@@ -200,12 +240,9 @@ func Look(ctx context.Context) ([]Report, error) {
 		if err != nil {
 			return nil, err
 		}
-		who, err := j.Container.holds(ctx)
+		who, err := j.owner(ctx)
 		if err != nil {
-			return nil, err
-		}
-		if who == "" {
-			who = original
+			who = owner(err.Error())
 		}
 		r := Report{Container: j.Container.Name, Owner: string(who), Step: j.Step, Machine: j.Machine.Name, MachineID: j.Machine.ID, Address: j.Machine.Address}
 		if err := j.Machine.client().Call(ctx, "status", struct{}{}, &r.Copy); err != nil {
@@ -228,7 +265,7 @@ func Forget(ctx context.Context, name string) error {
 		if c.Name != name {
 			continue
 		}
-		who, err := c.holds(ctx)
+		who, err := j.owner(ctx)
 		if err != nil {
 			return err
 		}

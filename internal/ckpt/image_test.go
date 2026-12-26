@@ -85,7 +85,7 @@ func TestStats(t *testing.T) {
 	dir := t.TempDir()
 	save(t, dir, "stats-dump", bytesField(1, join(number(1, 1), number(2, 1500), number(7, 40), number(14, 2))))
 	d, err := Stats(dir)
-	if err != nil || d.Pages != 42 || d.FrozenUS != 1500 {
+	if err != nil || d.Pages != 42 || d.FrozenUS != 1501 {
 		t.Fatalf("%+v %v", d, err)
 	}
 }

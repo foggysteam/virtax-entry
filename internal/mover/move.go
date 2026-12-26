@@ -107,7 +107,7 @@ func Move(ctx context.Context, o Options) (*Result, error) {
 		return nil, fmt.Errorf("an earlier move of %s did not end. Run: transplant recover", c.Name)
 	}
 	m := &move{Options: o, c: c, files: mirror.NewSender(c.Sources...), mapped: map[string]bool{}}
-	m.j = &journal{Container: *c, Boot: bootID()}
+	m.j = &journal{Container: *c, Boot: bootID(), Mover: os.Getpid(), Since: started(os.Getpid())}
 	m.r = Result{Container: c.Name, Rehearsal: o.Rehearse}
 	if err := os.RemoveAll(c.scratch()); err != nil {
 		return nil, err
@@ -152,7 +152,7 @@ func (m *move) run(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		p := wire.Prepare{Name: c.Name, Spec: c.Spec, Cgroup: c.Cgroup, Trees: c.Trees, Ports: c.Ports, OldHost: self, Machine: m.j.Machine.Address}
+		p := wire.Prepare{Name: c.Name, Spec: c.Spec, Cgroup: c.Cgroup, Trees: c.Trees, Ports: c.Ports, Private: c.Private, OldHost: self, Machine: m.j.Machine.Address, Keep: !m.j.Machine.Made}
 		for _, l := range c.Links {
 			p.Nets = append(p.Nets, l.Net)
 		}
@@ -165,7 +165,21 @@ func (m *move) run(ctx context.Context) error {
 		return err
 	}
 
-	err = m.step("files", func() error { return m.sendFiles(ctx) })
+	// The machine will need room for the checkpoint and for the processes made from it. It gets it ready while files come in.
+	warmed := make(chan error, 1)
+	go func() {
+		if m.NoPrecopy {
+			warmed <- nil
+			return
+		}
+		warmed <- m.agent.Call(ctx, "warm", wire.Warm{Bytes: 2*c.Memory + 128<<20}, nil)
+	}()
+	err = m.step("files", func() error {
+		if err := m.sendFiles(ctx); err != nil {
+			return err
+		}
+		return <-warmed
+	})
 	if err != nil {
 		return err
 	}
@@ -183,6 +197,9 @@ func (m *move) run(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+	}
+	if err = m.step("sync", func() error { return m.agent.Call(ctx, "sync", struct{}{}, nil) }); err != nil {
+		return err
 	}
 
 	// From here on it is unwanted that Docker starts the original again by itself, for example with this host.
@@ -378,12 +395,6 @@ func (m *move) sendMemory(ctx context.Context) (int, error) {
 		m.Say("memory, round %d: %s, with a stop of %.0f ms", round+1, size(int64(d.Pages)*page), float64(d.FrozenUS)/1000)
 		if d.Pages <= fewPages || round+1 == mostRounds || round > 0 && d.Pages > before.Pages*3/4 {
 			return round + 1, nil
-		}
-		// The restore will need this much again. It takes a while, so a round comes after it.
-		if round == 0 {
-			if err := m.agent.Call(ctx, "warm", wire.Warm{Bytes: int64(d.Pages)*page + 64<<20}, nil); err != nil {
-				return 0, err
-			}
 		}
 		before = d
 	}

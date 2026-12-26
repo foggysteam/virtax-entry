@@ -17,7 +17,7 @@ p.add_argument("--seconds", type=int, default=0, help="stop after this long")
 p.add_argument("flags", nargs="*")
 a = p.parse_args()
 NAME, rng, began = "ledger", random.Random(a.seed), time.time()
-STEPS = ["machine", "prepare", "files", "memory", "hold", "pause", "close", "copy", "restore", "commit", "release"]
+STEPS = ["machine", "prepare", "files", "memory", "sync", "hold", "pause", "close", "copy", "restore", "commit", "release"]
 virtax = "--to" not in a.flags
 
 
@@ -37,21 +37,23 @@ def kill(pattern):
     return hit
 
 
-def last_dump(move):
-    """Waits for the CRIU that takes the frozen container's state, and returns its process."""
+def dump(move, which):
+    """Waits for the CRIU of the last dump, or of a round before the freeze, and returns its process."""
     while move.poll() is None:
         for pid in filter(str.isdigit, os.listdir("/proc")):
             try:
                 words = open(f"/proc/{pid}/cmdline").read().split("\0")
             except OSError:
                 continue
-            if words[0].endswith("criu") and words[1] == "dump":
+            if words[0].endswith("criu") and words[1] == which:
                 return int(pid)
         time.sleep(0.001)
 
 
 def leftovers():
     found = []
+    if open(f"/sys/fs/cgroup{sh(f'cut -c4- /proc/$(docker inspect -f {{{{.State.Pid}}}} {NAME})/cgroup')}/cgroup.freeze").read().strip() != "0":
+        found.append("a frozen container")
     if "transplant_" in sh("nft list tables"):
         found.append("nft tables")
     if re.search(r"\btp[0-9a-f]{9,}", sh("ip -o link")):
@@ -78,8 +80,8 @@ def trial(world, how, when, guard=True):
     world.say("mark")
     move = subprocess.Popen([a.transplant, "move", NAME, *a.flags], env=env, stdout=log, stderr=log)
     trial.hit = True
-    if how == "mid-dump":
-        pid = last_dump(move)
+    if how in ("mid-dump", "mid-round"):
+        pid = dump(move, "dump" if how == "mid-dump" else "pre-dump")
         time.sleep(when)
         try:
             os.kill(pid, signal.SIGKILL)
@@ -121,7 +123,7 @@ def trial(world, how, when, guard=True):
             wrong.append(f"the move ended with {move.returncode} before it came to {when}")
         if (owner == "moved") != (when in ("commit:after", "release:before", "release:after")):
             wrong.append(f"{owner} has the connection after a kill at {when}")
-    elif how == "mid-dump" and trial.hit and (move.returncode != 1 or owner != "original"):
+    elif how in ("mid-dump", "mid-round") and trial.hit and (move.returncode != 1 or owner != "original"):
         wrong.append(f"the move ended with {move.returncode} although its CRIU was killed")
     elif move.returncode == 1 and how in ("worker", "mover and guard"):
         wrong.append("the move failed by itself")
@@ -150,19 +152,21 @@ def trial(world, how, when, guard=True):
 plan = []
 if a.steps:
     plan += [("step", f"{s}:{w}", g) for s in STEPS for w in ("before", "after") for g in (True, False)]
-hows = ["worker", "mover and guard", "criu", "mid-dump", "all of it"] + (["the machine", "the agent"] if virtax else [])
+hows = ["worker", "mover and guard", "criu", "mid-dump", "mid-round", "all of it"] + (["the machine", "the agent"] if virtax else [])
 hows = [a.only] if a.only else hows
 world = World(workers=a.workers)
 if a.random:
-    # One move that nobody disturbs says how long a move and its last copy take, so that the kills fall all over them.
-    r = subprocess.run([a.transplant, "move", NAME, *a.flags, "--rehearse", "--json"], capture_output=True, text=True)
+    # One move that nobody disturbs says how long a move and its last copy take, so that the kills fall all over them. The
+    # second one: the first may also have to make the disk that all machines start from.
+    for _ in range(2):
+        r = subprocess.run([a.transplant, "move", NAME, *a.flags, "--rehearse", "--json"], capture_output=True, text=True)
     if r.returncode:
         raise SystemExit("the rehearsal failed: " + r.stderr)
     took = {s["name"]: s["ms"] / 1000 for s in json.loads(r.stdout)["steps"]}
     span = sum(took.values())
     for i in range(a.random):
         how = hows[i % len(hows)]
-        plan.append((how, rng.uniform(0, took["copy"] * 0.8 if how == "mid-dump" else span * 1.05), True))
+        plan.append((how, rng.uniform(0, took["copy"] * 0.8 if how == "mid-dump" else 0.03 if how == "mid-round" else span * 1.02), True))
 rng.shuffle(plan)
 tally, hits, failed, waits, requests = collections.Counter(), collections.Counter(), 0, [], 0
 for i, (how, when, guard) in enumerate(plan):

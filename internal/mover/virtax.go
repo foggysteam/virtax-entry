@@ -33,7 +33,8 @@ type machine struct {
 	Name    string
 	Address string
 	Token   string
-	Made    bool // by this move, so it goes with it
+	Made    bool   // by this move, so it goes with it
+	Mark    string // the label on what the move made. Names need not be unique in virtax
 }
 
 func (x machine) client() wire.Client {
@@ -148,8 +149,8 @@ func (m *move) makeMachine(ctx context.Context) error {
 	if x.Name = m.Machine; x.Name == "" {
 		x.Name = m.c.Name + "-" + newToken()[:6]
 	}
-	x.Token, x.Made = newToken(), true
-	// The journal first: if this process dies while the machine is made, recovery finds the machine by its name.
+	x.Token, x.Made, x.Mark = newToken(), true, newToken()[:16]
+	// The journal first: if this process dies while the machine is made, recovery finds the machine by its mark.
 	if err := m.j.write(); err != nil {
 		return err
 	}
@@ -159,24 +160,25 @@ func (m *move) makeMachine(ctx context.Context) error {
 	}
 	memory := m.Memory
 	if memory == 0 {
-		memory = max(1<<30, m.c.Memory*2+512<<20)
+		// Twice: the checkpoint and the processes made from it are there at the same time.
+		memory = max(1<<30, m.c.Memory*2+768<<20)
 	}
 	const mib = 1 << 20
 	var disk, made named
-	if err := vx(ctx, &disk, "disk", "copy", landing, "--name", x.Name); err != nil {
+	if err := vx(ctx, &disk, "disk", "copy", landing, "--name", x.Name, "--label", x.label()); err != nil {
 		return err
 	}
 	if err := vx(ctx, nil, "disk", "wait", disk.ID); err != nil {
 		return err
 	}
 	has, _ := strconv.ParseInt(strings.Trim(string(disk.Size), `"`), 10, 64)
-	if needs := 6 + (used*3/2+m.c.Memory*3)>>30; has < needs<<30 {
+	if needs := 6 + (used*3/2)>>30; has < needs<<30 {
 		if err := vx(ctx, nil, "disk", "grow", disk.ID, fmt.Sprintf("%dG", needs)); err != nil {
 			return err
 		}
 	}
 	var raw json.RawMessage
-	if err := vx(ctx, &raw, "machine", "create", disk.ID, "--name", x.Name, "--cpus", fmt.Sprint(m.CPUs), "--memory", fmt.Sprintf("%dM", (memory+mib-1)/mib),
+	if err := vx(ctx, &raw, "machine", "create", disk.ID, "--name", x.Name, "--label", x.label(), "--cpus", fmt.Sprint(m.CPUs), "--memory", fmt.Sprintf("%dM", (memory+mib-1)/mib),
 		"--net", "eth0="+network, "--command", "/usr/local/bin/transplant", "--wait", "--", "land"); err != nil {
 		return err
 	}
@@ -240,33 +242,31 @@ func diskUsed(path string) (total int64) {
 	return total
 }
 
+func (x machine) label() string { return "transplant=" + x.Mark }
+
 // giveUp removes the copy, and the machine too if the move made it.
 func (x machine) giveUp(ctx context.Context) error {
-	if x.Name == "" {
+	if x.Name == "" || x.Made && x.Mark == "" {
 		return nil
 	}
 	if !x.Made {
 		return x.client().Call(ctx, "drop", struct{}{}, nil)
 	}
 	var machines struct{ Machines []named }
-	if err := vx(ctx, &machines, "machine", "list"); err != nil {
+	if err := vx(ctx, &machines, "machine", "list", "--label", x.label()); err != nil {
 		return err
 	}
 	var errs []error
 	for _, found := range machines.Machines {
-		if found.Name == x.Name {
-			vx(ctx, nil, "machine", "stop", found.ID, "--force", "--wait")
-			errs = append(errs, vx(ctx, nil, "machine", "remove", found.ID))
-		}
+		vx(ctx, nil, "machine", "stop", found.ID, "--force", "--wait")
+		errs = append(errs, vx(ctx, nil, "machine", "remove", found.ID))
 	}
 	var disks struct{ Disks []named }
-	if err := vx(ctx, &disks, "disk", "list"); err != nil {
+	if err := vx(ctx, &disks, "disk", "list", "--label", x.label()); err != nil {
 		return err
 	}
 	for _, d := range disks.Disks {
-		if d.Name == x.Name {
-			errs = append(errs, vx(ctx, nil, "disk", "remove", d.ID))
-		}
+		errs = append(errs, vx(ctx, nil, "disk", "remove", d.ID))
 	}
 	return errors.Join(errs...)
 }

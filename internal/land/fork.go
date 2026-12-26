@@ -2,6 +2,7 @@ package land
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"net"
 	"os"
@@ -51,6 +52,8 @@ func ownAddress() string {
 func (a *agent) becomeFork(ctx context.Context, own string) error {
 	s := a.state
 	s.Fork, s.Machine = true, own
+	// It must not be able to speak to the original's agent, or to other forks.
+	os.WriteFile(at("token"), []byte(rand.Text()+rand.Text()), 0o600)
 	if err := a.save(); err != nil {
 		return err
 	}
@@ -87,20 +90,21 @@ func (a *agent) becomeFork(ctx context.Context, own string) error {
 	return os.WriteFile("/proc/sys/net/netfilter/nf_conntrack_tcp_loose", []byte("0"), 0)
 }
 
-// openPorts makes the container's ports answer at the machine's own address too, as vx machine tunnel and forks need.
+// openPorts makes the container's published ports answer at the machine's own address too, as forks need, and its other
+// ports within the machine, as vx machine tunnel needs.
 func (a *agent) openPorts() {
 	if len(a.state.Nets) == 0 {
 		return
 	}
 	ip, _, _ := strings.Cut(a.state.Nets[0].Address, "/")
-	for _, port := range a.state.Ports {
+	listen := func(host string, port int) {
 		if a.ports[port] != nil {
-			continue
+			return
 		}
-		l, err := net.Listen("tcp4", fmt.Sprintf(":%d", port))
+		l, err := net.Listen("tcp4", fmt.Sprintf("%s:%d", host, port))
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "transplant:", err)
-			continue
+			return
 		}
 		a.ports[port] = l
 		go func() {
@@ -119,6 +123,12 @@ func (a *agent) openPorts() {
 				}()
 			}
 		}()
+	}
+	for _, port := range a.state.Ports {
+		listen("", port)
+	}
+	for _, port := range a.state.Private {
+		listen("127.0.0.1", port)
 	}
 }
 

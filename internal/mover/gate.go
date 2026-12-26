@@ -3,6 +3,7 @@ package mover
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"strings"
 	"time"
@@ -125,8 +126,9 @@ add rule netdev %[1]s old_new_%[2]d tcp flags & (syn | ack) == syn drop
 	if err := nft(ctx, script); err != nil {
 		return err
 	}
-	for end := time.Now().Add(300 * time.Millisecond); time.Now().Before(end); time.Sleep(500 * time.Microsecond) {
-		if half, unaccepted, _ := c.connections(); half+unaccepted == 0 {
+	for began := time.Now(); time.Since(began) < time.Second; time.Sleep(500 * time.Microsecond) {
+		half, unaccepted, _ := c.connections()
+		if half+unaccepted == 0 || half == 0 && time.Since(began) > 300*time.Millisecond {
 			break
 		}
 	}
@@ -171,6 +173,39 @@ func (c *container) commit(ctx context.Context) error {
 	return nft(ctx, script)
 }
 
+// rebuild makes the gate and the tunnels of a finished move again, after something on this host wiped them.
+func (c *container) rebuild(ctx context.Context, machine string) error {
+	self, device, err := pathTo(ctx, machine)
+	if err != nil {
+		return err
+	}
+	for _, l := range c.Links {
+		run.Out(ctx, "ip", "link", "del", l.Tunnel)
+	}
+	if err := nft(ctx, c.noTables()); err != nil {
+		return err
+	}
+	if err := c.buildGate(ctx, machine, self, device); err != nil {
+		return err
+	}
+	script := fmt.Sprintf("delete chain netdev %[1]s original\nadd chain netdev %[1]s moved\n", c.table())
+	for i, l := range c.Links {
+		if _, err := net.InterfaceByName(l.Veth); err == nil {
+			script += c.drop("old", l.Veth, i)
+		}
+		script += fmt.Sprintf("delete chain netdev %[1]s new_in_%[2]d\ndelete chain netdev %[1]s new_out_%[2]d\n", c.table(), i)
+	}
+	if err := nft(ctx, script); err != nil {
+		return err
+	}
+	return c.lead(ctx)
+}
+
+// noTables removes both tables. Adding before deleting makes it the same command whether they exist or not.
+func (c *container) noTables() string {
+	return fmt.Sprintf("add table netdev %[1]s\ndelete table netdev %[1]s\nadd table inet %[1]s\ndelete table inet %[1]s\n", c.table())
+}
+
 // lead sends the container's traffic into the tunnels and lets go what waited. It may be repeated.
 func (c *container) lead(ctx context.Context) error {
 	var fdb, links strings.Builder
@@ -190,6 +225,15 @@ func (c *container) lead(ctx context.Context) error {
 		return err
 	}
 	c.letNewIn(ctx)
+	// The original stays where it is, paused. If somebody starts it again, or gives its address to another container, that one
+	// gets a new device, which the gate does not know. So nothing else on these bridges may speak for the container.
+	rivals := fmt.Sprintf("add table bridge %[1]s\ndelete table bridge %[1]s\nadd table bridge %[1]s\nadd chain bridge %[1]s rivals { type filter hook prerouting priority -300; }\n", c.table())
+	for _, l := range c.Links {
+		for _, is := range []string{"ether saddr " + l.MAC, "ip saddr " + l.ip(), "arp saddr ip " + l.ip()} {
+			rivals += fmt.Sprintf("add rule bridge %s rivals meta ibrname %q iifname != %q %s drop\n", c.table(), l.Bridge, l.Tunnel, is)
+		}
+	}
+	nft(ctx, rivals) // a kernel without nftables for bridges does without
 	return c.stopWaiting()
 }
 
@@ -209,8 +253,8 @@ func (c *container) reopen(ctx context.Context) error {
 		run.Out(ctx, "ip", "link", "del", l.Tunnel)
 		run.Out(ctx, "ip", "route", "del", l.ip()+"/32", "dev", l.Bridge)
 	}
-	// Adding before deleting makes it the same command whether the tables exist or not.
-	if err := nft(ctx, fmt.Sprintf("add table netdev %[1]s\ndelete table netdev %[1]s\nadd table inet %[1]s\ndelete table inet %[1]s\n", c.table())); err != nil {
+	run.Out(ctx, "nft", "delete", "table", "bridge", c.table())
+	if err := nft(ctx, c.noTables()); err != nil {
 		return err
 	}
 	for _, l := range c.Links {

@@ -252,8 +252,8 @@ func Stats(dir string) (Dumped, error) {
 		}
 		for _, f := range inner {
 			switch f.num {
-			case 2:
-				d.FrozenUS = f.value
+			case 1, 2: // stopping them, and then holding them
+				d.FrozenUS += f.value
 			case 7, 14:
 				d.Pages += f.value
 			}

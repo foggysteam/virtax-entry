@@ -38,12 +38,13 @@ type container struct {
 	Trees    []wire.Tree
 	Sources  []string // where Trees are on this host
 	Links    []link
-	Ports    []int
+	Ports    []int // published to the outside
+	Private  []int // exposed only, or published to this host alone
 	Masked   []string
 	Stdio    []string
 	Restart  restartPolicy
-	OneTime  bool // docker run --rm
-	Memory   int64
+	OneTime  bool  // docker run --rm
+	Memory   int64 // what its processes hold, without the files the kernel keeps for them
 }
 
 func (c *container) short() string { return c.ID[:12] }
@@ -92,19 +93,25 @@ func examine(ctx context.Context, name string) (*container, error) {
 	if err := c.readLinks(ctx); err != nil {
 		return nil, fmt.Errorf("%s: %w", name, err)
 	}
-	seen := map[int]bool{}
+	public := map[int]bool{}
 	for port := range i.Config.ExposedPorts {
-		seen[tcpPort(port)] = true
+		public[tcpPort(port)] = false
 	}
-	for port := range h.PortBindings {
-		seen[tcpPort(port)] = true
+	for port, bindings := range h.PortBindings {
+		for _, b := range bindings {
+			ip := net.ParseIP(b.HostIp)
+			public[tcpPort(port)] = public[tcpPort(port)] || ip == nil || !ip.IsLoopback()
+		}
 	}
-	for port := range seen {
-		if port > 0 {
+	for port, yes := range public {
+		if port > 0 && yes {
 			c.Ports = append(c.Ports, port)
+		} else if port > 0 {
+			c.Private = append(c.Private, port)
 		}
 	}
 	slices.Sort(c.Ports)
+	slices.Sort(c.Private)
 	for fd := range 3 {
 		to, err := os.Readlink(fmt.Sprintf("/proc/%d/fd/%d", c.PID, fd))
 		if err != nil {
@@ -112,8 +119,13 @@ func examine(ctx context.Context, name string) (*container, error) {
 		}
 		c.Stdio = append(c.Stdio, to)
 	}
-	raw, _ := os.ReadFile(filepath.Join("/sys/fs/cgroup", c.Cgroup, "memory.current"))
-	c.Memory, _ = strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+	raw, _ := os.ReadFile(filepath.Join("/sys/fs/cgroup", c.Cgroup, "memory.stat"))
+	for _, line := range strings.Split(string(raw), "\n") {
+		if name, value, _ := strings.Cut(line, " "); name == "anon" || name == "shmem" {
+			n, _ := strconv.ParseInt(value, 10, 64)
+			c.Memory += n
+		}
+	}
 	return c, nil
 }
 

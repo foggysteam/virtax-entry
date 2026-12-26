@@ -11,9 +11,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -128,6 +130,13 @@ func decode[T any](raw json.RawMessage) (T, error) {
 func (a *agent) do(conn *net.TCPConn, q wire.Request) (any, error) {
 	ctx := context.Background()
 	ready := func() error { return wire.Write(conn, wire.Reply{}) }
+	a.mu.Lock()
+	s := a.state
+	over := s != nil && s.Released && q.Op != "status" && q.Op != "release" && !(q.Op == "drop" && s.Keep && !s.Fork)
+	a.mu.Unlock()
+	if over {
+		return nil, errors.New("the container lives here now, and this machine takes no more orders")
+	}
 	switch q.Op {
 	case "hello":
 		args, err := decode[wire.Hello](q.Args)
@@ -171,6 +180,8 @@ func (a *agent) do(conn *net.TCPConn, q wire.Request) (any, error) {
 		case <-time.After(20 * time.Second):
 			return nil, errors.New("the page server does not finish")
 		}
+	case "sync":
+		return nil, toDisk()
 	case "warm":
 		args, err := decode[wire.Warm](q.Args)
 		if err != nil {
@@ -233,11 +244,37 @@ func warm(bytes int64) error {
 	if bytes <= 0 {
 		return nil
 	}
-	b, err := unix.Mmap(-1, 0, int(bytes), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS|unix.MAP_POPULATE)
+	b, err := unix.Mmap(-1, 0, int(bytes), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS)
 	if err != nil {
 		return err
 	}
-	return unix.Munmap(b)
+	defer unix.Munmap(b)
+	const part = 32 << 20
+	var next atomic.Int64
+	var all sync.WaitGroup
+	for range runtime.NumCPU() {
+		all.Go(func() {
+			for {
+				at := next.Add(part) - part
+				if at >= bytes || unix.Madvise(b[at:min(at+part, bytes)], unix.MADV_POPULATE_WRITE) != nil {
+					return
+				}
+			}
+		})
+	}
+	all.Wait()
+	return nil
+}
+
+// toDisk returns when all the container's files are on the machine's disk. What the container had made sure of on the old
+// host, such as a database its last transaction, has to be as sure here before anybody may rely on this copy.
+func toDisk() error {
+	dir, err := os.Open(base)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return unix.Syncfs(int(dir.Fd()))
 }
 
 func (a *agent) roots(args wire.Files) ([]string, error) {
@@ -282,7 +319,8 @@ func pageServer(conn *net.TCPConn, round int, ready func() error) error {
 	}
 	args := []string{"page-server", "--images-dir", dir, "--ps-socket", "3", "-v2", "-o", "page-server.log"}
 	if round > 0 {
-		args = append(args, "--prev-images-dir", fmt.Sprintf("../%d", round-1))
+		// A page that came again is cut out of the earlier rounds, so all of them together are not larger than the container.
+		args = append(args, "--prev-images-dir", fmt.Sprintf("../%d", round-1), "--auto-dedup")
 	}
 	cmd := exec.Command("criu", args...)
 	cmd.ExtraFiles = []*os.File{file}
@@ -329,6 +367,8 @@ func (a *agent) restore(ctx context.Context, args wire.Restore) (*wire.Restored,
 	}
 	r := &wire.Restored{Changed: changed, FitMS: time.Since(began).Milliseconds()}
 	began = time.Now()
+	synced := make(chan error, 1)
+	go func() { synced <- toDisk() }()
 	os.RemoveAll(at("work"))
 	cmd := exec.CommandContext(ctx, "runc", "--log", at("runc.log"), "restore", "--detach", "--bundle", at("bundle"),
 		"--image-path", dir, "--work-path", at("work"), "--pid-file", pidFile, "--tcp-established", "--ext-unix-sk", "--file-locks",
@@ -341,6 +381,9 @@ func (a *agent) restore(ctx context.Context, args wire.Restore) (*wire.Restored,
 		return nil, fmt.Errorf("runc restore: %w: %s%s", err, run.Tail(string(said), 3), errorsIn(at("work", "restore.log")))
 	}
 	r.RestoreMS = time.Since(began).Milliseconds()
+	if err := <-synced; err != nil {
+		return nil, err
+	}
 	pids, err := processes(a.state.Cgroup)
 	if err != nil {
 		return nil, err
@@ -408,6 +451,7 @@ func clean(ctx context.Context) error {
 		}
 	}
 	unix.Unmount(at("binds"), unix.MNT_DETACH)
+	unix.Unmount(at("images"), unix.MNT_DETACH)
 	for _, dir := range []string{"rootfs", "binds", "images", "bundle", "work"} {
 		if err := os.RemoveAll(at(dir)); err != nil {
 			return err

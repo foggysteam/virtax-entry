@@ -177,3 +177,33 @@ func TestPathsOutsideAreRefused(t *testing.T) {
 		}
 	}
 }
+
+// Content of a file with several names is remembered under one of them only. The other must not be taken for known.
+func TestZerosOverAFormerLink(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	s := NewSender(src)
+	full := bytes.Repeat([]byte("x"), 3*block)
+	must(t, os.WriteFile(filepath.Join(src, "a"), full, 0o644))
+	must(t, os.Link(filepath.Join(src, "a"), filepath.Join(src, "b")))
+	send(t, s, dst, nil)
+	must(t, os.Remove(filepath.Join(src, "a")))
+	must(t, os.Truncate(filepath.Join(src, "b"), 0))
+	must(t, os.Truncate(filepath.Join(src, "b"), 3*block))
+	send(t, s, dst, nil)
+	same(t, src, dst)
+}
+
+func TestAttributesThatWentAway(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	s, at := NewSender(src), filepath.Join(src, "f")
+	must(t, os.WriteFile(at, []byte("x"), 0o644))
+	if err := unix.Setxattr(at, "user.one", []byte("1"), 0); err != nil {
+		t.Skip("no attributes here: ", err)
+	}
+	send(t, s, dst, nil)
+	must(t, unix.Removexattr(at, "user.one"))
+	send(t, s, dst, nil)
+	if left := xattrs(filepath.Join(dst, "f")); len(left) != 0 {
+		t.Fatalf("still there: %v", left)
+	}
+}

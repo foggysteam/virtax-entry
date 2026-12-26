@@ -123,7 +123,7 @@ func (p *pass) visit(root, path string) error {
 	now := &known{ino: st.Ino, dev: uint64(st.Dev), size: st.Size, mode: st.Mode, ctime: st.Ctim.Nano(), taken: taken, pass: p.pass}
 	same := before != nil && before.ino == now.ino && before.dev == now.dev && before.size == now.size && before.mode == now.mode &&
 		before.ctime == now.ctime && before.ctime < before.taken-int64(tooRecent) && !p.suspect[full]
-	if before != nil && before.mode&unix.S_IFMT == now.mode&unix.S_IFMT {
+	if before != nil && before.mode&unix.S_IFMT == now.mode&unix.S_IFMT && before.linkedWith == "" {
 		now.sums = before.sums
 	}
 	e := entry{Tree: p.tree, Path: path, Mode: st.Mode, UID: st.Uid, GID: st.Gid, Size: st.Size, MTime: st.Mtim.Nano(), Rdev: uint64(st.Rdev)}
@@ -153,7 +153,7 @@ func (p *pass) visit(root, path string) error {
 	if st.Nlink > 1 && kind == unix.S_IFREG {
 		first, seen := p.links[inode{uint64(st.Dev), st.Ino}]
 		if seen {
-			now.linkedWith = first
+			now.linkedWith, now.sums = first, nil // its content is kept under that name
 			if same && before.linkedWith == first && !p.resent[first] {
 				return nil
 			}
@@ -168,7 +168,7 @@ func (p *pass) visit(root, path string) error {
 	switch kind {
 	case unix.S_IFREG:
 		p.resent[path] = true
-		return p.file(full, e, now)
+		return p.file(full, e, now, before)
 	case unix.S_IFLNK:
 		target, err := os.Readlink(full)
 		if err != nil {
@@ -186,17 +186,22 @@ func (p *pass) visit(root, path string) error {
 
 var zeros [block]byte
 
-func (p *pass) file(full string, e entry, now *known) error {
+func (p *pass) file(full string, e entry, now, before *known) error {
 	f, err := os.Open(full)
 	if err != nil {
 		if gone(err) {
+			// It went away just now. The other side may have an older one, which the next pass has to remove.
 			delete(p.known[p.tree], e.Path)
+			if before != nil {
+				before.pass = p.pass
+				p.known[p.tree][e.Path] = before
+			}
 			return nil
 		}
 		return err
 	}
 	defer f.Close()
-	e.Op, e.Xattrs = opFile, xattrs(full)
+	e.Op, e.Xattrs, e.Fresh = opFile, xattrs(full), now.sums == nil
 	if err := p.out.Encode(e); err != nil {
 		return err
 	}

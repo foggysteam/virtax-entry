@@ -33,6 +33,10 @@ func (a *agent) prepare(ctx context.Context, p wire.Prepare) error {
 			return err
 		}
 	}
+	// The checkpoint is needed once, and has no business on the disk. What does not fit makes the move fail before the freeze.
+	if err := unix.Mount("images", at("images"), "tmpfs", unix.MS_NOSUID|unix.MS_NODEV, "size=100%,mode=700"); err != nil {
+		return err
+	}
 	// The runtime mounts volumes as slaves, and a slave needs a shared mount to belong to.
 	if err := unix.Mount(at("binds"), at("binds"), "", unix.MS_BIND, ""); err != nil {
 		return err
@@ -224,5 +228,6 @@ func (a *agent) release(ctx context.Context) error {
 	}
 	a.state.Released = true
 	a.openPorts()
+	go unix.Unmount(at("images"), unix.MNT_DETACH)
 	return a.save()
 }

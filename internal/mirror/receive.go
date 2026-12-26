@@ -58,7 +58,11 @@ func Receive(r io.Reader, roots []string) error {
 			dirs = append(dirs, stamp{path, e.MTime})
 		case opFile:
 			if file, err = open(path); err == nil {
-				err = file.Truncate(max(0, min(e.Size, size(file))))
+				keep := max(0, min(e.Size, size(file)))
+				if e.Fresh {
+					keep = 0
+				}
+				err = file.Truncate(keep)
 			}
 		case opData:
 			_, err = file.WriteAt(e.Data, e.At)
@@ -170,6 +174,11 @@ func own(path string, e entry) error {
 	if e.Mode&unix.S_IFMT != unix.S_IFLNK {
 		if err := unix.Chmod(path, e.Mode&0o7777); err != nil {
 			return err
+		}
+	}
+	for name := range xattrs(path) {
+		if _, still := e.Xattrs[name]; !still {
+			unix.Lremovexattr(path, name)
 		}
 	}
 	for name, value := range e.Xattrs {

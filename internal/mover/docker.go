@@ -42,7 +42,7 @@ type inspected struct {
 		Privileged, AutoRemove                             bool
 		Devices, DeviceRequests                            []any
 		RestartPolicy                                      restartPolicy
-		PortBindings                                       map[string]any
+		PortBindings                                       map[string][]struct{ HostIp string }
 	}
 }
 

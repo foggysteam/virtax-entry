@@ -1,6 +1,7 @@
 package mover
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"transplant/internal/wire"
 )
 
 const journals = "/var/lib/transplant"
@@ -21,6 +24,41 @@ type journal struct {
 	Boot      string // a restart of this host ends the original, whatever the move was doing
 	Step      string
 	Machine   machine
+	Mover     int // the process that does the move, and when it started
+	Since     string
+}
+
+// started says when a process started, in the kernel's words, or nothing if there is none. With the number it makes sure
+// that a process is still the same one.
+func started(pid int) string {
+	raw, _ := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	f := strings.Fields(string(raw[strings.LastIndexByte(string(raw), ')')+1:]))
+	if len(f) < 20 || f[0] == "Z" {
+		return ""
+	}
+	return f[19]
+}
+
+// owner says who has the connection. The gate knows. But a firewall that is loaded anew takes the gate away, and so does a
+// restart of this host. Then the journal has to say it, and between its last two entries only the copy itself can.
+func (j *journal) owner(ctx context.Context) (owner, error) {
+	who, err := j.Container.holds(ctx)
+	if err != nil || who != "" {
+		return who, err
+	}
+	switch j.Step {
+	case "done", "release":
+		return moved, nil
+	case "commit":
+		var s wire.Status
+		if err := j.Machine.client().Call(ctx, "status", struct{}{}, &s); err != nil {
+			return "", fmt.Errorf("the gate on this host is gone, and only the machine %s at %s can say whether %s has moved, but it does not answer: %w", j.Machine.Name, j.Machine.Address, j.Container.Name, err)
+		}
+		if s.Released {
+			return moved, nil
+		}
+	}
+	return original, nil
 }
 
 func (c *container) dir() string { return filepath.Join(journals, c.short()) }

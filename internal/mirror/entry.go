@@ -31,6 +31,7 @@ type entry struct {
 	Link   string
 	Xattrs map[string][]byte
 	At     int64
+	Fresh  bool // of a file: the sender does not know what the other side has under this name, so it starts empty
 	Data   []byte
 }
 

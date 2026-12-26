@@ -100,6 +100,8 @@ type Prepare struct {
 	Ports   []int
 	OldHost string // where the tunnels lead
 	Machine string // this machine's own address: when it changes, this is a fork
+	Private []int  // ports that only this machine itself may reach: those that were not published to the outside
+	Keep    bool   // the machine was here before the move, and may be told to drop the container again
 }
 
 type Files struct {

@@ -177,7 +177,7 @@ func guard(self string) error {
 		os.Exit(1) // it has said why, and has cleaned up
 	}
 	fmt.Fprintln(os.Stderr, "transplant: the mover was killed:", ended)
-	if err := recoverAll(); err != nil {
+	if err := mover.RecoverOf(context.Background(), cmd.Process.Pid, say(time.Now())); err != nil {
 		return err
 	}
 	os.Exit(3)
