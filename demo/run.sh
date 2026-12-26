@@ -27,7 +27,7 @@ check() { # TEXT TEST...
   local text=$1; shift
   if "$@"; then printf '\033[32mok\033[0m    %s\n' "$text"; else printf '\033[31mFAIL\033[0m  %s\n' "$text"; failed=1; fi
 }
-now() { date +%s%3N; }
+now() { echo $((${EPOCHREALTIME/[.,]/} / 1000)); } # in ms. Not every date knows %3N
 since() { awk -v ms=$(($(now) - $1)) 'BEGIN { printf "%.1f s", ms / 1000 }'; }
 ask() { docker exec transplant-demo-you-1 psql -qAtX "host=$1 port=$2" -c "$3"; } # one question, on a connection of its own
 session() { echo "$1" >&"${psql[1]}"; read -r -t 30 REPLY <&"${psql[0]}" || REPLY="no answer"; } # on the one that stays open
