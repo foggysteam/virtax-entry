@@ -1,0 +1,266 @@
+package mover
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+
+	"golang.org/x/sys/unix"
+
+	"transplant/internal/run"
+	"transplant/internal/wire"
+)
+
+// The machine is an ordinary virtax machine, with virtax's own kernel and init. Only its disk is prepared: Ubuntu with runc,
+// the patched CRIU and this program.
+const (
+	baseImage = "docker.io/library/ubuntu:26.04"
+	packages  = "runc iproute2 nftables ca-certificates criu"
+)
+
+type machine struct {
+	ID      string
+	Name    string
+	Address string
+	Token   string
+	Made    bool // by this move, so it goes with it
+}
+
+func (x machine) client() wire.Client {
+	return wire.Client{Address: fmt.Sprintf("%s:%d", x.Address, wire.Port), Token: x.Token}
+}
+
+func vx(ctx context.Context, into any, args ...string) error {
+	if into == nil {
+		_, err := run.Out(ctx, "vx", args...)
+		return err
+	}
+	return run.JSON(ctx, into, "vx", append([]string{args[0], args[1], "--json"}, args[2:]...)...)
+}
+
+type named struct {
+	ID    string
+	Name  string
+	Ready bool
+}
+
+func newToken() string {
+	raw := make([]byte, 24)
+	rand.Read(raw)
+	return hex.EncodeToString(raw)
+}
+
+func (m *move) network(ctx context.Context) (string, error) {
+	var all struct{ Networks []named }
+	if err := vx(ctx, &all, "network", "list"); err != nil {
+		return "", err
+	}
+	for _, n := range all.Networks {
+		if n.Name == m.Network || n.ID == m.Network {
+			return n.ID, nil
+		}
+	}
+	var n named
+	return n.ID, vx(ctx, &n, "network", "create", "--name", m.Network)
+}
+
+// landingDisk finds the prepared disk for these versions of the two programs, or makes it. It is made once.
+func (m *move) landingDisk(ctx context.Context, network string) (string, error) {
+	self, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.New()
+	io.WriteString(sum, baseImage+packages)
+	for _, path := range []string{self, m.CRIU} {
+		f, err := os.Open(path)
+		if err != nil {
+			return "", err
+		}
+		_, err = io.Copy(sum, f)
+		f.Close()
+		if err != nil {
+			return "", err
+		}
+	}
+	name := "transplant-" + hex.EncodeToString(sum.Sum(nil))[:12]
+	var all struct{ Disks []named }
+	if err := vx(ctx, &all, "disk", "list"); err != nil {
+		return "", err
+	}
+	for _, d := range all.Disks {
+		if d.Name == name && d.Ready {
+			return d.ID, nil
+		}
+	}
+	m.Say("making the disk that machines start from, once")
+	var disk, builder named
+	if err := vx(ctx, &disk, "disk", "from-image", baseImage, "--name", name+"-unfinished"); err != nil {
+		return "", err
+	}
+	if err := vx(ctx, nil, "disk", "wait", disk.ID); err != nil {
+		return "", err
+	}
+	if err := vx(ctx, &builder, "machine", "create", disk.ID, "--name", name+"-builder", "--cpus", "2", "--memory", "1G", "--net", "eth0="+network, "--wait", "--", "sleep", "infinity"); err != nil {
+		return "", err
+	}
+	install := "export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq --no-install-recommends " + packages +
+		" && apt-get clean && rm -rf /var/lib/apt/lists/* && mkdir -p /var/lib/transplant && chmod 700 /var/lib/transplant"
+	if err := vx(ctx, nil, "machine", "exec", builder.ID, "--no-terminal", "--", "sh", "-c", install); err != nil {
+		return "", err
+	}
+	for from, to := range map[string]string{self: "/usr/local/bin/transplant", m.CRIU: "/usr/local/sbin/criu"} {
+		if err := vx(ctx, nil, "machine", "fs", "write", builder.ID, to, "--input", from, "--mode", "755"); err != nil {
+			return "", err
+		}
+	}
+	if err := vx(ctx, nil, "machine", "stop", builder.ID, "--wait"); err != nil {
+		return "", err
+	}
+	if err := vx(ctx, nil, "machine", "remove", builder.ID); err != nil {
+		return "", err
+	}
+	// The name says that it is complete, so it comes last.
+	return disk.ID, vx(ctx, nil, "disk", "update", disk.ID, "--name", name)
+}
+
+func (m *move) makeMachine(ctx context.Context) error {
+	network, err := m.network(ctx)
+	if err != nil {
+		return err
+	}
+	landing, err := m.landingDisk(ctx, network)
+	if err != nil {
+		return err
+	}
+	x := &m.j.Machine
+	if x.Name = m.Machine; x.Name == "" {
+		x.Name = m.c.Name + "-" + newToken()[:6]
+	}
+	x.Token, x.Made = newToken(), true
+	// The journal first: if this process dies while the machine is made, recovery finds the machine by its name.
+	if err := m.j.write(); err != nil {
+		return err
+	}
+	var used int64
+	for _, source := range m.c.Sources {
+		used += diskUsed(source)
+	}
+	memory := m.Memory
+	if memory == 0 {
+		memory = max(1<<30, m.c.Memory*2+512<<20)
+	}
+	const mib = 1 << 20
+	var disk, made named
+	if err := vx(ctx, &disk, "disk", "copy", landing, "--name", x.Name); err != nil {
+		return err
+	}
+	if err := vx(ctx, nil, "disk", "wait", disk.ID); err != nil {
+		return err
+	}
+	if err := vx(ctx, nil, "disk", "grow", disk.ID, fmt.Sprintf("%dG", 6+(used*3/2+m.c.Memory*3)>>30)); err != nil {
+		m.Say("the disk keeps its size: %v", err)
+	}
+	var raw json.RawMessage
+	if err := vx(ctx, &raw, "machine", "create", disk.ID, "--name", x.Name, "--cpus", fmt.Sprint(m.CPUs), "--memory", fmt.Sprintf("%dM", (memory+mib-1)/mib),
+		"--net", "eth0="+network, "--command", "/usr/local/bin/transplant", "--wait", "--", "land"); err != nil {
+		return err
+	}
+	if err := json.Unmarshal(raw, &made); err != nil {
+		return err
+	}
+	x.ID = made.ID
+	if err := vx(ctx, &raw, "machine", "get", x.ID); err != nil {
+		return err
+	}
+	if x.Address = addressIn(raw); x.Address == "" {
+		return fmt.Errorf("machine %s has no address: %s", x.ID, raw)
+	}
+	if err := m.j.write(); err != nil {
+		return err
+	}
+	token := filepath.Join(m.c.dir(), "token")
+	if err := os.WriteFile(token, []byte(x.Token), 0o600); err != nil {
+		return err
+	}
+	defer os.Remove(token)
+	return vx(ctx, nil, "machine", "fs", "write", x.ID, "/var/lib/transplant/token", "--input", token, "--mode", "600")
+}
+
+// addressIn finds the first IPv4 address under a key "address", wherever it is.
+func addressIn(raw json.RawMessage) string {
+	var v any
+	json.Unmarshal(raw, &v)
+	var look func(any) string
+	look = func(v any) string {
+		switch v := v.(type) {
+		case map[string]any:
+			if a, ok := v["address"].(string); ok && net.ParseIP(a).To4() != nil {
+				return a
+			}
+			for _, inner := range v {
+				if a := look(inner); a != "" {
+					return a
+				}
+			}
+		case []any:
+			for _, inner := range v {
+				if a := look(inner); a != "" {
+					return a
+				}
+			}
+		}
+		return ""
+	}
+	return look(v)
+}
+
+func diskUsed(path string) (total int64) {
+	filepath.WalkDir(path, func(path string, _ os.DirEntry, err error) error {
+		var st unix.Stat_t
+		if err == nil && unix.Lstat(path, &st) == nil {
+			total += st.Blocks * 512
+		}
+		return nil
+	})
+	return total
+}
+
+// giveUp removes the copy, and the machine too if the move made it.
+func (x machine) giveUp(ctx context.Context) error {
+	if x.Name == "" {
+		return nil
+	}
+	if !x.Made {
+		return x.client().Call(ctx, "drop", struct{}{}, nil)
+	}
+	var machines struct{ Machines []named }
+	if err := vx(ctx, &machines, "machine", "list"); err != nil {
+		return err
+	}
+	var errs []error
+	for _, found := range machines.Machines {
+		if found.Name == x.Name {
+			vx(ctx, nil, "machine", "stop", found.ID, "--force", "--wait")
+			errs = append(errs, vx(ctx, nil, "machine", "remove", found.ID))
+		}
+	}
+	var disks struct{ Disks []named }
+	if err := vx(ctx, &disks, "disk", "list"); err != nil {
+		return err
+	}
+	for _, d := range disks.Disks {
+		if d.Name == x.Name {
+			errs = append(errs, vx(ctx, nil, "disk", "remove", d.ID))
+		}
+	}
+	return errors.Join(errs...)
+}

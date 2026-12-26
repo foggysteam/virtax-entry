@@ -62,7 +62,9 @@ func TestPassesFollowRandomChanges(t *testing.T) {
 	src, dst := t.TempDir(), t.TempDir()
 	rng := rand.New(rand.NewPCG(1, 2))
 	s := NewSender(src)
-	name := func() string { return filepath.Join(src, fmt.Sprintf("d%d", rng.IntN(4)), fmt.Sprintf("f%d", rng.IntN(12))) }
+	name := func() string {
+		return filepath.Join(src, fmt.Sprintf("d%d", rng.IntN(4)), fmt.Sprintf("f%d", rng.IntN(12)))
+	}
 	for round := range 40 {
 		for range 25 {
 			path := name()

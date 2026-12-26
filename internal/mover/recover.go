@@ -1,0 +1,244 @@
+package mover
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"transplant/internal/run"
+	"transplant/internal/wire"
+)
+
+// forward finishes a move after the commit. It may be repeated.
+func (j *journal) forward(ctx context.Context) error {
+	c := &j.Container
+	if err := c.lead(ctx); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	for {
+		err := j.Machine.client().Call(ctx, "release", struct{}{}, nil)
+		if err == nil || ctx.Err() != nil {
+			return err
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// undo gives the connection back to the original and removes every trace of the move. It may be repeated, and it does not
+// matter how far the move had come, as long as it was not committed.
+func (j *journal) undo(ctx context.Context, say func(string, ...any)) error {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	c := &j.Container
+	who, err := c.holds(ctx)
+	if err != nil {
+		return err
+	}
+	if who == moved {
+		return errors.New("the move was committed: the copy has the connection, and the original may not have it back")
+	}
+	i, err := inspect(ctx, c.ID)
+	if err != nil {
+		return err
+	}
+	alive := i.State.Running && i.State.Pid == c.PID
+	if alive {
+		mended, err := c.mend()
+		if err != nil {
+			return err
+		}
+		if mended > 0 {
+			say("mended %d sockets that a killed CRIU had left in repair mode", mended)
+		}
+	}
+	if err := c.reopen(ctx); err != nil {
+		return err
+	}
+	if alive {
+		if err := j.resume(ctx); err != nil {
+			return err
+		}
+	}
+	if !c.OneTime {
+		if err := setRestart(ctx, c.ID, c.Restart); err != nil {
+			return err
+		}
+	}
+	if err := j.Machine.giveUp(ctx); err != nil {
+		say("the machine %s is left over: %v", j.Machine.Name, err)
+	}
+	os.RemoveAll(c.scratch())
+	return os.Remove(filepath.Join(c.dir(), "journal.json"))
+}
+
+// resume lets the original run. A pause that was on its way to Docker when the mover died can still arrive, so it looks twice.
+func (j *journal) resume(ctx context.Context) error {
+	for quiet := 0; quiet < 2; {
+		i, err := inspect(ctx, j.Container.ID)
+		if err != nil {
+			return err
+		}
+		if i.State.Paused {
+			if err := unpause(ctx, j.Container.ID); err != nil {
+				return err
+			}
+			quiet = 0
+			continue
+		}
+		if quiet++; quiet < 2 {
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	return nil
+}
+
+// Recover ends a move whose mover was killed: forward if it was committed, back if not. dir is where its journal is.
+func Recover(ctx context.Context, dir string, say func(string, ...any)) error {
+	held, err := lock(dir, 15*time.Second)
+	if err != nil {
+		for _, pid := range holders(dir) {
+			say("process %d of the dead move does not end, so it is killed", pid)
+			unix.Kill(pid, unix.SIGKILL)
+		}
+		if held, err = lock(dir, 5*time.Second); err != nil {
+			return err
+		}
+	}
+	defer held.Close()
+	j, err := readJournal(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	c := &j.Container
+	if j.Boot != bootID() {
+		return j.afterRestart(ctx, say)
+	}
+	who, err := c.holds(ctx)
+	if err != nil {
+		return err
+	}
+	if who != moved {
+		say("%s: stopped at %q, before the commit. The original goes on", c.Name, j.Step)
+		return j.undo(ctx, say)
+	}
+	if j.Step == "done" {
+		return nil
+	}
+	say("%s: stopped after the commit. The copy goes on", c.Name)
+	if err := j.forward(ctx); err != nil {
+		return err
+	}
+	j.Step = "done"
+	return j.write()
+}
+
+// afterRestart is for a move that this host's own restart cut off. The original's memory is gone with it.
+func (j *journal) afterRestart(ctx context.Context, say func(string, ...any)) error {
+	c := &j.Container
+	if j.Step == "commit" || j.Step == "release" || j.Step == "done" {
+		return fmt.Errorf("this host has restarted since %s moved. The copy in machine %s (%s) is the only one. This host does not lead its address there any more: point its clients at the machine", c.Name, j.Machine.Name, j.Machine.Address)
+	}
+	say("%s: this host restarted during the move. Its restart policy is set back", c.Name)
+	if !c.OneTime {
+		if err := setRestart(ctx, c.ID, c.Restart); err != nil {
+			return err
+		}
+		if c.Restart.Name == "always" || c.Restart.Name == "unless-stopped" {
+			if err := engine(ctx, "POST", "/containers/"+c.ID+"/start", nil, nil); err != nil {
+				return err
+			}
+		}
+	}
+	if err := j.Machine.giveUp(ctx); err != nil {
+		say("the machine %s is left over: %v", j.Machine.Name, err)
+	}
+	return os.Remove(filepath.Join(c.dir(), "journal.json"))
+}
+
+// Journals are the directories of moves that are under way, dead or done.
+func Journals() []string {
+	paths, _ := filepath.Glob(filepath.Join(journals, "*", "journal.json"))
+	for i := range paths {
+		paths[i] = filepath.Dir(paths[i])
+	}
+	return paths
+}
+
+type Report struct {
+	Container string
+	Owner     string
+	Step      string
+	Machine   string
+	Address   string
+	Copy      wire.Status
+	CopyError string `json:",omitempty"`
+}
+
+// Look says who has each container's connection now.
+func Look(ctx context.Context) ([]Report, error) {
+	var all []Report
+	for _, dir := range Journals() {
+		j, err := readJournal(dir)
+		if err != nil {
+			return nil, err
+		}
+		who, err := j.Container.holds(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if who == "" {
+			who = original
+		}
+		r := Report{Container: j.Container.Name, Owner: string(who), Step: j.Step, Machine: j.Machine.Name, Address: j.Machine.Address}
+		if err := j.Machine.client().Call(ctx, "status", struct{}{}, &r.Copy); err != nil {
+			r.CopyError = err.Error()
+		}
+		all = append(all, r)
+	}
+	return all, nil
+}
+
+// Forget removes what is left on this host of a finished move: the old copy, its gate and its journal. After it, this host
+// no longer leads the container's address to the machine.
+func Forget(ctx context.Context, name string) error {
+	for _, dir := range Journals() {
+		j, err := readJournal(dir)
+		if err != nil {
+			return err
+		}
+		c := &j.Container
+		if c.Name != name {
+			continue
+		}
+		who, err := c.holds(ctx)
+		if err != nil {
+			return err
+		}
+		if who != moved {
+			return fmt.Errorf("%s has not moved", name)
+		}
+		// The original first. As long as it exists, the gate has to keep it silent.
+		if err := engine(ctx, "DELETE", "/containers/"+c.ID+"?force=true", nil, nil); err != nil {
+			return err
+		}
+		if err := c.reopen(ctx); err != nil {
+			return err
+		}
+		for _, l := range c.Links {
+			run.Out(ctx, "ip", "neigh", "del", l.ip(), "dev", l.Bridge)
+		}
+		os.RemoveAll(c.scratch())
+		return os.RemoveAll(dir)
+	}
+	return fmt.Errorf("no move of %s is known", name)
+}

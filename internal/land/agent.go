@@ -91,6 +91,10 @@ func (a *agent) serve(conn *net.TCPConn) {
 		wire.Write(conn, wire.Reply{Error: "wrong token"})
 		return
 	}
+	if q.Op == "pages" {
+		a.takePages(conn, q)
+		return
+	}
 	result, err := a.do(conn, q)
 	reply := wire.Reply{}
 	if err != nil {
@@ -99,6 +103,20 @@ func (a *agent) serve(conn *net.TCPConn) {
 		reply.Result, _ = json.Marshal(result)
 	}
 	wire.Write(conn, reply)
+}
+
+// takePages gives the connection to CRIU. Nothing may be written to it afterwards: the CRIU on the other side would read it.
+func (a *agent) takePages(conn *net.TCPConn, q wire.Request) {
+	args, err := decode[wire.Pages](q.Args)
+	if err != nil {
+		wire.Write(conn, wire.Reply{Error: err.Error()})
+		return
+	}
+	done := make(chan error, 1)
+	a.mu.Lock()
+	a.pages[args.Round] = done
+	a.mu.Unlock()
+	done <- pageServer(conn, args.Round, func() error { return wire.Write(conn, wire.Reply{}) })
 }
 
 func decode[T any](raw json.RawMessage) (T, error) {
@@ -136,18 +154,6 @@ func (a *agent) do(conn *net.TCPConn, q wire.Request) (any, error) {
 			return nil, err
 		}
 		return nil, mirror.Receive(conn, roots)
-	case "pages":
-		args, err := decode[wire.Pages](q.Args)
-		if err != nil {
-			return nil, err
-		}
-		done := make(chan error, 1)
-		a.mu.Lock()
-		a.pages[args.Round] = done
-		a.mu.Unlock()
-		err = pageServer(conn, args.Round, ready)
-		done <- err
-		return nil, err
 	case "pages-done":
 		args, err := decode[wire.Pages](q.Args)
 		if err != nil {
@@ -354,6 +360,10 @@ func (a *agent) drop(ctx context.Context) error {
 	}
 	os.Remove(pidFile) // first: the machine must not end with the copy
 	run.Out(ctx, "runc", "delete", "--force", a.state.Name)
+	for _, n := range a.state.Nets {
+		// By name: a namespace goes away in its own time, and until then the tunnel's number is taken.
+		run.Out(ctx, "ip", "-n", netns, "link", "del", n.Name)
+	}
 	run.Out(ctx, "ip", "netns", "del", netns)
 	for port, l := range a.ports {
 		l.Close()

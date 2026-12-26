@@ -1,0 +1,145 @@
+package mover
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"golang.org/x/sys/unix"
+
+	"transplant/internal/ckpt"
+	"transplant/internal/wire"
+)
+
+func (c *container) scratch() string         { return "/run/transplant/" + c.short() }
+func (c *container) images(round int) string { return filepath.Join(c.scratch(), strconv.Itoa(round)) }
+
+// dump writes a round of the checkpoint. The memory goes straight to the machine: CRIU gets the connection to its agent, and
+// CRIU on the other side writes what arrives. Only the small images stay here. All rounds but the last leave the container
+// running and note which pages it writes from then on.
+func (m *move) dump(ctx context.Context, round int, last bool) (ckpt.Dumped, error) {
+	c, dir := m.c, m.c.images(round)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return ckpt.Dumped{}, err
+	}
+	conn, err := m.agent.Stream(ctx, "pages", wire.Pages{Round: round})
+	if err != nil {
+		return ckpt.Dumped{}, err
+	}
+	defer conn.Close()
+	socket, err := conn.File()
+	if err != nil {
+		return ckpt.Dumped{}, err
+	}
+	defer socket.Close()
+	if err := unix.SetNonblock(int(socket.Fd()), false); err != nil {
+		return ckpt.Dumped{}, err
+	}
+	var ns unix.Stat_t
+	if err := unix.Stat(fmt.Sprintf("/proc/%d/ns/net", c.PID), &ns); err != nil {
+		return ckpt.Dumped{}, err
+	}
+	args := []string{"pre-dump"}
+	if last {
+		// The container is paused, and stays so: CRIU thaws it only while it holds every process by ptrace itself.
+		args = []string{"dump", "--leave-running"}
+	}
+	args = append(args, "--tree", strconv.Itoa(c.PID), "--images-dir", dir, "--log-file", "dump.log", "-v2",
+		"--track-mem", "--page-server", "--ps-socket", "3",
+		"--freeze-cgroup", "/sys/fs/cgroup"+c.Cgroup, "--manage-cgroups=soft",
+		"--tcp-established", "--ext-unix-sk", "--file-locks", "--shell-job", "--ghost-limit", "1G",
+		// The gate is shut, so CRIU has nothing to lock. What it does not lock, a crash cannot leave locked.
+		"--network-lock", "skip",
+		"--root", c.Sources[0], "--external", fmt.Sprintf("net[%d]:extRootNetNS", ns.Ino))
+	if round > 0 {
+		args = append(args, "--prev-images-dir", fmt.Sprintf("../%d", round-1))
+	}
+	for _, t := range c.Trees[1:] {
+		args = append(args, "--external", fmt.Sprintf("mnt[%s]:%s", t.At, t.At))
+	}
+	for _, path := range c.Masked {
+		// The runtime hides a file by mounting /dev/null over it, and a directory by an empty file system.
+		if st, err := os.Stat(fmt.Sprintf("/proc/%d/root%s", c.PID, path)); err == nil && !st.IsDir() {
+			args = append(args, "--external", fmt.Sprintf("mnt[%s]:/dev/null", path))
+		}
+	}
+	cmd := exec.CommandContext(ctx, m.CRIU, args...)
+	cmd.ExtraFiles = []*os.File{socket}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		if ctx.Err() != nil {
+			err = context.Cause(ctx)
+		}
+		return ckpt.Dumped{}, fmt.Errorf("criu %s: %w: %s%s", args[0], err, out, logged(filepath.Join(dir, "dump.log")))
+	}
+	if err := m.agent.Call(ctx, "pages-done", wire.Pages{Round: round}, nil); err != nil {
+		return ckpt.Dumped{}, err
+	}
+	return ckpt.Stats(dir)
+}
+
+func logged(path string) string {
+	raw, _ := os.ReadFile(path)
+	var found []string
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.Contains(line, "Error") {
+			found = append(found, line)
+		}
+	}
+	return "\n" + strings.Join(found[max(0, len(found)-8):], "\n")
+}
+
+// mend undoes what a CRIU that was killed in the middle of a dump leaves behind in the container's sockets. CRIU's own code
+// inside the processes ends by itself when its other side is gone, but a TCP socket stays in repair mode, in which it
+// neither sends nor receives, and a Unix socket keeps the place where CRIU looked at its queue.
+func (c *container) mend() (int, error) {
+	pids, err := c.processes()
+	if err != nil {
+		return 0, err
+	}
+	mended, seen := 0, map[string]bool{}
+	for _, pid := range pids {
+		process, err := unix.PidfdOpen(pid, 0)
+		if err != nil {
+			continue
+		}
+		dir := fmt.Sprintf("/proc/%d/fd", pid)
+		list, _ := os.ReadDir(dir)
+		for _, d := range list {
+			to, err := os.Readlink(filepath.Join(dir, d.Name()))
+			if err != nil || !strings.HasPrefix(to, "socket:") || seen[to] {
+				continue
+			}
+			seen[to] = true
+			number, _ := strconv.Atoi(d.Name())
+			fd, err := unix.PidfdGetfd(process, number, 0)
+			if err != nil {
+				continue
+			}
+			if on, err := unix.GetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_REPAIR); err == nil && on != 0 {
+				if err := unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_REPAIR, unix.TCP_REPAIR_OFF); err != nil {
+					return mended, fmt.Errorf("socket %s of process %d stays in repair mode: %w", d.Name(), pid, err)
+				}
+				// Leaving repair mode also clears this, and nearly every server had it set.
+				unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1)
+				mended++
+			}
+			if family, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_DOMAIN); err == nil && family == unix.AF_UNIX {
+				if at, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_PEEK_OFF); err == nil && at >= 0 {
+					unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_PEEK_OFF, -1)
+					mended++
+				}
+			}
+			unix.Close(fd)
+		}
+		unix.Close(process)
+	}
+	return mended, nil
+}
+
+var errStrangers = errors.New("processes that did not come from the container's first one, such as a docker exec or a health check, keep running in it")

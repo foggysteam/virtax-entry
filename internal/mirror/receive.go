@@ -84,6 +84,9 @@ func Receive(r io.Reader, roots []string) error {
 				if err = os.Symlink(e.Link, path); err == nil {
 					err = own(path, e)
 				}
+				if err == nil {
+					err = touch(path, e.MTime)
+				}
 			}
 		case opLink:
 			if err = clear(path); err == nil {
@@ -93,6 +96,9 @@ func Receive(r io.Reader, roots []string) error {
 			if err = clear(path); err == nil {
 				if err = unix.Mknod(path, e.Mode, int(e.Rdev)); err == nil {
 					err = own(path, e)
+				}
+				if err == nil {
+					err = touch(path, e.MTime)
 				}
 			}
 		case opRemove:

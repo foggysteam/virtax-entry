@@ -1,0 +1,173 @@
+package mover
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"strings"
+
+	"transplant/internal/run"
+)
+
+// The gate decides which copy of the container can be heard. It is one nftables table on this host, and the kernel applies
+// a change to it whole or not at all. While it is closed neither copy can send or receive a packet, so nobody outside can
+// tell what happened, and either copy may still be the one that carries on. Opening it for the new copy is the only step
+// of a move that cannot be taken back, and it is one step: there is no moment when both can be heard, and none at which a
+// crash leaves the answer open.
+//
+// The owner is written down as an empty chain with its name. It cannot be read off the chains that drop packets, because
+// those disappear with their network device.
+type owner string
+
+const (
+	original owner = "original" // the gate exists, and only the new copy is shut out
+	nobody   owner = "nobody"
+	moved    owner = "moved"
+)
+
+const (
+	innerMTU = 1400 // what fits into the tunnel on virtax's networks of 1450
+	port     = 4789
+)
+
+func (c *container) table() string { return "transplant_" + c.short() }
+
+func nft(ctx context.Context, script string) error {
+	_, err := run.In(ctx, script, "nft", "-f", "-")
+	return err
+}
+
+func (c *container) drop(which, device string, i int) string {
+	return fmt.Sprintf(`add chain netdev %[1]s %[2]s_in_%[3]d { type filter hook ingress device "%[4]s" priority 0; policy drop; }
+add chain netdev %[1]s %[2]s_out_%[3]d { type filter hook egress device "%[4]s" priority 0; policy drop; }
+`, c.table(), which, i, device)
+}
+
+// holds says who can be heard now. No table means that no move is under way.
+func (c *container) holds(ctx context.Context) (owner, error) {
+	out, err := run.Out(ctx, "nft", "list", "tables", "netdev")
+	if err != nil {
+		return "", err
+	}
+	if !strings.Contains(out+"\n", " "+c.table()+"\n") {
+		return "", nil
+	}
+	out, err = run.Out(ctx, "nft", "list", "table", "netdev", c.table())
+	if err != nil {
+		return "", err
+	}
+	for _, o := range []owner{original, nobody, moved} {
+		if strings.Contains(out, "chain "+string(o)+" {") {
+			return o, nil
+		}
+	}
+	return "", fmt.Errorf("the table %s names no owner:\n%s", c.table(), out)
+}
+
+// buildGate makes the tunnels as further ports of the container's own bridges. Docker's rules lead there already, whatever
+// they are. Each tunnel is shut before it is connected.
+func (c *container) buildGate(ctx context.Context, machine, self, device string) error {
+	var links strings.Builder
+	script := fmt.Sprintf("add table netdev %[1]s\nadd chain netdev %[1]s original\n", c.table())
+	// Tunnel packets are taken from this one machine. A fork of it holds the same tunnel, and must not get through.
+	outside := fmt.Sprintf("add table inet %[1]s\nadd chain inet %[1]s input { type filter hook input priority -300; }\n", c.table())
+	for i, l := range c.Links {
+		fmt.Fprintf(&links, "link add %s mtu %d type vxlan id %d local %s remote %s dstport %d srcport %d %d dev %s nolearning\n",
+			l.Tunnel, l.BridgeMTU, l.VNI, self, machine, port, port, port+1, device)
+		script += c.drop("new", l.Tunnel, i)
+		outside += fmt.Sprintf("add rule inet %s input udp dport %d @th,96,24 %d ip saddr != %s drop\n", c.table(), port, l.VNI, machine)
+	}
+	if len(c.Links) > 0 {
+		if _, err := run.In(ctx, links.String(), "ip", "-batch", "-"); err != nil {
+			return err
+		}
+	}
+	if err := nft(ctx, script+outside); err != nil {
+		return err
+	}
+	links.Reset()
+	for _, l := range c.Links {
+		fmt.Fprintf(&links, "link set %s master %s up\n", l.Tunnel, l.Bridge)
+		// A new port with a smaller size would shrink the whole bridge. Saying the size once more keeps it.
+		fmt.Fprintf(&links, "link set %s mtu %d\n", l.Bridge, l.BridgeMTU)
+	}
+	_, err := run.In(ctx, links.String(), "ip", "-batch", "-")
+	return err
+}
+
+func solicit(bridge string) string { return "/proc/sys/net/ipv4/neigh/" + bridge + "/mcast_solicit" }
+
+// closeGate silences the container. What arrives for it from now on waits in this host's queue for its hardware address,
+// instead of being lost, for as long as the kernel keeps asking for that address.
+func (c *container) closeGate(ctx context.Context) error {
+	script, links := "", strings.Builder{}
+	for i, l := range c.Links {
+		if err := os.WriteFile(solicit(l.Bridge), []byte("3600"), 0); err != nil {
+			return err
+		}
+		script += c.drop("old", l.Veth, i)
+		fmt.Fprintf(&links, "neigh flush to %s dev %s\n", l.ip(), l.Bridge)
+	}
+	if err := nft(ctx, script+fmt.Sprintf("delete chain netdev %[1]s original\nadd chain netdev %[1]s nobody\n", c.table())); err != nil {
+		return err
+	}
+	_, err := run.In(ctx, links.String(), "ip", "-batch", "-")
+	return err
+}
+
+// commit is the point of no return.
+func (c *container) commit(ctx context.Context) error {
+	script := fmt.Sprintf("delete chain netdev %[1]s nobody\nadd chain netdev %[1]s moved\n", c.table())
+	for i := range c.Links {
+		script += fmt.Sprintf("delete chain netdev %[1]s new_in_%[2]d\ndelete chain netdev %[1]s new_out_%[2]d\n", c.table(), i)
+	}
+	return nft(ctx, script)
+}
+
+// lead sends the container's traffic into the tunnels and lets go what waited. It may be repeated.
+func (c *container) lead(ctx context.Context) error {
+	var fdb, links strings.Builder
+	for _, l := range c.Links {
+		fmt.Fprintf(&fdb, "fdb replace %s dev %s master static\n", l.MAC, l.Tunnel)
+		// Clients outside learn from this that a packet of full size does not fit any more.
+		fmt.Fprintf(&links, "route replace %s/32 dev %s mtu lock %d", l.ip(), l.Bridge, innerMTU)
+		if l.Gateway != "" {
+			fmt.Fprintf(&links, " src %s", l.Gateway)
+		}
+		fmt.Fprintf(&links, "\nneigh replace %s lladdr %s dev %s nud reachable\n", l.ip(), l.MAC, l.Bridge)
+	}
+	if _, err := run.In(ctx, fdb.String(), "bridge", "-batch", "-"); err != nil {
+		return err
+	}
+	if _, err := run.In(ctx, links.String(), "ip", "-batch", "-"); err != nil {
+		return err
+	}
+	return c.stopWaiting()
+}
+
+func (c *container) stopWaiting() error {
+	for _, l := range c.Links {
+		if err := os.WriteFile(solicit(l.Bridge), []byte("3"), 0); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// reopen gives the connection back to the original: the tunnels go first, then the gate. It may be repeated, and it may
+// find any part already gone.
+func (c *container) reopen(ctx context.Context) error {
+	for _, l := range c.Links {
+		run.Out(ctx, "ip", "link", "del", l.Tunnel)
+		run.Out(ctx, "ip", "route", "del", l.ip()+"/32", "dev", l.Bridge)
+	}
+	// Adding before deleting makes it the same command whether the tables exist or not.
+	if err := nft(ctx, fmt.Sprintf("add table netdev %[1]s\ndelete table netdev %[1]s\nadd table inet %[1]s\ndelete table inet %[1]s\n", c.table())); err != nil {
+		return err
+	}
+	for _, l := range c.Links {
+		// The container is there and answers for its address itself. This only saves the first packets the question.
+		run.Out(ctx, "ip", "neigh", "replace", l.ip(), "lladdr", l.MAC, "dev", l.Bridge, "nud", "reachable")
+	}
+	return c.stopWaiting()
+}

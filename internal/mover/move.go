@@ -1,0 +1,421 @@
+package mover
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"transplant/internal/ckpt"
+	"transplant/internal/mirror"
+	"transplant/internal/run"
+	"transplant/internal/wire"
+)
+
+type Options struct {
+	Container  string
+	To         string // the address of a machine whose agent runs already. Empty: make a virtax machine
+	TokenFile  string
+	Machine    string // the new machine's name
+	Network    string // the virtax network it joins
+	CPUs       int
+	Memory     int64 // bytes, 0: by what the container uses
+	CRIU       string
+	HeldAtMost time.Duration
+	NoPrecopy  bool
+	Rehearse   bool
+	Say        func(format string, args ...any)
+}
+
+// Result is what a move measured.
+type Result struct {
+	Container  string  `json:"container"`
+	Machine    string  `json:"machine"`
+	Address    string  `json:"address"`
+	Kernel     string  `json:"kernel"`
+	Rehearsal  bool    `json:"rehearsal,omitempty"`
+	HeldMS     float64 `json:"held_ms"` // from the gate closing to the gate open and the queues let go
+	Processes  int     `json:"processes"`
+	Rounds     []Round `json:"rounds"`
+	FilesBytes []int64 `json:"files_bytes"` // each pass, the last one while the container stood still
+	Steps      []Step  `json:"steps"`
+	Retries    int     `json:"retries,omitempty"`
+}
+
+type Round struct {
+	Pages    uint64  `json:"pages"`
+	FrozenMS float64 `json:"frozen_ms"`
+}
+
+type Step struct {
+	Name string  `json:"name"`
+	MS   float64 `json:"ms"`
+}
+
+type move struct {
+	Options
+	c      *container
+	j      *journal
+	agent  wire.Client
+	files  *mirror.Sender
+	mapped map[string]bool
+	r      Result
+}
+
+func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
+
+// step runs one named part of a move. TRANSPLANT_DIE=name:before or name:after kills this process there, as a power cut
+// would: nothing is cleaned up. The failure tests go through every one of them.
+func (m *move) step(name string, do func() error) error {
+	m.j.Step = name
+	die(name, "before")
+	began := time.Now()
+	err := do()
+	took := time.Since(began)
+	m.r.Steps = append(m.r.Steps, Step{name, ms(took)})
+	if err != nil {
+		return fmt.Errorf("%s: %w", name, err)
+	}
+	die(name, "after")
+	return nil
+}
+
+func die(name, when string) {
+	if os.Getenv("TRANSPLANT_DIE") == name+":"+when {
+		unix.Kill(os.Getpid(), unix.SIGKILL)
+		select {}
+	}
+}
+
+// Move moves a container. Unless it returns that the move went through, the original runs on as if nothing had happened.
+func Move(ctx context.Context, o Options) (*Result, error) {
+	c, err := examine(ctx, o.Container)
+	if err != nil {
+		return nil, err
+	}
+	held, err := lock(c.dir(), 0)
+	if err != nil {
+		return nil, err
+	}
+	defer held.Close()
+	if _, err := readJournal(c.dir()); err == nil {
+		return nil, fmt.Errorf("an earlier move of %s did not end. Run: transplant recover", c.Name)
+	}
+	m := &move{Options: o, c: c, files: mirror.NewSender(c.Sources...), mapped: map[string]bool{}}
+	m.j = &journal{Container: *c, Boot: bootID()}
+	m.r = Result{Container: c.Name, Rehearsal: o.Rehearse}
+	if err := os.RemoveAll(c.scratch()); err != nil {
+		return nil, err
+	}
+	err = m.run(ctx)
+	if err == nil && !o.Rehearse {
+		return &m.r, nil
+	}
+	// The gate, and not the error, says which way to go.
+	who, herr := c.holds(context.WithoutCancel(ctx))
+	if herr != nil {
+		return nil, errors.Join(err, herr)
+	}
+	if who == moved {
+		return &m.r, fmt.Errorf("the container has moved, but: %w. Run: transplant recover", err)
+	}
+	back := time.Now()
+	if uerr := m.j.undo(context.WithoutCancel(ctx), o.Say); uerr != nil {
+		return nil, errors.Join(err, fmt.Errorf("undo: %w. Run: transplant recover", uerr))
+	}
+	o.Say("the original runs on, %.0f ms after it was given up", ms(time.Since(back)))
+	return &m.r, err
+}
+
+func (m *move) run(ctx context.Context) error {
+	c, say := m.c, m.Say
+	var host wire.Host
+	err := m.step("machine", func() error {
+		if err := m.reachMachine(ctx); err != nil {
+			return err
+		}
+		return m.agent.Call(ctx, "hello", wire.Hello{Masked: c.Masked}, &host)
+	})
+	if err != nil {
+		return err
+	}
+	m.r.Machine, m.r.Kernel, m.r.Address = m.j.Machine.ID, host.Kernel, m.j.Machine.Address
+	say("machine %s at %s, kernel %s", m.j.Machine.Name, m.j.Machine.Address, host.Kernel)
+
+	err = m.step("prepare", func() error {
+		self, device, err := pathTo(ctx, m.j.Machine.Address)
+		if err != nil {
+			return err
+		}
+		p := wire.Prepare{Name: c.Name, Spec: c.Spec, Cgroup: c.Cgroup, Trees: c.Trees, Ports: c.Ports, OldHost: self, Machine: m.j.Machine.Address}
+		for _, l := range c.Links {
+			p.Nets = append(p.Nets, l.Net)
+		}
+		if err := m.agent.Call(ctx, "prepare", p, nil); err != nil {
+			return err
+		}
+		return c.buildGate(ctx, m.j.Machine.Address, self, device)
+	})
+	if err != nil {
+		return err
+	}
+
+	err = m.step("files", func() error { return m.sendFiles(ctx) })
+	if err != nil {
+		return err
+	}
+	say("files: %s while it runs", size(m.r.FilesBytes[0]))
+
+	last := 0
+	if !m.NoPrecopy {
+		err = m.step("memory", func() error {
+			last, err = m.sendMemory(ctx)
+			if err != nil {
+				return err
+			}
+			return m.sendFiles(ctx)
+		})
+		if err != nil {
+			return err
+		}
+	}
+
+	// From here on it is unwanted that Docker starts the original again by itself, for example with this host.
+	if !c.OneTime {
+		if err := setRestart(ctx, c.ID, restartPolicy{Name: "no"}); err != nil {
+			return err
+		}
+	}
+
+	limited, cancel := context.WithTimeoutCause(ctx, m.HeldAtMost, fmt.Errorf("it stood still for %s, the most that was allowed", m.HeldAtMost))
+	defer cancel()
+	began := time.Now()
+	for try := 1; ; try++ {
+		began = time.Now()
+		if err = m.step("close", func() error { return c.closeGate(limited) }); err != nil {
+			return err
+		}
+		if err = m.step("pause", func() error { return m.pause(limited) }); err == nil {
+			break
+		}
+		if !errors.Is(err, errStrangers) || try == 5 {
+			return err
+		}
+		// A health check was at work. Let it finish.
+		m.r.Retries++
+		if err := m.yield(limited); err != nil {
+			return err
+		}
+		time.Sleep(700 * time.Millisecond)
+	}
+	if err = m.step("copy", func() error { return m.copyLast(limited, last) }); err != nil {
+		return err
+	}
+	var back wire.Restored
+	err = m.step("restore", func() error {
+		return m.agent.Call(limited, "restore", wire.Restore{Round: last, Stdio: c.Stdio}, &back)
+	})
+	if err != nil {
+		return err
+	}
+	m.r.Processes = back.Processes
+	for _, change := range back.Changed {
+		say("  %s", change)
+	}
+	if limited.Err() != nil {
+		return context.Cause(limited)
+	}
+	if m.Rehearse {
+		m.r.HeldMS = ms(time.Since(began))
+		say("rehearsal: the copy runs in the machine with %d processes, after %.0f ms. Now it is given up", back.Processes, m.r.HeldMS)
+		return nil
+	}
+
+	// Nothing may interrupt what follows, not even the user.
+	ctx = context.WithoutCancel(ctx)
+	if err = m.step("commit", func() error {
+		// If this host restarts in the middle, the original is gone and the copy is all there is. The disk has to say so.
+		if err := m.j.write(); err != nil {
+			return err
+		}
+		return c.commit(ctx)
+	}); err != nil {
+		return err
+	}
+	if err = m.step("release", func() error { return m.j.forward(ctx) }); err != nil {
+		return err
+	}
+	m.r.HeldMS = ms(time.Since(began))
+	m.j.Step = "done"
+	say("moved: %d processes, held still for %.0f ms", back.Processes, m.r.HeldMS)
+	return m.j.write()
+}
+
+func pathTo(ctx context.Context, address string) (self, device string, err error) {
+	var routes []struct{ Dev, Prefsrc string }
+	if err := run.JSON(ctx, &routes, "ip", "-j", "route", "get", address); err != nil {
+		return "", "", err
+	}
+	if len(routes) != 1 {
+		return "", "", fmt.Errorf("no route to the machine at %s", address)
+	}
+	return routes[0].Prefsrc, routes[0].Dev, nil
+}
+
+func (m *move) reachMachine(ctx context.Context) error {
+	token := ""
+	if m.To == "" {
+		if err := m.makeMachine(ctx); err != nil {
+			return err
+		}
+		token = m.j.Machine.Token
+	} else {
+		raw, err := os.ReadFile(m.TokenFile)
+		if err != nil {
+			return err
+		}
+		token = strings.TrimSpace(string(raw))
+		m.j.Machine = machine{Name: m.To, Address: m.To, Token: token}
+		if err := m.j.write(); err != nil {
+			return err
+		}
+	}
+	m.agent = m.j.Machine.client()
+	// The machine runs. Its agent may need a moment more.
+	for end := time.Now().Add(20 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		err := m.agent.Call(ctx, "status", struct{}{}, nil)
+		if err == nil || time.Now().After(end) || ctx.Err() != nil {
+			return err
+		}
+	}
+}
+
+func size(bytes int64) string {
+	if bytes < 10<<20 {
+		return fmt.Sprintf("%.1f MiB", float64(bytes)/(1<<20))
+	}
+	return fmt.Sprintf("%d MiB", bytes>>20)
+}
+
+// stream sends a pass of files over a connection of its own and waits until the machine has all of it.
+func (m *move) stream(ctx context.Context, what wire.Files, send func(io.Writer) error) error {
+	conn, err := m.agent.Stream(ctx, "files", what)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { conn.SetDeadline(time.Unix(1, 0)) })
+	defer stop()
+	serr := send(conn)
+	if err := wire.Answer(conn, nil); err != nil {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		return errors.Join(serr, err)
+	}
+	return serr
+}
+
+func (m *move) sendFiles(ctx context.Context) error {
+	look := func() error {
+		now, err := m.c.mapped()
+		for path := range now {
+			m.mapped[path] = true
+		}
+		return err
+	}
+	if err := look(); err != nil {
+		return err
+	}
+	var sent mirror.Sent
+	err := m.stream(ctx, wire.Files{}, func(w io.Writer) (err error) {
+		sent, err = m.files.Pass(w, m.mapped)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	m.r.FilesBytes = append(m.r.FilesBytes, sent.Bytes)
+	return look()
+}
+
+const (
+	page       = 4096
+	fewPages   = 8 << 20 / page // not worth another round
+	mostRounds = 8
+)
+
+// sendMemory copies the memory while the container runs, then again what it wrote meanwhile, until a round is small or does
+// not get smaller. It returns the number of the round that is left for the pause.
+func (m *move) sendMemory(ctx context.Context) (int, error) {
+	before := ckpt.Dumped{}
+	for round := 0; ; round++ {
+		d, err := m.dump(ctx, round, false)
+		if err != nil {
+			return 0, err
+		}
+		m.r.Rounds = append(m.r.Rounds, Round{d.Pages, float64(d.FrozenUS) / 1000})
+		m.Say("memory, round %d: %s, with a stop of %.0f ms", round+1, size(int64(d.Pages)*page), float64(d.FrozenUS)/1000)
+		if d.Pages <= fewPages || round+1 == mostRounds || round > 0 && d.Pages > before.Pages*3/4 {
+			return round + 1, nil
+		}
+		before = d
+	}
+}
+
+func (m *move) pause(ctx context.Context) error {
+	if err := pause(ctx, m.c.ID); err != nil {
+		return err
+	}
+	others, err := m.c.strangers()
+	if err != nil {
+		return err
+	}
+	if len(others) > 0 {
+		return fmt.Errorf("%w: %s", errStrangers, strings.Join(others, ", "))
+	}
+	return nil
+}
+
+// yield lets the original go on for a moment, with the tunnels still in place.
+func (m *move) yield(ctx context.Context) error {
+	if err := unpause(ctx, m.c.ID); err != nil {
+		return err
+	}
+	script := fmt.Sprintf("delete chain netdev %[1]s nobody\nadd chain netdev %[1]s original\n", m.c.table())
+	for i := range m.c.Links {
+		script += fmt.Sprintf("delete chain netdev %[1]s old_in_%[2]d\ndelete chain netdev %[1]s old_out_%[2]d\n", m.c.table(), i)
+	}
+	return nft(ctx, script)
+}
+
+// copyLast sends what is left, memory and files side by side, while nothing in the container moves.
+func (m *move) copyLast(ctx context.Context, round int) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	files := make(chan error, 1)
+	go func() {
+		err := m.sendFiles(ctx)
+		if err != nil {
+			cancel(err)
+		}
+		files <- err
+	}()
+	d, err := m.dump(ctx, round, true)
+	if err == nil {
+		m.r.Rounds = append(m.r.Rounds, Round{d.Pages, 0})
+		err = m.stream(ctx, wire.Files{Images: true, Round: round}, func(w io.Writer) error {
+			_, err := mirror.NewSender(m.c.images(round)).Pass(w, nil)
+			return err
+		})
+	}
+	if err != nil {
+		cancel(err)
+	}
+	return errors.Join(err, <-files)
+}

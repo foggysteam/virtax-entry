@@ -1,27 +1,33 @@
-# Installs virtax on a GitHub runner and moves a running container into it. Started by hand only.
 name: move
-on: { workflow_dispatch: {} }
-permissions: { contents: read }
+on:
+  workflow_dispatch:
+    inputs:
+      run:
+        description: what to run as root, with virtax installed and transplant built
+        default: python3 -u test/chaos.py --steps --seconds 240
+permissions:
+  contents: read
 jobs:
-  first-move:
+  move:
     runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
-      - name: virtax, patched CRIU and room on the disk, side by side
+      - name: virtax, transplant, patched CRIU and room on the disk, side by side
         run: |
           df -h / | tail -1; lscpu | grep '^Model name'; nproc; free -h | sed -n 2p; uname -r
-          for d in /usr/local/lib/android /usr/share/dotnet /usr/share/swift /opt/hostedtoolcache/CodeQL /usr/local/.ghcup /opt/microsoft /opt/google; do sudo rm -rf $d & done
-          (docker build -q -o criu/out criu > criu.log 2>&1 && docker pull -q python:3.13-alpine; echo "criu build: $?") &
-          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends openssh-server jq criu python3-pycriu >/dev/null
-          WAIT=90 bash test/virtax-up.sh; wait; ls -l criu/out; df -h / | tail -1
-      - name: move
-        timeout-minutes: 5
-        run: sudo bash test/first-move.sh ~/virtax/virtax.env
+          mkdir -p out
+          (go vet ./... && go build -trimpath -ldflags='-s -w' -o out/transplant . && sudo "$(command -v go)" test ./...; echo "transplant: $?"
+           for d in /usr/local/lib/android /usr/share/dotnet /usr/share/swift /opt/hostedtoolcache/CodeQL /usr/local/.ghcup /opt/microsoft /opt/google; do sudo rm -rf $d & done; wait) &
+          (docker build -q -o out criu > criu.log 2>&1 || tail -20 criu.log; docker pull -q python:3.13-alpine; ls -l out) &
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends openssh-server jq criu nftables >/dev/null
+          WAIT=120 bash test/virtax-up.sh; wait; df -h / | tail -1
+      - name: run
+        env:
+          RUN: ${{ inputs.run }}
+        run: sudo bash -c '. "$0"; eval "$1"' ~/virtax/virtax.env "$RUN"
       - name: why
         if: failure() || cancelled()
         timeout-minutes: 2
         run: |
-          set +e; df -h /; sudo journalctl -u virtax-storage --no-pager | grep -iE 'short|room|wait' | tail -5; . ~/virtax/virtax.env; sudo tail -3 /tmp/move/client.log; sudo criu check | tail -5; ip -br a; docker version --format '{{.Server.Version}}'
-          M=$(vx machine list --json | jq -r '.machines[0].id'); vx machine exec "$M" --no-terminal -- nsenter -t 1 -m sh -c 'tail -5 /root/move/runc.log; grep -aE "Error|Warn" /root/move/work/restore.log | tail -20; ip -br a; ip -n ctr -br a; mount | grep cgroup'
-          sudo grep -aE 'Error|Warn' /root/move/img/dump.log | tail; sudo journalctl -u 'virtax-*' -n 15 --no-pager
+          sudo bash -c '. "$0"; cat /tmp/chaos.log; vx machine list; vx disk list; for m in $(vx machine list --json | jq -r ".machines[].id"); do vx machine logs $m --tail 20; done; out/transplant status; nft list ruleset | grep -A9 transplant_; dmesg | tail -15; journalctl -n 15 --no-pager' ~/virtax/virtax.env

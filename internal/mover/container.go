@@ -1,0 +1,371 @@
+package mover
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+
+	"golang.org/x/sys/unix"
+
+	"transplant/internal/run"
+	"transplant/internal/wire"
+)
+
+// link is one interface of the container, seen from both ends.
+type link struct {
+	wire.Net
+	Veth      string // the end on this host
+	Bridge    string
+	BridgeMTU int
+	Tunnel    string // the tunnel that takes the veth's place on the bridge
+}
+
+func (l link) ip() string { ip, _, _ := strings.Cut(l.Address, "/"); return ip }
+
+type container struct {
+	ID, Name string
+	PID      int
+	Spec     json.RawMessage
+	Cgroup   string
+	Trees    []wire.Tree
+	Sources  []string // where Trees are on this host
+	Links    []link
+	Ports    []int
+	Masked   []string
+	Stdio    []string
+	Restart  restartPolicy
+	OneTime  bool // docker run --rm
+	Memory   int64
+}
+
+func (c *container) short() string { return c.ID[:12] }
+
+type spec struct {
+	Root   struct{ Path string }
+	Mounts []struct {
+		Destination, Type, Source string
+	}
+	Linux struct {
+		MaskedPaths []string
+		Namespaces  []struct{ Type, Path string }
+	}
+}
+
+// examine reads all there is to know about a running container, and refuses what a move would break.
+func examine(ctx context.Context, name string) (*container, error) {
+	i, err := inspect(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	if !i.State.Running || i.State.Paused || i.State.Restarting {
+		return nil, fmt.Errorf("%s does not run, so there is nothing live to move", name)
+	}
+	h := i.HostConfig
+	for _, no := range []struct {
+		is  bool
+		why string
+	}{
+		{h.Privileged, "it is privileged, so it may use anything of this host"},
+		{len(h.Devices) > 0 || len(h.DeviceRequests) > 0, "it uses devices of this host"},
+		{i.Config.Tty, "it has a terminal (docker run -t), whose other end is in this host's Docker"},
+		{h.NetworkMode == "host" || strings.HasPrefix(h.NetworkMode, "container:"), "it shares its network with " + h.NetworkMode},
+		{h.PidMode != "", "it shares its processes with " + h.PidMode},
+		{h.IpcMode == "host" || strings.HasPrefix(h.IpcMode, "container:"), "it shares its memory segments with " + h.IpcMode},
+		{h.UTSMode == "host", "it shares this host's name"},
+	} {
+		if no.is {
+			return nil, fmt.Errorf("%s cannot move: %s", name, no.why)
+		}
+	}
+	c := &container{ID: i.ID, Name: strings.TrimPrefix(i.Name, "/"), PID: i.State.Pid, Restart: h.RestartPolicy, OneTime: h.AutoRemove}
+	if err := c.readBundle(); err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	if err := c.readLinks(ctx); err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	seen := map[int]bool{}
+	for port := range i.Config.ExposedPorts {
+		seen[tcpPort(port)] = true
+	}
+	for port := range h.PortBindings {
+		seen[tcpPort(port)] = true
+	}
+	for port := range seen {
+		if port > 0 {
+			c.Ports = append(c.Ports, port)
+		}
+	}
+	slices.Sort(c.Ports)
+	for fd := range 3 {
+		to, err := os.Readlink(fmt.Sprintf("/proc/%d/fd/%d", c.PID, fd))
+		if err != nil {
+			return nil, err
+		}
+		c.Stdio = append(c.Stdio, to)
+	}
+	raw, _ := os.ReadFile(filepath.Join("/sys/fs/cgroup", c.Cgroup, "memory.current"))
+	c.Memory, _ = strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+	return c, nil
+}
+
+func tcpPort(name string) int {
+	number, protocol, _ := strings.Cut(name, "/")
+	port, err := strconv.Atoi(number)
+	if err != nil || protocol != "tcp" {
+		return 0
+	}
+	return port
+}
+
+func (c *container) readBundle() error {
+	var found string
+	for _, pattern := range []string{"/run/containerd/io.containerd.runtime.v2.task/*/", "/run/docker/containerd/daemon/io.containerd.runtime.v2.task/*/"} {
+		if paths, _ := filepath.Glob(pattern + c.ID + "/config.json"); len(paths) > 0 {
+			found = paths[0]
+		}
+	}
+	if found == "" {
+		return errors.New("its runtime bundle is not under /run/containerd or /run/docker")
+	}
+	raw, err := os.ReadFile(found)
+	if err != nil {
+		return err
+	}
+	var s spec
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return err
+	}
+	for _, ns := range s.Linux.Namespaces {
+		if ns.Type == "user" {
+			return errors.New("it runs in a user namespace, which this tool does not carry over yet")
+		}
+	}
+	root := s.Root.Path
+	if !filepath.IsAbs(root) {
+		root = filepath.Join(filepath.Dir(found), root)
+	}
+	c.Spec, c.Masked = raw, s.Linux.MaskedPaths
+	c.Trees, c.Sources = []wire.Tree{{At: "/"}}, []string{root}
+	for _, m := range s.Mounts {
+		if m.Type != "bind" {
+			continue
+		}
+		st, err := os.Stat(m.Source)
+		if err != nil {
+			return err
+		}
+		if !st.IsDir() && !st.Mode().IsRegular() {
+			return fmt.Errorf("%s is mounted into it, which is not a file or a directory but something of this host", m.Source)
+		}
+		t := wire.Tree{At: m.Destination}
+		var fs unix.Statfs_t
+		if err := unix.Statfs(m.Source, &fs); err != nil {
+			return err
+		}
+		if st.IsDir() && fs.Type == unix.TMPFS_MAGIC {
+			t.Memory = max(1<<20, int64(fs.Blocks)*fs.Bsize)
+		}
+		c.Trees, c.Sources = append(c.Trees, t), append(c.Sources, m.Source)
+	}
+	group, err := os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", c.PID))
+	if err != nil {
+		return err
+	}
+	path, ok := strings.CutPrefix(strings.TrimSpace(string(group)), "0::")
+	if !ok || strings.Contains(path, "\n") {
+		return errors.New("this host uses cgroup v1, and only v2 is supported")
+	}
+	c.Cgroup = path
+	return nil
+}
+
+type device struct {
+	Index     int    `json:"ifindex"`
+	Name      string `json:"ifname"`
+	Peer      int    `json:"link_index"`
+	Master    string
+	MTU       int
+	MAC       string `json:"address"`
+	Addresses []struct {
+		Family, Local, Scope string
+		Prefix               int `json:"prefixlen"`
+	} `json:"addr_info"`
+}
+
+func (c *container) inside(args ...string) []string {
+	return append([]string{fmt.Sprintf("--net=/proc/%d/ns/net", c.PID), "ip"}, args...)
+}
+
+func (c *container) readLinks(ctx context.Context) error {
+	var here, there []device
+	var routes []struct{ Dst, Gateway, Dev, Protocol string }
+	if err := run.JSON(ctx, &here, "ip", "-j", "addr"); err != nil {
+		return err
+	}
+	if err := run.JSON(ctx, &there, "nsenter", c.inside("-j", "addr")...); err != nil {
+		return err
+	}
+	if err := run.JSON(ctx, &routes, "nsenter", c.inside("-j", "-4", "route")...); err != nil {
+		return err
+	}
+	byIndex, byName := map[int]device{}, map[string]device{}
+	for _, d := range here {
+		byIndex[d.Index], byName[d.Name] = d, d
+	}
+	for _, d := range there {
+		if d.Name == "lo" || len(d.Addresses) == 0 {
+			continue
+		}
+		veth := byIndex[d.Peer]
+		bridge, ok := byName[veth.Master]
+		if !ok {
+			return fmt.Errorf("its interface %s is not on a bridge of this host", d.Name)
+		}
+		n := len(c.Links)
+		l := link{Veth: veth.Name, Bridge: bridge.Name, BridgeMTU: bridge.MTU, Tunnel: fmt.Sprintf("tp%s%d", c.ID[:8], n)}
+		l.Name, l.MAC, l.MTU = d.Name, d.MAC, min(d.MTU, innerMTU)
+		// The tunnel's number comes from the container, so that two of them never share one.
+		number, err := strconv.ParseUint(c.ID[:5], 16, 32)
+		if err != nil {
+			return err
+		}
+		l.VNI = int(number)<<4 | n
+		for _, a := range d.Addresses {
+			switch {
+			case a.Family == "inet" && l.Address == "":
+				l.Address = fmt.Sprintf("%s/%d", a.Local, a.Prefix)
+			case a.Family == "inet":
+				return fmt.Errorf("its interface %s has more than one address", d.Name)
+			case a.Scope == "global":
+				return fmt.Errorf("its interface %s has an IPv6 address, which this tool does not carry over yet", d.Name)
+			}
+		}
+		if l.Address == "" {
+			return fmt.Errorf("its interface %s has no IPv4 address", d.Name)
+		}
+		for _, r := range routes {
+			if r.Dev == d.Name && (r.Gateway != "" || r.Protocol != "kernel") {
+				l.Routes = append(l.Routes, wire.Route{To: r.Dst, Via: r.Gateway})
+			}
+		}
+		_, subnet, err := net.ParseCIDR(l.Address)
+		if err != nil {
+			return err
+		}
+		for _, a := range bridge.Addresses {
+			if a.Family == "inet" && subnet.Contains(net.ParseIP(a.Local)) {
+				l.Gateway, l.GatewayMAC = a.Local, bridge.MAC
+			}
+		}
+		c.Links = append(c.Links, l)
+	}
+	if len(c.Links) > 15 {
+		return errors.New("it has more than 15 interfaces")
+	}
+	return nil
+}
+
+// processes lists the container's processes by its cgroup, which holds also those that docker exec or a health check added.
+func (c *container) processes() ([]int, error) {
+	var pids []int
+	err := filepath.WalkDir(filepath.Join("/sys/fs/cgroup", c.Cgroup), func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.Name() != "cgroup.procs" {
+			return err
+		}
+		raw, err := os.ReadFile(path)
+		for _, f := range strings.Fields(string(raw)) {
+			if pid, err := strconv.Atoi(f); err == nil {
+				pids = append(pids, pid)
+			}
+		}
+		return err
+	})
+	return pids, err
+}
+
+// strangers are processes in the container that did not come from its first process. A checkpoint cannot hold them.
+func (c *container) strangers() ([]string, error) {
+	pids, err := c.processes()
+	if err != nil {
+		return nil, err
+	}
+	parent := map[int]int{}
+	for _, pid := range pids {
+		raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+		if err != nil {
+			continue // it ended
+		}
+		// The name is in brackets and may hold anything, brackets included.
+		rest := string(raw[strings.LastIndexByte(string(raw), ')')+1:])
+		if f := strings.Fields(rest); len(f) > 1 {
+			parent[pid], _ = strconv.Atoi(f[1])
+		}
+	}
+	var found []string
+	for pid := range parent {
+		up := pid
+		for up != c.PID && up != 0 {
+			next, ok := parent[up]
+			if !ok {
+				break
+			}
+			up = next
+		}
+		if up != c.PID {
+			raw, _ := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+			found = append(found, strings.TrimSpace(strings.ReplaceAll(string(raw), "\x00", " ")))
+		}
+	}
+	return found, nil
+}
+
+// mapped lists the files that some process can write through a shared mapping. Such writes change no time stamp.
+func (c *container) mapped() (map[string]bool, error) {
+	pids, err := c.processes()
+	if err != nil {
+		return nil, err
+	}
+	found := map[string]bool{}
+	for _, pid := range pids {
+		raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/maps", pid))
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(raw), "\n") {
+			f := strings.SplitN(line, " ", 6)
+			if len(f) < 6 || len(f[1]) < 4 || f[1][1] != 'w' || f[1][3] != 's' {
+				continue
+			}
+			if path := strings.TrimLeft(f[5], " "); strings.HasPrefix(path, "/") {
+				if here := c.here(path); here != "" {
+					found[here] = true
+				}
+			}
+		}
+	}
+	return found, nil
+}
+
+// here turns a path the container sees into the path of the same file on this host.
+func (c *container) here(path string) string {
+	best, at := -1, ""
+	for i, t := range c.Trees {
+		rel, err := filepath.Rel(t.At, path)
+		if err == nil && filepath.IsLocal(rel) && len(t.At) > len(at) {
+			best, at = i, t.At
+		}
+	}
+	if best < 0 {
+		return ""
+	}
+	rel, _ := filepath.Rel(at, path)
+	return filepath.Join(c.Sources[best], rel)
+}

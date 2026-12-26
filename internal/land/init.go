@@ -65,7 +65,11 @@ func Init() int {
 }
 
 func startAgent() int {
-	cmd := exec.Command("/proc/self/exe", "agent")
+	self, err := os.Executable()
+	if err != nil {
+		self = "/proc/self/exe"
+	}
+	cmd := exec.Command(self, "agent")
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	if err := cmd.Start(); err != nil {
 		fmt.Fprintln(os.Stderr, "transplant: cannot start the agent:", err)
