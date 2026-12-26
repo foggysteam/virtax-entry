@@ -270,7 +270,7 @@ type Report struct {
 
 // Look says who has each container's connection now.
 func Look(ctx context.Context) ([]Report, error) {
-	var all []Report
+	all := []Report{}
 	for _, dir := range Journals() {
 		j, err := readJournal(dir)
 		if err != nil {

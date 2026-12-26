@@ -63,12 +63,14 @@ func Read(r io.Reader, into any) error {
 // Hello is what the mover asks first, and Host what it learns from it.
 type Hello struct {
 	Masked []string // paths the container's runtime hides
+	CPU    []string // what programs may have found that the processor can do
 }
 
 type Host struct {
 	Kernel   string
 	AppArmor bool
 	Missing  []string // which of Masked this kernel does not have
+	Lacks    []string // which of CPU this processor cannot do
 	Disk     int64    // bytes free
 	Memory   int64    // bytes free
 }
@@ -124,6 +126,7 @@ type Pages struct{ Round int }
 type Warm struct {
 	Bytes int64
 	Leave int64 // this much is to stay free for everything else
+	Need  int64 // the restore will use this much: have it, even at the cost of files that are kept in memory
 }
 
 type Restore struct {
@@ -162,7 +165,6 @@ type Status struct {
 type Client struct {
 	Address string // host:port
 	Token   string
-	Sealed  bool // encrypt, because the way leaves this host
 	Patient bool // wait for as long as the machine takes no data, which it also does when its disk is slow
 }
 
@@ -182,9 +184,8 @@ func (c Client) dial(ctx context.Context) (*net.TCPConn, error) {
 		}
 	}
 	conn, err := d.DialContext(ctx, "tcp", c.Address)
-	if err != nil || !c.Sealed {
-		tcp, _ := conn.(*net.TCPConn)
-		return tcp, err
+	if err != nil {
+		return nil, err
 	}
 	config, err := sealed(c.Token)
 	if err != nil {

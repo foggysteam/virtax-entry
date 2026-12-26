@@ -15,6 +15,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"transplant/internal/mirror"
 	"transplant/internal/run"
 	"transplant/internal/wire"
 )
@@ -156,9 +157,73 @@ func tcpPort(name string) int {
 	return port
 }
 
+// open takes hold of the container's trees. Its root file system is Docker's, and out of its reach. What an administrator
+// mounted into it need not be: the container may write to the directory around it, and put a link in its place. So that has to
+// be what the container sees at the same moment. Of a single file it is always taken what the container sees, because an
+// editor on this host may have put a new one under the old name.
+func (c *container) open() ([]mirror.Tree, error) {
+	inside, err := mirror.Open(fmt.Sprintf("/proc/%d/root", c.PID))
+	if err != nil {
+		return nil, err
+	}
+	defer inside.Root.Close()
+	root, err := mirror.Open(c.Sources[0])
+	if err != nil {
+		return nil, err
+	}
+	trees := []mirror.Tree{root}
+	for i, source := range c.Sources[1:] {
+		at := c.Trees[i+1].At
+		fd, err := unix.Openat2(int(inside.Root.Fd()), at, &unix.OpenHow{Flags: unix.O_PATH | unix.O_CLOEXEC, Resolve: unix.RESOLVE_IN_ROOT})
+		if err != nil {
+			return nil, fmt.Errorf("%s in the container: %w", at, err)
+		}
+		seen := mirror.Tree{Name: source, Root: os.NewFile(uintptr(fd), source)}
+		what, err := seen.Root.Stat()
+		if err != nil {
+			return nil, err
+		}
+		if what.IsDir() {
+			// By its path on this host, because other things may be mounted below it in the container.
+			seen.Root.Close()
+			if seen, err = mirror.Open(source); err != nil {
+				return nil, err
+			}
+			if here, err := seen.Root.Stat(); err != nil || !os.SameFile(what, here) {
+				return nil, fmt.Errorf("the container's %s is not %s any more, from where it was mounted", at, source)
+			}
+		}
+		trees = append(trees, seen)
+	}
+	return trees, nil
+}
+
+// overlap says whether two directories are the same, or one is in the other.
+func overlap(a, b string) bool {
+	in := func(a, b string) bool {
+		rel, err := filepath.Rel(a, b)
+		return err == nil && filepath.IsLocal(rel)
+	}
+	real := func(path string) string {
+		if to, err := filepath.EvalSymlinks(path); err == nil {
+			return to
+		}
+		return path
+	}
+	a, b = real(a), real(b)
+	return in(a, b) || in(b, a)
+}
+
 // sharesFiles finds a running container that sees the same files, when one of the two may change them. After the move each
-// would have a copy of its own, and neither would notice.
+// would have a copy of its own, and neither would notice. The same goes for files that this one sees in two places.
 func sharesFiles(ctx context.Context, i *inspected) error {
+	for n, a := range i.Mounts {
+		for _, b := range i.Mounts[:n] {
+			if a.Source != "" && b.Source != "" && (a.RW || b.RW) && overlap(a.Source, b.Source) {
+				return fmt.Errorf("%s and %s are the same files, and after the move each would be a copy of its own. If that is right, say -copy-shared", b.Destination, a.Destination)
+			}
+		}
+	}
 	var others []struct {
 		ID     string `json:"Id"`
 		Names  []string
@@ -170,7 +235,7 @@ func sharesFiles(ctx context.Context, i *inspected) error {
 	for _, o := range others {
 		for _, theirs := range o.Mounts {
 			for _, ours := range i.Mounts {
-				if o.ID != i.ID && ours.Source != "" && ours.Source == theirs.Source && (ours.RW || theirs.RW) {
+				if o.ID != i.ID && ours.Source != "" && theirs.Source != "" && (ours.RW || theirs.RW) && overlap(ours.Source, theirs.Source) {
 					return fmt.Errorf("it shares %s with the container %s, and after the move each would have its own copy. If that is right, say -copy-shared", ours.Destination, strings.TrimPrefix(strings.Join(o.Names, " "), "/"))
 				}
 			}
@@ -421,12 +486,12 @@ func (c *container) strangers() ([]string, error) {
 }
 
 // mapped lists the files that some process can write through a shared mapping. Such writes change no time stamp.
-func (c *container) mapped() (map[string]bool, error) {
+func (c *container) mapped() (map[mirror.Place]bool, error) {
 	pids, err := c.processes()
 	if err != nil {
 		return nil, err
 	}
-	found := map[string]bool{}
+	found := map[mirror.Place]bool{}
 	for _, pid := range pids {
 		raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/maps", pid))
 		if err != nil {
@@ -438,29 +503,24 @@ func (c *container) mapped() (map[string]bool, error) {
 				continue
 			}
 			if path := strings.TrimLeft(f[5], " "); strings.HasPrefix(path, "/") {
-				if here := c.here(path); here != "" {
-					found[here] = true
-				}
+				found[c.place(path)] = true
 			}
 		}
 	}
 	return found, nil
 }
 
-// here turns a path the container sees into the path of the same file on this host.
-func (c *container) here(path string) string {
-	best, at := -1, ""
+// place says in which tree a path is that the container sees.
+func (c *container) place(path string) mirror.Place {
+	best, at := 0, ""
 	for i, t := range c.Trees {
 		rel, err := filepath.Rel(t.At, path)
 		if err == nil && filepath.IsLocal(rel) && len(t.At) > len(at) {
 			best, at = i, t.At
 		}
 	}
-	if best < 0 {
-		return ""
-	}
 	rel, _ := filepath.Rel(at, path)
-	return filepath.Join(c.Sources[best], rel)
+	return mirror.Place{Tree: best, Path: rel}
 }
 
 // settle waits until everything the container has written to its connections is acknowledged, but not longer than most.

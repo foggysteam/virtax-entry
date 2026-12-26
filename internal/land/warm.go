@@ -21,8 +21,16 @@ type warmth struct {
 
 const part = 4 << 20
 
-func (w *warmth) gather(bytes, leave int64) {
+func (w *warmth) gather(bytes, leave, need int64) {
 	victim("1000")
+	w.mu.Lock()
+	need -= int64(len(w.parts)) * part
+	w.mu.Unlock()
+	if meminfo("MemFree")-leave < need {
+		// The container's files, just written, are in memory as well. They are worth less than what the restore needs.
+		unix.Sync()
+		os.WriteFile("/proc/sys/vm/drop_caches", []byte("1"), 0)
+	}
 	count := min(bytes, meminfo("MemFree")-leave) / part
 	var next atomic.Int64
 	var all sync.WaitGroup

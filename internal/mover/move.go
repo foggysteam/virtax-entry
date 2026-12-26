@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net"
 	"os"
@@ -33,6 +34,7 @@ type Options struct {
 	CRIU       string
 	HeldAtMost time.Duration
 	CopyShared bool // take along files that another running container uses too
+	OtherCPU   bool // move even if the machine's processor can do less than this one
 	NoPrecopy  bool
 	FullSpeed  bool // copy files as fast as they go, however slow the container's disk gets
 	Rehearse   bool
@@ -83,7 +85,7 @@ type move struct {
 	j      *journal
 	agent  wire.Client
 	files  *mirror.Sender
-	mapped map[string]bool
+	mapped map[mirror.Place]bool
 	still  bool // the container stands still, or soon will
 	r      Result
 }
@@ -133,7 +135,11 @@ func Move(ctx context.Context, o Options) (*Result, error) {
 	if err := c.addressIsFree(ctx); err != nil {
 		return nil, err
 	}
-	m := &move{Options: o, c: c, files: mirror.NewSender(c.Sources...), mapped: map[string]bool{}}
+	trees, err := c.open()
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", c.Name, err)
+	}
+	m := &move{Options: o, c: c, files: mirror.NewSender(trees...), mapped: map[mirror.Place]bool{}}
 	m.j = &journal{Container: *c, Boot: bootID(), Mover: os.Getpid(), Since: started(os.Getpid())}
 	m.r = Result{Container: c.Name, Rehearsal: o.Rehearse}
 	if err := os.RemoveAll(c.scratch()); err != nil {
@@ -172,7 +178,13 @@ func (m *move) run(ctx context.Context) error {
 		if err := m.reachMachine(ctx); err != nil {
 			return err
 		}
-		return m.agent.Call(ctx, "hello", wire.Hello{Masked: c.Masked}, &host)
+		if err := m.agent.Call(ctx, "hello", wire.Hello{Masked: c.Masked, CPU: run.CPU()}, &host); err != nil {
+			return err
+		}
+		if len(host.Lacks) > 0 && !m.OtherCPU {
+			return fmt.Errorf("the machine's processor lacks what this one has: %s. Programs find out when they start, and one that uses it would crash there, perhaps much later. If it does not matter, say -other-cpu", strings.Join(host.Lacks, " "))
+		}
+		return nil
 	})
 	if err != nil {
 		return err
@@ -446,24 +458,43 @@ func (m *move) stream(ctx context.Context, what wire.Files, send func(io.Writer)
 func (m *move) sendFiles(ctx context.Context) error {
 	look := func() error {
 		now, err := m.c.mapped()
-		for path := range now {
-			m.mapped[path] = true
+		for file := range now {
+			m.mapped[file] = true
 		}
 		return err
 	}
 	if err := look(); err != nil {
 		return err
 	}
+	suspect, done, looked := maps.Clone(m.mapped), make(chan struct{}), make(chan error, 1)
+	go func() {
+		if m.still {
+			looked <- nil
+			return
+		}
+		// A write through a mapping can hide only behind an earlier one, to the same page, and only if a file was copied more
+		// than a second after that. So such a mapping is there for more than a second, and looking more often finds them all.
+		for {
+			select {
+			case <-time.After(400 * time.Millisecond):
+				look()
+			case <-done:
+				looked <- look()
+				return
+			}
+		}
+	}()
 	var sent mirror.Sent
 	err := m.stream(ctx, wire.Files{}, func(w io.Writer) (err error) {
-		sent, err = m.files.Pass(w, m.mapped)
+		sent, err = m.files.Pass(w, suspect)
 		return err
 	})
-	if err != nil {
+	close(done)
+	if err = errors.Join(err, <-looked); err != nil {
 		return err
 	}
 	m.r.FilesBytes = append(m.r.FilesBytes, sent.Bytes)
-	return look()
+	return nil
 }
 
 const (
@@ -490,7 +521,7 @@ func (m *move) sendMemory(ctx context.Context) (int, error) {
 			// What the rounds have freed went back to the machine's host. So all its free memory is fetched once more, or the
 			// restore would get some that is not there. That takes a while, and a last round makes up for it.
 			topped = true
-			if err := m.agent.Call(ctx, "warm", wire.Warm{Bytes: math.MaxInt64, Leave: 96 << 20}, nil); err != nil {
+			if err := m.agent.Call(ctx, "warm", wire.Warm{Bytes: math.MaxInt64, Leave: 96 << 20, Need: m.needs()}, nil); err != nil {
 				return 0, err
 			}
 		}
@@ -544,7 +575,12 @@ func (m *move) copyLast(ctx context.Context, round int) error {
 	if err == nil {
 		m.r.Rounds = append(m.r.Rounds, Round{d.Pages, 0})
 		err = m.stream(ctx, wire.Files{Images: true, Round: round}, func(w io.Writer) error {
-			_, err := mirror.NewSender(m.c.images(round)).Pass(w, nil)
+			images, err := mirror.Open(m.c.images(round))
+			if err != nil {
+				return err
+			}
+			defer images.Root.Close()
+			_, err = mirror.NewSender(images).Pass(w, nil)
 			return err
 		})
 		m.r.Copy.ImagesMS = time.Since(began).Milliseconds() - m.r.Copy.MemoryMS

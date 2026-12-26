@@ -1,12 +1,17 @@
 package mover
 
 import (
+	"context"
+	"encoding/json"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
+
+	"transplant/internal/wire"
 )
 
 // A mover that was killed while it waited for the disk is still there until the disk answers. It is dead all the same, and
@@ -42,5 +47,59 @@ func TestKilledButStuck(t *testing.T) {
 	}
 	if since := started(stuck.Process.Pid); since != "" {
 		t.Fatalf("a killed process counts as alive, since %s", since)
+	}
+}
+
+// This host lost its power after the gate was opened, or its firewall was loaded anew. Then only the copy can say who has the
+// connection. It speaks only after it was released, so if it was not, the original goes on and nothing is lost.
+func TestOwnerWhenTheGateIsGone(t *testing.T) {
+	if _, err := exec.LookPath("nft"); err != nil || os.Getuid() != 0 {
+		t.Skip("needs nft and root")
+	}
+	const token, mark = "0123456789abcdef0123456789abcdef", "themark"
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	var says wire.Status
+	go func() {
+		for {
+			raw, err := l.Accept()
+			if err != nil {
+				return
+			}
+			conn, err := wire.Accept(raw.(*net.TCPConn), token)
+			if err != nil {
+				continue
+			}
+			var q wire.Request
+			wire.Read(conn, &q)
+			result, _ := json.Marshal(says)
+			wire.Write(conn, wire.Reply{Result: result})
+			conn.Close()
+		}
+	}()
+	j := &journal{Container: container{ID: "0123456789abcdef"}, Machine: machine{Agent: l.Addr().String(), Token: token, Mark: mark}}
+	for _, x := range []struct {
+		step string
+		says wire.Status
+		want owner
+	}{
+		{"copy", wire.Status{}, original},
+		{"commit", wire.Status{Move: mark, Running: true}, original},
+		{"commit", wire.Status{Move: mark, Running: true, Released: true}, moved},
+		{"commit", wire.Status{Move: "another", Running: true, Released: true}, original},
+		{"release", wire.Status{}, moved},
+	} {
+		j.Step, says = x.step, x.says
+		if who, err := j.owner(context.Background()); err != nil || who != x.want {
+			t.Errorf("%s, %+v: %s, %v", x.step, x.says, who, err)
+		}
+	}
+	l.Close()
+	j.Step = "commit"
+	if who, err := j.owner(context.Background()); err == nil {
+		t.Errorf("nobody could say it, and still: %s", who)
 	}
 }

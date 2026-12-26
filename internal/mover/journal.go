@@ -64,6 +64,7 @@ func (j *journal) owner(ctx context.Context) (owner, error) {
 	case "done", "release":
 		return moved, nil
 	case "commit":
+		// The copy says nothing before it was released, whatever became of the gate. So if it was not, nobody ever heard it.
 		var s wire.Status
 		if err := j.Machine.client().Call(ctx, "status", struct{}{}, &s); err != nil {
 			return "", fmt.Errorf("the gate on this host is gone, and only the machine %s at %s can say whether %s has moved, but it does not answer: %w", j.Machine.Name, j.Machine.Address, j.Container.Name, err)

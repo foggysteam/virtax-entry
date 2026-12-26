@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -32,10 +33,32 @@ type known struct {
 
 type inode struct{ dev, ino uint64 }
 
+// Tree is a directory or a single file, held open. The programs whose files are copied run meanwhile, and may be hostile: they
+// can put a link where a directory was a moment ago. So nothing below a tree is ever reached by its path, which could lead
+// out of the tree and into the files of this host, but only from one open directory to what is in it.
+type Tree struct {
+	Name string // for messages
+	Root *os.File
+}
+
+// Open takes a path that no such program can change.
+func Open(path string) (Tree, error) {
+	fd, err := unix.Open(path, unix.O_PATH|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return Tree{}, fmt.Errorf("%s: %w", path, err)
+	}
+	return Tree{path, os.NewFile(uintptr(fd), path)}, nil
+}
+
+// Place is a file in one of the trees.
+type Place struct {
+	Tree int
+	Path string
+}
+
 // Sender remembers what the other side has.
 type Sender struct {
-	Trees []string // a directory each, or a single file
-	Skip  func(path string) bool
+	Trees []Tree
 	Pace  func(bytes int) // called after so much was read. It returns when the copy may go on
 
 	known []map[string]*known
@@ -43,7 +66,7 @@ type Sender struct {
 	pass  int
 }
 
-func NewSender(trees ...string) *Sender {
+func NewSender(trees ...Tree) *Sender {
 	s := &Sender{Trees: trees, seed: maphash.MakeSeed()}
 	for range trees {
 		s.known = append(s.known, map[string]*known{})
@@ -63,20 +86,20 @@ type pass struct {
 	tree    int
 	links   map[inode]string
 	resent  map[string]bool // files sent again in this pass: what was linked to them has to be linked again
-	suspect map[string]bool
+	suspect map[Place]bool
 	sent    Sent
 	buf     []byte
 }
 
-// Pass sends what changed since the last one. Files in suspect (full paths, under a tree) are compared block by block even
-// when their times did not change: that is how a file is caught that a program writes through a shared mapping.
-func (s *Sender) Pass(w io.Writer, suspect map[string]bool) (Sent, error) {
+// Pass sends what changed since the last one. Files in suspect are compared block by block even when their times did not
+// change: that is how a file is caught that a program writes through a shared mapping.
+func (s *Sender) Pass(w io.Writer, suspect map[Place]bool) (Sent, error) {
 	buffered := bufio.NewWriterSize(w, 1<<20)
 	s.pass++
 	p := &pass{Sender: s, out: gob.NewEncoder(buffered), suspect: suspect, buf: make([]byte, batch)}
 	for tree, root := range s.Trees {
 		p.tree, p.links, p.resent = tree, map[inode]string{}, map[string]bool{}
-		if err := p.visit(root, "."); err != nil {
+		if err := p.visit(int(root.Root.Fd()), "", "."); err != nil {
 			return p.sent, err
 		}
 		var gone []string
@@ -107,50 +130,30 @@ func (s *Sender) Pass(w io.Writer, suspect map[string]bool) (Sent, error) {
 
 func gone(err error) bool { return errors.Is(err, fs.ErrNotExist) || errors.Is(err, unix.ENOTDIR) }
 
-func (p *pass) visit(root, path string) error {
-	full := filepath.Join(root, path)
-	if p.Skip != nil && p.Skip(full) {
-		return nil
-	}
+func (p *pass) named(path string) string { return filepath.Join(p.Trees[p.tree].Name, path) }
+
+// visit looks at what has this name in an open directory. No name means the directory itself.
+func (p *pass) visit(dir int, name, path string) error {
 	taken := time.Now().UnixNano()
 	var st unix.Stat_t
-	if err := unix.Lstat(full, &st); err != nil {
+	if err := unix.Fstatat(dir, name, &st, unix.AT_SYMLINK_NOFOLLOW|unix.AT_EMPTY_PATH); err != nil {
 		if gone(err) {
 			return nil // it went away between the listing and now; the next pass tells the other side
 		}
-		return fmt.Errorf("%s: %w", full, err)
+		return fmt.Errorf("%s: %w", p.named(path), err)
 	}
-	before := p.known[p.tree][path]
-	now := &known{ino: st.Ino, dev: uint64(st.Dev), size: st.Size, mode: st.Mode, ctime: st.Ctim.Nano(), taken: taken, pass: p.pass}
-	same := before != nil && before.ino == now.ino && before.dev == now.dev && before.size == now.size && before.mode == now.mode &&
-		before.ctime == now.ctime && before.ctime < before.taken-int64(tooRecent) && !p.suspect[full]
-	if before != nil && before.mode&unix.S_IFMT == now.mode&unix.S_IFMT && before.linkedWith == "" {
-		now.sums = before.sums
-	}
-	e := entry{Tree: p.tree, Path: path, Mode: st.Mode, UID: st.Uid, GID: st.Gid, Size: st.Size, MTime: st.Mtim.Nano(), Rdev: uint64(st.Rdev)}
 	kind := st.Mode & unix.S_IFMT
 	if kind == unix.S_IFSOCK {
 		return nil // CRIU makes the sockets a program listens on; the others are leftovers nobody answers
 	}
-	p.known[p.tree][path] = now
-	if kind == unix.S_IFDIR {
-		if !same {
-			e.Op, e.Xattrs = opDir, xattrs(full)
-			if err := p.out.Encode(e); err != nil {
-				return err
-			}
-		}
-		list, err := os.ReadDir(full)
-		if err != nil && !gone(err) {
-			return err
-		}
-		for _, child := range list {
-			if err := p.visit(root, filepath.Join(path, child.Name())); err != nil {
-				return err
-			}
-		}
-		return nil
+	before := p.known[p.tree][path]
+	now := &known{ino: st.Ino, dev: uint64(st.Dev), size: st.Size, mode: st.Mode, ctime: st.Ctim.Nano(), taken: taken, pass: p.pass}
+	same := before != nil && before.ino == now.ino && before.dev == now.dev && before.size == now.size && before.mode == now.mode &&
+		before.ctime == now.ctime && before.ctime < before.taken-int64(tooRecent) && !p.suspect[Place{p.tree, path}]
+	if before != nil && before.mode&unix.S_IFMT == kind && before.linkedWith == "" {
+		now.sums = before.sums
 	}
+	p.known[p.tree][path] = now
 	if st.Nlink > 1 && kind == unix.S_IFREG {
 		first, seen := p.links[inode{uint64(st.Dev), st.Ino}]
 		if seen {
@@ -158,51 +161,101 @@ func (p *pass) visit(root, path string) error {
 			if same && before.linkedWith == first && !p.resent[first] {
 				return nil
 			}
-			e.Op, e.Link = opLink, first
-			return p.out.Encode(e)
+			return p.out.Encode(p.entry(opLink, path, &st, first))
 		}
 		p.links[inode{uint64(st.Dev), st.Ino}] = path
 	}
-	if same && before.linkedWith == "" {
+	if same && before.linkedWith == "" && kind != unix.S_IFDIR {
 		return nil
 	}
+	if kind != unix.S_IFDIR && kind != unix.S_IFREG && kind != unix.S_IFLNK {
+		return p.out.Encode(p.entry(opNode, path, &st, ""))
+	}
+	// Its content is needed. From here on it is held, and what is held stays what it is, whatever gets its name.
+	fd, err := hold(dir, name)
+	if err == nil {
+		defer unix.Close(fd)
+		var held unix.Stat_t
+		if err = unix.Fstat(fd, &held); err == nil && (held.Ino != st.Ino || held.Dev != st.Dev || held.Mode&unix.S_IFMT != kind) {
+			err = fs.ErrNotExist
+		}
+		st = held
+	}
+	if gone(err) {
+		// It went away just now. The other side may have an older one, which the next pass has to remove.
+		delete(p.known[p.tree], path)
+		if before != nil {
+			before.pass = p.pass
+			p.known[p.tree][path] = before
+		}
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("%s: %w", p.named(path), err)
+	}
+	now.size, now.mode, now.ctime = st.Size, st.Mode, st.Ctim.Nano()
 	switch kind {
+	case unix.S_IFDIR:
+		return p.dir(fd, path, &st, same)
 	case unix.S_IFREG:
 		p.resent[path] = true
-		return p.file(full, e, now, before)
-	case unix.S_IFLNK:
-		target, err := os.Readlink(full)
-		if err != nil {
-			if gone(err) {
-				return nil
-			}
+		return p.file(fd, path, &st, now)
+	}
+	to := make([]byte, unix.PathMax)
+	n, err := unix.Readlinkat(fd, "", to)
+	if err != nil {
+		return fmt.Errorf("%s: %w", p.named(path), err)
+	}
+	return p.out.Encode(p.entry(opSymlink, path, &st, string(to[:n])))
+}
+
+// hold gets hold of a file without opening it, which could wait, or do something, if it were a pipe or a device by now.
+func hold(dir int, name string) (int, error) {
+	if name == "" {
+		return unix.FcntlInt(uintptr(dir), unix.F_DUPFD_CLOEXEC, 0)
+	}
+	return unix.Openat(dir, name, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+}
+
+func (p *pass) entry(what op, path string, st *unix.Stat_t, link string) entry {
+	return entry{Op: what, Tree: p.tree, Path: path, Mode: st.Mode, UID: st.Uid, GID: st.Gid, Size: st.Size, MTime: st.Mtim.Nano(), Rdev: uint64(st.Rdev), Link: link}
+}
+
+func (p *pass) dir(fd int, path string, st *unix.Stat_t, same bool) error {
+	open, err := unix.Openat(fd, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("%s: %w", p.named(path), err)
+	}
+	f := os.NewFile(uintptr(open), path)
+	names, err := f.Readdirnames(-1)
+	if err == nil && !same {
+		e := p.entry(opDir, path, st, "")
+		e.Xattrs = xattrsOf(open)
+		err = p.out.Encode(e)
+	}
+	f.Close() // or as many would be open as the tree is deep, twice
+	if err != nil {
+		return fmt.Errorf("%s: %w", p.named(path), err)
+	}
+	slices.Sort(names) // so that of several names of one file the same one is always the first
+	for _, name := range names {
+		if err := p.visit(fd, name, filepath.Join(path, name)); err != nil {
 			return err
 		}
-		e.Op, e.Link = opSymlink, target
-	default:
-		e.Op = opNode
 	}
-	return p.out.Encode(e)
+	return nil
 }
 
 var zeros [block]byte
 
-func (p *pass) file(full string, e entry, now, before *known) error {
-	f, err := os.Open(full)
+func (p *pass) file(held int, path string, st *unix.Stat_t, now *known) error {
+	f, err := os.Open(fmt.Sprintf("/proc/self/fd/%d", held)) // the same file, and to read now
 	if err != nil {
-		if gone(err) {
-			// It went away just now. The other side may have an older one, which the next pass has to remove.
-			delete(p.known[p.tree], e.Path)
-			if before != nil {
-				before.pass = p.pass
-				p.known[p.tree][e.Path] = before
-			}
-			return nil
-		}
-		return err
+		return fmt.Errorf("%s: %w", p.named(path), err)
 	}
 	defer f.Close()
-	e.Op, e.Xattrs, e.Fresh = opFile, xattrs(full), now.sums == nil
+	e := p.entry(opFile, path, st, "")
+	e.Xattrs, e.Fresh = xattrsOf(int(f.Fd())), now.sums == nil
 	if err := p.out.Encode(e); err != nil {
 		return err
 	}
@@ -213,7 +266,7 @@ func (p *pass) file(full string, e entry, now, before *known) error {
 	for {
 		n, err := io.ReadFull(f, p.buf)
 		if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-			return fmt.Errorf("%s: %w", full, err)
+			return fmt.Errorf("%s: %w", p.named(path), err)
 		}
 		if p.Pace != nil {
 			p.Pace(n)
@@ -262,9 +315,17 @@ func (p *pass) file(full string, e entry, now, before *known) error {
 	return p.out.Encode(e)
 }
 
+func xattrsOf(fd int) map[string][]byte {
+	return attributes(func(to []byte) (int, error) { return unix.Flistxattr(fd, to) }, func(name string, to []byte) (int, error) { return unix.Fgetxattr(fd, name, to) })
+}
+
 func xattrs(path string) map[string][]byte {
+	return attributes(func(to []byte) (int, error) { return unix.Llistxattr(path, to) }, func(name string, to []byte) (int, error) { return unix.Lgetxattr(path, name, to) })
+}
+
+func attributes(list func([]byte) (int, error), get func(string, []byte) (int, error)) map[string][]byte {
 	names := make([]byte, 4096)
-	n, err := unix.Llistxattr(path, names)
+	n, err := list(names)
 	if err != nil || n == 0 {
 		return nil
 	}
@@ -276,7 +337,7 @@ func xattrs(path string) map[string][]byte {
 		name := string(names[start:i])
 		start = i + 1
 		value := make([]byte, 64<<10)
-		if size, err := unix.Lgetxattr(path, name, value); err == nil {
+		if size, err := get(name, value); err == nil {
 			found[name] = value[:size]
 		}
 	}

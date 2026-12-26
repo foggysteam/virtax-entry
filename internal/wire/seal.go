@@ -12,13 +12,11 @@ import (
 	"net"
 	"sync"
 	"time"
-
-	"golang.org/x/sys/unix"
 )
 
-// Between two servers, what the mover and the agent say to each other is encrypted: it is the memory of a program. Both make
-// the same key from the token, which came to the machine through virtax. So nobody without it can read along, or pass for
-// either of them.
+// What the mover and the agent say to each other is encrypted, because it is the memory and the files of a program. That holds
+// also when this host is a virtax worker, for the machine may be on another one. Both make the same key from the token, which
+// came to the machine through virtax. So nobody without it can read along, or pass for either of them.
 func sealed(token string) (*tls.Config, error) {
 	seed := sha256.Sum256([]byte("transplant's key from the token " + token))
 	key := ed25519.NewKeyFromSeed(seed[:])
@@ -94,23 +92,8 @@ func relay(a, b half) {
 	b.Close()
 }
 
-// Accept is the agent's side. A connection from the machine's own host comes as it is, and any other sealed. Which one it is
-// shows in its first byte: a TLS handshake begins with 22, and a request with its length, which is never that large.
+// Accept is the agent's side.
 func Accept(conn *net.TCPConn, token string) (*net.TCPConn, error) {
-	raw, err := conn.SyscallConn()
-	if err != nil {
-		return nil, err
-	}
-	first, n := make([]byte, 1), 0
-	if rerr := raw.Read(func(fd uintptr) bool {
-		n, _, err = unix.Recvfrom(int(fd), first, unix.MSG_PEEK)
-		return err != unix.EAGAIN
-	}); rerr != nil {
-		return nil, rerr
-	}
-	if err != nil || n == 0 || first[0] != 22 {
-		return conn, err
-	}
 	config, err := sealed(token)
 	if err != nil {
 		return nil, err

@@ -21,7 +21,15 @@ func must(t *testing.T, err error) {
 	}
 }
 
-func send(t *testing.T, s *Sender, dst string, suspect map[string]bool) Sent {
+func from(t *testing.T, path string) *Sender {
+	t.Helper()
+	tree, err := Open(path)
+	must(t, err)
+	t.Cleanup(func() { tree.Root.Close() })
+	return NewSender(tree)
+}
+
+func send(t *testing.T, s *Sender, dst string, suspect map[Place]bool) Sent {
 	t.Helper()
 	var wire bytes.Buffer
 	sent, err := s.Pass(&wire, suspect)
@@ -33,7 +41,7 @@ func send(t *testing.T, s *Sender, dst string, suspect map[string]bool) Sent {
 // listing describes a tree: kind, mode, owner, size, link, time, content.
 func listing(t *testing.T, root string) string {
 	t.Helper()
-	out, err := exec.Command("sh", "-c", `cd "$1" && find . ! -type s | sort | while read -r f; do stat -c '%N %f %u %g %h %Y' "$f"; [ -f "$f" ] && [ ! -L "$f" ] && sha256sum "$f"; done; true`, "sh", root).CombinedOutput()
+	out, err := exec.Command("sh", "-c", `[ -d "$1" ] || exec cat "$1"; cd "$1" && find . ! -type s | sort | while read -r f; do stat -c '%N %f %u %g %h %Y' "$f"; [ -f "$f" ] && [ ! -L "$f" ] && sha256sum "$f"; done; true`, "sh", root).CombinedOutput()
 	if err != nil {
 		t.Fatalf("%v %s", err, out)
 	}
@@ -61,7 +69,7 @@ func same(t *testing.T, src, dst string) {
 func TestPassesFollowRandomChanges(t *testing.T) {
 	src, dst := t.TempDir(), t.TempDir()
 	rng := rand.New(rand.NewPCG(1, 2))
-	s := NewSender(src)
+	s := from(t, src)
 	name := func() string {
 		return filepath.Join(src, fmt.Sprintf("d%d", rng.IntN(4)), fmt.Sprintf("f%d", rng.IntN(12)))
 	}
@@ -116,7 +124,7 @@ func TestSpecialFilesAndAttributes(t *testing.T) {
 	must(t, unix.Mkfifo(filepath.Join(src, "pipe"), 0o600))
 	must(t, os.WriteFile(filepath.Join(src, "sparse"), []byte("start"), 0o600))
 	must(t, os.Truncate(filepath.Join(src, "sparse"), 200<<20))
-	send(t, NewSender(src), dst, nil)
+	send(t, from(t, src), dst, nil)
 	same(t, src, dst)
 	var st unix.Stat_t
 	must(t, unix.Stat(filepath.Join(dst, "sparse"), &st))
@@ -129,7 +137,7 @@ func TestOnlyChangedBlocksTravel(t *testing.T) {
 	src, dst := t.TempDir(), t.TempDir()
 	path := filepath.Join(src, "big")
 	must(t, os.WriteFile(path, bytes.Repeat([]byte("0123456789abcdef"), 2<<20), 0o600))
-	s := NewSender(src)
+	s := from(t, src)
 	first := send(t, s, dst, nil)
 	f, _ := os.OpenFile(path, os.O_RDWR, 0)
 	f.WriteAt([]byte("new"), 20<<20)
@@ -153,10 +161,10 @@ func TestWritesThroughAMapping(t *testing.T) {
 	must(t, err)
 	defer unix.Munmap(mem)
 	mem[0] = 1
-	s := NewSender(src)
+	s := from(t, src)
 	send(t, s, dst, nil)
 	mem[1] = 2
-	send(t, s, dst, map[string]bool{path: true})
+	send(t, s, dst, map[Place]bool{{0, "mapped"}: true})
 	got, _ := os.ReadFile(filepath.Join(dst, "mapped"))
 	if got[0] != 1 || got[1] != 2 {
 		t.Fatalf("the copy holds %v", got[:2])
@@ -165,7 +173,7 @@ func TestWritesThroughAMapping(t *testing.T) {
 
 func TestPathsOutsideAreRefused(t *testing.T) {
 	for _, bad := range []string{"../x", "/etc/x", "a/../../x"} {
-		s, dst := NewSender(t.TempDir()), t.TempDir()
+		s, dst := from(t, t.TempDir()), t.TempDir()
 		var wire bytes.Buffer
 		_, err := s.Pass(&wire, nil)
 		must(t, err)
@@ -181,7 +189,7 @@ func TestPathsOutsideAreRefused(t *testing.T) {
 // Content of a file with several names is remembered under one of them only. The other must not be taken for known.
 func TestZerosOverAFormerLink(t *testing.T) {
 	src, dst := t.TempDir(), t.TempDir()
-	s := NewSender(src)
+	s := from(t, src)
 	full := bytes.Repeat([]byte("x"), 3*block)
 	must(t, os.WriteFile(filepath.Join(src, "a"), full, 0o644))
 	must(t, os.Link(filepath.Join(src, "a"), filepath.Join(src, "b")))
@@ -195,7 +203,7 @@ func TestZerosOverAFormerLink(t *testing.T) {
 
 func TestAttributesThatWentAway(t *testing.T) {
 	src, dst := t.TempDir(), t.TempDir()
-	s, at := NewSender(src), filepath.Join(src, "f")
+	s, at := from(t, src), filepath.Join(src, "f")
 	must(t, os.WriteFile(at, []byte("x"), 0o644))
 	if err := unix.Setxattr(at, "user.one", []byte("1"), 0); err != nil {
 		t.Skip("no attributes here: ", err)
@@ -206,4 +214,86 @@ func TestAttributesThatWentAway(t *testing.T) {
 	if left := xattrs(filepath.Join(dst, "f")); len(left) != 0 {
 		t.Fatalf("still there: %v", left)
 	}
+}
+
+// The programs in the container run while their files are copied, and are root there. Here one swaps a file, and a directory,
+// for a link that leads out of the tree, all the time. The copy may hold the link, but never what is behind it.
+func TestLinksOutOfTheTree(t *testing.T) {
+	host, src := t.TempDir(), t.TempDir()
+	secret := []byte("only for root on the host")
+	must(t, os.WriteFile(filepath.Join(host, "key"), secret, 0o600))
+	in := func(name string) string { return filepath.Join(src, name) }
+	must(t, os.WriteFile(in("file"), []byte("mine"), 0o644))
+	must(t, os.Symlink(filepath.Join(host, "key"), in("link")))
+	must(t, os.Mkdir(in("dir"), 0o755))
+	must(t, os.Symlink(host, in("dirlink")))
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				unix.Renameat2(unix.AT_FDCWD, in("file"), unix.AT_FDCWD, in("link"), unix.RENAME_EXCHANGE)
+				unix.Renameat2(unix.AT_FDCWD, in("dir"), unix.AT_FDCWD, in("dirlink"), unix.RENAME_EXCHANGE)
+			}
+		}
+	}()
+	for range 1500 {
+		var wire bytes.Buffer
+		_, err := from(t, src).Pass(&wire, nil)
+		must(t, err)
+		if bytes.Contains(wire.Bytes(), secret) {
+			t.Error("a file of the host was sent")
+			break
+		}
+	}
+	close(stop)
+	<-stopped
+	s, dst := from(t, src), t.TempDir()
+	send(t, s, dst, nil)
+	same(t, src, dst)
+}
+
+// A program that writes a file anew empties it first. What the sender sees just then must not outlive the next pass.
+func TestFilesWrittenAnew(t *testing.T) {
+	data := make([]byte, 3*block+100)
+	for i := range data {
+		data[i] = byte(rand.Uint32())
+	}
+	src, dst := t.TempDir(), t.TempDir()
+	path := filepath.Join(src, "state")
+	s := from(t, src)
+	for round := range 500 {
+		must(t, os.WriteFile(path, data, 0o644))
+		send(t, s, dst, nil)
+		wrote := make(chan struct{})
+		go func() {
+			defer close(wrote)
+			for n := range 4 {
+				data[0] = byte(n)
+				os.WriteFile(path, data, 0o644)
+			}
+		}()
+		send(t, s, dst, nil)
+		<-wrote
+		send(t, s, dst, nil)
+		if got, _ := os.ReadFile(filepath.Join(dst, "state")); !bytes.Equal(got, data) {
+			t.Fatalf("round %d: the copy is not the file", round)
+		}
+	}
+}
+
+// A single file can be a tree, as a bind mount of one is, and the way to it a link.
+func TestATreeOfOneFile(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	must(t, os.WriteFile(filepath.Join(src, "zone"), []byte("UTC"), 0o644))
+	must(t, os.Symlink("zone", filepath.Join(src, "localtime")))
+	s := from(t, filepath.Join(src, "localtime"))
+	send(t, s, filepath.Join(dst, "f"), nil)
+	same(t, filepath.Join(src, "zone"), filepath.Join(dst, "f"))
+	must(t, os.WriteFile(filepath.Join(src, "zone"), []byte("CET"), 0o644))
+	send(t, s, filepath.Join(dst, "f"), nil)
+	same(t, filepath.Join(src, "zone"), filepath.Join(dst, "f"))
 }

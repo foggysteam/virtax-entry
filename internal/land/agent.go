@@ -228,7 +228,7 @@ func (a *agent) do(conn *net.TCPConn, q wire.Request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		a.warmth.gather(args.Bytes, args.Leave)
+		a.warmth.gather(args.Bytes, args.Leave, args.Need)
 		return nil, nil
 	case "spend":
 		args, err := decode[wire.Warm](q.Args)
@@ -280,6 +280,7 @@ func hello(args wire.Hello) (*wire.Host, error) {
 	}
 	h.Disk = int64(fs.Bavail) * fs.Bsize
 	h.Memory = meminfo("MemAvailable")
+	h.Lacks = run.Lacks(args.CPU, run.CPU())
 	return h, nil
 }
 

@@ -110,6 +110,7 @@ func move(args []string) error {
 	flags.BoolVar(&o.NoPrecopy, "no-precopy", false, "copy the memory only while the container stands still")
 	flags.BoolVar(&o.FullSpeed, "full-speed", false, "copy the files as fast as they go, even if the container has to wait for the disk meanwhile")
 	flags.BoolVar(&o.CopyShared, "copy-shared", false, "move even if another running container uses the same volume: each then has its own copy")
+	flags.BoolVar(&o.OtherCPU, "other-cpu", false, "move even if the machine's processor can do less than this host's")
 	flags.StringVar(&o.CRIU, "criu", "", "the patched CRIU (default: the file criu next to this program)")
 	flags.StringVar(&o.Range, "range", "", "if this host is no virtax worker: the range of public ports to reach the machine through (default: the first)")
 	flags.StringVar(&o.As, "as", "", "if this host is no virtax worker: its address as virtax sees it, when that is not its own, as behind NAT")

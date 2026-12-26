@@ -17,13 +17,18 @@ func TestPatient(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer l.Close()
-	const size = 32 << 20
+	const size, token = 32 << 20, "0123456789abcdef0123456789abcdef"
 	got := make(chan int64, 1)
 	go func() {
 		conn, err := l.Accept()
 		if err != nil {
 			return
 		}
+		sealed, err := Accept(conn.(*net.TCPConn), token)
+		if err != nil {
+			return
+		}
+		conn = sealed
 		defer conn.Close()
 		var q Request
 		Read(conn, &q)
@@ -32,7 +37,7 @@ func TestPatient(t *testing.T) {
 		n, _ := io.Copy(io.Discard, conn)
 		got <- n
 	}()
-	conn, err := Client{Address: l.Addr().String(), Patient: true}.Stream(context.Background(), "files", nil)
+	conn, err := Client{Address: l.Addr().String(), Token: token, Patient: true}.Stream(context.Background(), "files", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,16 +93,23 @@ func TestSealed(t *testing.T) {
 		}
 	}()
 	var got string
-	if err := (Client{Address: l.Addr().String(), Token: token, Sealed: true}).Call(context.Background(), "x", secret, &got); err != nil || got != secret {
+	if err := (Client{Address: l.Addr().String(), Token: token}).Call(context.Background(), "x", secret, &got); err != nil || got != secret {
 		t.Fatalf("got %q, %v", got, err)
 	}
 	if on := <-seen; len(on) < 100 || strings.Contains(on, secret) || strings.Contains(on, token) {
 		t.Fatalf("on the way one can read %q", on)
 	}
-	if err := (Client{Address: l.Addr().String(), Token: "another token, which is just as long", Sealed: true}).Call(context.Background(), "x", secret, &got); err == nil {
+	if err := (Client{Address: l.Addr().String(), Token: "another token, which is just as long"}).Call(context.Background(), "x", secret, &got); err == nil {
 		t.Fatal("somebody without the token was answered")
 	}
-	if err := (Client{Address: l.Addr().String(), Token: token}).Call(context.Background(), "x", secret, &got); err != nil {
-		t.Fatalf("within one host it goes as it is, but: %v", err)
+	plain, err := net.Dial("tcp4", l.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plain.Close()
+	Write(plain, Request{Token: token, Op: "x", Args: []byte("1")})
+	plain.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if err := Read(plain, &Reply{}); err == nil {
+		t.Fatal("a request that anybody could have read was answered")
 	}
 }

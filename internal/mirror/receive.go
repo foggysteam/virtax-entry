@@ -57,12 +57,10 @@ func Receive(r io.Reader, roots []string) error {
 			}
 			dirs = append(dirs, stamp{path, e.MTime})
 		case opFile:
-			if file, err = open(path); err == nil {
-				keep := max(0, min(e.Size, size(file)))
-				if e.Fresh {
-					keep = 0
-				}
-				err = file.Truncate(keep)
+			// Its old content stays until the end, because a block that did not change is not sent. Not even the size that
+			// the sender saw first may cut it: a program that writes the file anew makes it empty for a moment.
+			if file, err = open(path); err == nil && e.Fresh {
+				err = file.Truncate(0)
 			}
 		case opData:
 			_, err = file.WriteAt(e.Data, e.At)
@@ -114,14 +112,6 @@ func Receive(r io.Reader, roots []string) error {
 			return fmt.Errorf("%s: %w", path, err)
 		}
 	}
-}
-
-func size(f *os.File) int64 {
-	st, err := f.Stat()
-	if err != nil {
-		return 0
-	}
-	return st.Size()
 }
 
 func open(path string) (*os.File, error) {

@@ -160,7 +160,7 @@ os.kill(halted.pid, signal.SIGCONT)
 said = halted.communicate()[1]
 world.clients.kill()
 answer, policy = patient(), sh("docker inspect -f '{{.HostConfig.RestartPolicy.Name}} {{.State.Paused}}' ledger")
-check(halted.returncode == 1 and "is started again" in said and answer.split()[3:4] not in ([], was.split()[3:4]) and answer.split()[4:5] == [os.uname().release] and policy == "unless-stopped false" and run("status").stdout.strip() == "null",
+check(halted.returncode == 1 and "is started again" in said and answer.split()[3:4] not in ([], was.split()[3:4]) and answer.split()[4:5] == [os.uname().release] and policy == "unless-stopped false" and run("status").stdout.strip() == "[]",
       f"the original ended during the pause: it is started again, as its restart policy wants ({answer}) {policy} {said if 'is started again' not in said else ''}")
 
 if virtax:

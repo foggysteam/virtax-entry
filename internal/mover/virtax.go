@@ -40,11 +40,10 @@ type machine struct {
 	Agent   string // host:port where this host reaches its agent
 	Tunnel  string // host:port where the tunnels lead. Both ends use the same port
 	Host    string // this host's address, as the machine sees it
-	Local   bool   // the machine is on this host, so what goes there need not be encrypted
 }
 
 func (x machine) client() wire.Client {
-	return wire.Client{Address: x.Agent, Token: x.Token, Sealed: !x.Local}
+	return wire.Client{Address: x.Agent, Token: x.Token}
 }
 
 // near says that this host reaches the machine at its own address.
@@ -56,8 +55,8 @@ func (m *move) find(ctx context.Context) error {
 	x := &m.j.Machine
 	x.Agent, x.Tunnel = fmt.Sprintf("%s:%d", x.Address, wire.Port), fmt.Sprintf("%s:%d", x.Address, wire.Tunnel)
 	self, device, err := pathTo(ctx, x.Address)
-	x.Host, x.Local = self, err == nil && strings.HasPrefix(device, "virtax")
-	if !x.Made || x.Local {
+	x.Host = self
+	if err != nil || !x.Made || strings.HasPrefix(device, "virtax") {
 		return err
 	}
 	var all struct {

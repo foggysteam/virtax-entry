@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -76,6 +77,7 @@ func (m *move) dump(ctx context.Context, round int, last bool) (ckpt.Dumped, err
 		unix.Shutdown(int(socket.Fd()), unix.SHUT_RDWR)
 		return nil
 	}
+	cmd.WaitDelay = 15 * time.Second // then it is killed after all. The program must not stand still for ever
 	cmd.ExtraFiles = []*os.File{socket}
 	// CRIU has helpers, and one that lost its CRIU can stay for ever. So nothing here waits for a pipe that such a helper
 	// holds, and all of them end when CRIU does.

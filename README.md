@@ -78,7 +78,7 @@ CRIU can write down a process and make it again elsewhere. What is hard is to do
 
 **The copy gives way to the program.** Copying files at full speed can starve a database of its own disk. So the copy keeps measuring how long a small write takes there. It gets half as fast whenever that takes too long, and faster again little by little. On four GitHub runners with a slow disk, payments came up to 6.6 seconds late at full speed (median of 16 moves, 11.7 at worst). With the brake it was 1.0 second (2.0 at worst), which is the pause itself, and the whole move took 31 seconds and not 12. On fast disks it makes no difference. `--full-speed` turns it off.
 
-**A stock virtax machine.** It has virtax's own guest kernel and a normal disk. That kernel lacks some of what CRIU counts on, so CRIU carries [six patches](criu/), five of them small.
+**A stock virtax machine.** It has virtax's own guest kernel and a normal disk. That kernel lacks some of what CRIU counts on. Two of my [six patches](criu/) to CRIU make up for that, and the others make the pause shorter or safer.
 
 **What was special about virtax:**
 

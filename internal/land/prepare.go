@@ -184,7 +184,8 @@ func makeCgroup(path string) error {
 }
 
 // network gives the container's network namespace the interfaces it had, each at the end of a tunnel to the bridge it was on.
-// Its first packets wait in the kernel's queue for the gateway's hardware address, which release fills in.
+// But the tunnels do not know yet where the other end is, so nothing comes out of them: see speak. The copy's first packets
+// wait in the kernel's queue for the gateway's hardware address.
 func network(ctx context.Context, p wire.Prepare, sysctls map[string]string) error {
 	run.Out(ctx, "ip", "netns", "del", netns)
 	if _, err := run.Out(ctx, "ip", "netns", "add", netns); err != nil {
@@ -196,7 +197,7 @@ func network(ctx context.Context, p wire.Prepare, sysctls map[string]string) err
 	}
 	var lines strings.Builder
 	for i, n := range p.Nets {
-		fmt.Fprintf(&lines, "link add tp%d mtu %d type vxlan id %d remote %s dstport %d srcport %d %d dev %s nolearning\n", i, n.MTU, n.VNI, p.OldHost, p.Tunnel, p.Tunnel, p.Tunnel+1, routes[0].Dev)
+		fmt.Fprintf(&lines, "link add tp%d mtu %d type vxlan id %d dstport %d srcport %d %d dev %s nolearning\n", i, n.MTU, n.VNI, p.Tunnel, p.Tunnel, p.Tunnel+1, routes[0].Dev)
 		fmt.Fprintf(&lines, "link set tp%d netns %s name %s\n", i, netns, n.Name)
 	}
 	if _, err := run.In(ctx, lines.String(), "ip", "-batch", "-"); err != nil {
@@ -248,8 +249,9 @@ func addresses(p wire.Prepare) string {
 	return lines.String()
 }
 
-// release lets the copy speak. The mover calls it only after it opened the gate on the old host, so a packet sent before
-// that would have been dropped there anyway.
+// release lets the copy speak. The mover calls it only after it opened the gate on the old host. So two locks keep the copy
+// silent, one on each side, and if the old host loses its own, with its power or with its firewall, this one still holds. That
+// it was opened is on the disk before it is: a copy that says it was never released was never heard by anybody.
 func (a *agent) release(ctx context.Context, args wire.Which) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -269,10 +271,18 @@ func (a *agent) release(ctx context.Context, args wire.Which) error {
 	if a.state == nil || a.state.Move != args.Move {
 		return errors.New("nothing to release")
 	}
+	first := !a.state.Released // the mover asks again when it is not sure
+	if first {
+		a.state.Released = true
+		if err := a.save(); err != nil {
+			a.state.Released = false
+			return err
+		}
+	}
 	if err := a.speak(ctx); err != nil {
 		return err
 	}
-	if !a.state.Released { // the mover asks again when it is not sure
+	if first {
 		nets := a.state.Prepare
 		go func() {
 			time.Sleep(time.Second)
@@ -281,19 +291,20 @@ func (a *agent) release(ctx context.Context, args wire.Which) error {
 		}()
 		go func() {
 			// What the restore did not need after all is taken again, before the host fetches it all at once.
-			a.warmth.gather(128<<20, 32<<20)
+			a.warmth.gather(128<<20, 32<<20, 0)
 			a.warmth.giveBack()
 		}()
 	}
-	a.state.Released = true
 	a.openPorts()
-	return a.save()
+	return nil
 }
 
-// speak tells the container's network the gateway's hardware address, for which its first packets wait.
+// speak tells the tunnels where their other end is, and the container's network the gateway's hardware address, for which its
+// first packets wait.
 func (a *agent) speak(ctx context.Context) error {
 	var lines strings.Builder
 	for _, n := range a.state.Nets {
+		fmt.Fprintf(&lines, "link set %s type vxlan id %d remote %s\n", n.Name, n.VNI, a.state.OldHost)
 		if n.Gateway != "" {
 			fmt.Fprintf(&lines, "neigh replace %s lladdr %s dev %s nud reachable\n", n.Gateway, n.GatewayMAC, n.Name)
 		}
