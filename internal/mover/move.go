@@ -176,7 +176,7 @@ func (m *move) run(ctx context.Context) error {
 			warmed <- nil
 			return
 		}
-		warmed <- m.agent.Call(ctx, "warm", wire.Warm{Bytes: c.Memory*5/4 + 256<<20, Leave: c.Memory + 128<<20}, nil)
+		warmed <- m.agent.Call(ctx, "warm", wire.Warm{Bytes: m.needs() + 64<<20, Leave: c.Memory + 128<<20}, nil)
 	}()
 	err = m.step("files", func() error {
 		if err := m.sendFiles(ctx); err != nil {
@@ -222,7 +222,7 @@ func (m *move) run(ctx context.Context) error {
 	limited, cancel := context.WithTimeoutCause(ctx, m.HeldAtMost, fmt.Errorf("it stood still for %s, the most that was allowed", m.HeldAtMost))
 	defer cancel()
 	if n := len(m.r.Rounds); n > 0 { // the last copy will be about as large as the one before, and needs room too
-		if err := m.agent.Call(limited, "spend", wire.Warm{Bytes: 2*int64(m.r.Rounds[n-1].Pages)*page + 64<<20}, nil); err != nil {
+		if err := m.agent.Call(limited, "spend", wire.Warm{Bytes: int64(m.r.Rounds[n-1].Pages)*page*5/4 + 16<<20}, nil); err != nil {
 			return err
 		}
 	}
@@ -277,7 +277,7 @@ func (m *move) run(ctx context.Context) error {
 			}
 			written <- next.write()
 		}()
-		return errors.Join(m.agent.Call(limited, "restore", wire.Restore{Round: last, Stdio: c.Stdio}, &back), <-written)
+		return errors.Join(m.agent.Call(limited, "restore", wire.Restore{Round: last, Memory: m.needs(), Stdio: c.Stdio}, &back), <-written)
 	})
 	if err != nil {
 		return err
@@ -421,6 +421,9 @@ func (m *move) sendMemory(ctx context.Context) (int, error) {
 		before = d
 	}
 }
+
+// needs is how much memory the processes will take in the machine, with their page tables, and CRIU while it makes them.
+func (m *move) needs() int64 { return m.c.Memory + m.c.Memory/64 + 64<<20 }
 
 func (m *move) pause(ctx context.Context) error {
 	if err := pause(ctx, m.c.ID); err != nil {

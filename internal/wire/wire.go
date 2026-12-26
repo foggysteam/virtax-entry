@@ -122,8 +122,9 @@ type Warm struct {
 }
 
 type Restore struct {
-	Round int
-	Stdio []string // what the container's first three descriptors were
+	Round  int
+	Memory int64    // about how much of it the processes will need
+	Stdio  []string // what the container's first three descriptors were
 }
 
 type Restored struct {

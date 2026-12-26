@@ -64,6 +64,7 @@ func Agent() error {
 			}
 			if s.Released {
 				a.openPorts()
+				go a.warmth.giveBack()
 			}
 		}
 	}
@@ -374,7 +375,7 @@ func (a *agent) restore(ctx context.Context, args wire.Restore) (*wire.Restored,
 	if err != nil {
 		return nil, err
 	}
-	a.warmth.spend(math.MaxInt64)
+	a.warmth.spend(args.Memory)
 	r := &wire.Restored{Changed: changed, FitMS: time.Since(began).Milliseconds()}
 	began = time.Now()
 	synced := make(chan error, 1)

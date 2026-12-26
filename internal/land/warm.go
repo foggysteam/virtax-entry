@@ -1,9 +1,12 @@
 package land
 
 import (
+	"os"
+	"path/filepath"
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -16,7 +19,7 @@ type warmth struct {
 	parts [][]byte
 }
 
-const part = 32 << 20
+const part = 4 << 20
 
 func (w *warmth) gather(bytes, leave int64) {
 	count := min(bytes, meminfo("MemFree")-leave) / part
@@ -38,12 +41,50 @@ func (w *warmth) gather(bytes, leave int64) {
 	all.Wait()
 }
 
-// spend frees this much of it, for something that needs memory now.
-func (w *warmth) spend(bytes int64) {
+// spend frees this much of it, for something that needs memory now. It says whether there was any.
+func (w *warmth) spend(bytes int64) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	any := len(w.parts) > 0
 	for ; bytes > 0 && len(w.parts) > 0; bytes -= part {
 		unix.Munmap(w.parts[len(w.parts)-1])
 		w.parts = w.parts[:len(w.parts)-1]
 	}
+	return any
+}
+
+// giveBack frees what the move needed and the container does not: what is left of the warmed memory, and the checkpoint. It
+// takes its time. The host takes back everything that was freed in the last two seconds at once, and while it does the
+// container waits, which can be longer than it waited for the whole move.
+func (w *warmth) giveBack() {
+	const each = 250 * time.Millisecond
+	pause := func() {
+		if meminfo("MemAvailable") > meminfo("MemTotal")/8 { // or else somebody needs it now
+			time.Sleep(each)
+		}
+	}
+	for w.spend(part) {
+		pause()
+	}
+	files, _ := filepath.Glob(at("images", "*", "*"))
+	for _, name := range files {
+		f, err := os.OpenFile(name, os.O_WRONLY, 0)
+		if err != nil {
+			continue
+		}
+		var st unix.Stat_t
+		unix.Fstat(int(f.Fd()), &st)
+		for start, left := int64(0), st.Blocks*512; left > 0 && start < st.Size; start += part {
+			// A file with holes is freed sooner: only what is really there costs time.
+			before := st.Blocks
+			unix.Fallocate(int(f.Fd()), unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, start, part)
+			unix.Fstat(int(f.Fd()), &st)
+			if freed := (before - st.Blocks) * 512; freed > 0 {
+				left -= freed
+				pause()
+			}
+		}
+		f.Close()
+	}
+	unix.Unmount(at("images"), unix.MNT_DETACH)
 }

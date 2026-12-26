@@ -231,9 +231,11 @@ func (a *agent) release(ctx context.Context) error {
 	if err := a.speak(ctx); err != nil {
 		return err
 	}
+	if !a.state.Released { // the mover asks again when it is not sure
+		go a.warmth.giveBack()
+	}
 	a.state.Released = true
 	a.openPorts()
-	go unix.Unmount(at("images"), unix.MNT_DETACH)
 	return a.save()
 }
 
