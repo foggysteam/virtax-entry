@@ -556,7 +556,11 @@ func Back(ctx context.Context, container, name string, say func(string, ...any))
 	if err != nil {
 		return fmt.Errorf("%s is quiet, on its way back: %w. Run: transplant recover", container, err)
 	}
-	say("back at %s, taken %s: %s, after %.1f s. Of %d connections, %d go on, and the clients of the others are told to connect again", p.Name, age(p.Made), c.Name, time.Since(began).Seconds(), len(b.Now), on)
+	told := ""
+	if over := len(b.Now) - on; over > 0 {
+		told = fmt.Sprintf(". Told to connect again, because something was said since: the clients of %d", over)
+	}
+	say("back at %s, taken %s: %s, after %.1f s. Still open: %s%s", p.Name, age(p.Made), c.Name, time.Since(began).Seconds(), connections(on), told)
 	return nil
 }
 

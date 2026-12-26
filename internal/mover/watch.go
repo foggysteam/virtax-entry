@@ -3,6 +3,7 @@ package mover
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,17 +27,25 @@ func Watch(ctx context.Context, stay bool, say func(string, ...any)) error {
 	var mu sync.Mutex
 	watched, all := map[string]bool{}, sync.WaitGroup{}
 	proxies := map[string]context.CancelFunc{}
+	said := map[string]time.Time{}
+	once := func(format string, args ...any) { // it looks every few seconds, and finds the same each time
+		text := fmt.Sprintf(format, args...)
+		if time.Since(said[text]) > time.Hour {
+			said[text] = time.Now()
+			say("%s", text)
+		}
+	}
 	defer all.Wait()
 	for idle := 0; ctx.Err() == nil; {
 		reasons := 0
 		for _, dir := range Journals() {
 			j, err := readJournal(dir)
 			if err != nil {
-				say("%s: %v", dir, err)
+				once("%s: %v", dir, err)
 				continue
 			}
-			if err := Recover(ctx, dir, say); err != nil {
-				say("%s: %v", j.Container.Name, err)
+			if err := Recover(ctx, dir, once); err != nil {
+				once("%s: %v", j.Container.Name, err)
 				continue
 			}
 			if j.Asleep != nil || j.Rest > 0 {
@@ -174,7 +183,7 @@ func (w *watcher) sleep(ctx context.Context, rest time.Duration) bool {
 		if err := j.fallAsleep(context.WithoutCancel(ctx), false); err != nil {
 			return err
 		}
-		w.say("%s: nothing to do for %s, so it sleeps now, after %.1f s. %d connections stay open", j.Container.Name, rest, time.Since(began).Seconds(), len(j.Asleep.Connections))
+		w.say("%s: nothing to do for %s, so it sleeps now, after %.1f s, with %s open", j.Container.Name, rest, time.Since(began).Seconds(), connections(len(j.Asleep.Connections)))
 		return nil
 	})
 	if err != nil && !errors.Is(err, errBusy) {

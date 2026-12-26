@@ -20,6 +20,13 @@ type asleep struct {
 	Connections []tcp.Connection // how far they had come when it fell asleep
 }
 
+func connections(n int) string {
+	if n == 1 {
+		return "1 connection"
+	}
+	return fmt.Sprintf("%d connections", n)
+}
+
 var errBusy = errors.New("somebody waits for an answer from it")
 
 // fallAsleep puts the container's machine to sleep. If it turns out that somebody waits for an answer, it does not, unless it must.
@@ -93,7 +100,7 @@ func Sleep(ctx context.Context, name string, after time.Duration, must bool, say
 	} else if err != nil {
 		return err
 	}
-	say("%s sleeps, after %.1f s. Its %d connections stay open, and the first packet that says anything wakes it", name, time.Since(began).Seconds(), len(j.Asleep.Connections))
+	say("%s sleeps, after %.1f s, with %s open. The first packet that says anything wakes it", name, time.Since(began).Seconds(), connections(len(j.Asleep.Connections)))
 	return nil
 }
 
