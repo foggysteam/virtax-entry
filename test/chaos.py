@@ -16,6 +16,8 @@ p.add_argument("--transplant", default=os.path.join(here, "..", "out", "transpla
 p.add_argument("--seconds", type=int, default=0, help="stop after this long")
 p.add_argument("flags", nargs="*")
 a = p.parse_args()
+if not a.steps and not a.random:
+    p.error("say --steps, or --random and how many")
 NAME, rng, began = "ledger", random.Random(a.seed), time.time()
 STEPS = ["machine", "prepare", "files", "memory", "sync", "hold", "pause", "close", "copy", "restore", "commit", "release"]
 virtax = "--to" not in a.flags
