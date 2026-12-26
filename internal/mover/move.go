@@ -169,14 +169,14 @@ func (m *move) run(ctx context.Context) error {
 		return err
 	}
 
-	// The machine will need room for the checkpoint and for the processes made from it. It gets it ready while files come in.
+	// What the restore will need, the machine fetches from its host while files come in.
 	warmed := make(chan error, 1)
 	go func() {
 		if m.NoPrecopy {
 			warmed <- nil
 			return
 		}
-		warmed <- m.agent.Call(ctx, "warm", wire.Warm{Bytes: 2*c.Memory + 128<<20}, nil)
+		warmed <- m.agent.Call(ctx, "warm", wire.Warm{Bytes: c.Memory*5/4 + 256<<20, Leave: c.Memory + 128<<20}, nil)
 	}()
 	err = m.step("files", func() error {
 		if err := m.sendFiles(ctx); err != nil {
@@ -221,6 +221,11 @@ func (m *move) run(ctx context.Context) error {
 
 	limited, cancel := context.WithTimeoutCause(ctx, m.HeldAtMost, fmt.Errorf("it stood still for %s, the most that was allowed", m.HeldAtMost))
 	defer cancel()
+	if n := len(m.r.Rounds); n > 0 { // the last copy will be about as large as the one before, and needs room too
+		if err := m.agent.Call(limited, "spend", wire.Warm{Bytes: 2*int64(m.r.Rounds[n-1].Pages)*page + 64<<20}, nil); err != nil {
+			return err
+		}
+	}
 	if err = m.step("hold", func() error { return c.holdNew(limited) }); err != nil {
 		return err
 	}

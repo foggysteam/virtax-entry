@@ -7,15 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -41,6 +40,7 @@ type agent struct {
 	pages map[int]chan error
 	ports map[int]net.Listener
 	names []io.Closer
+	warmth
 }
 
 func at(parts ...string) string { return filepath.Join(append([]string{base}, parts...)...) }
@@ -217,7 +217,15 @@ func (a *agent) do(conn *net.TCPConn, q wire.Request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return nil, warm(args.Bytes)
+		a.warmth.gather(args.Bytes, args.Leave)
+		return nil, nil
+	case "spend":
+		args, err := decode[wire.Warm](q.Args)
+		if err != nil {
+			return nil, err
+		}
+		a.warmth.spend(args.Bytes)
+		return nil, nil
 	case "restore":
 		args, err := decode[wire.Restore](q.Args)
 		if err != nil {
@@ -265,35 +273,6 @@ func meminfo(name string) int64 {
 		}
 	}
 	return 0
-}
-
-// warm touches free memory and gives it back. A new machine has to fetch each page from its host the first time it uses
-// it, and that is better done now than during the restore, while the container stands still.
-func warm(bytes int64) error {
-	bytes = min(bytes, meminfo("MemFree")-128<<20) &^ (1<<20 - 1)
-	if bytes <= 0 {
-		return nil
-	}
-	b, err := unix.Mmap(-1, 0, int(bytes), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS)
-	if err != nil {
-		return err
-	}
-	defer unix.Munmap(b)
-	const part = 32 << 20
-	var next atomic.Int64
-	var all sync.WaitGroup
-	for range runtime.NumCPU() {
-		all.Go(func() {
-			for {
-				at := next.Add(part) - part
-				if at >= bytes || unix.Madvise(b[at:min(at+part, bytes)], unix.MADV_POPULATE_WRITE) != nil {
-					return
-				}
-			}
-		})
-	}
-	all.Wait()
-	return nil
 }
 
 // toDisk returns when all the container's files are on the machine's disk. What the container had made sure of on the old
@@ -395,6 +374,7 @@ func (a *agent) restore(ctx context.Context, args wire.Restore) (*wire.Restored,
 	if err != nil {
 		return nil, err
 	}
+	a.warmth.spend(math.MaxInt64)
 	r := &wire.Restored{Changed: changed, FitMS: time.Since(began).Milliseconds()}
 	began = time.Now()
 	synced := make(chan error, 1)
@@ -464,6 +444,7 @@ func (a *agent) drop(ctx context.Context) error {
 		l.Close()
 		delete(a.ports, port)
 	}
+	a.warmth.spend(math.MaxInt64)
 	a.state = nil
 	os.Remove(at("state.json"))
 	return clean()

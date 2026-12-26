@@ -115,8 +115,11 @@ type Files struct {
 
 type Pages struct{ Round int }
 
-// Warm asks for this much free memory to be touched once.
-type Warm struct{ Bytes int64 }
+// Warm says how much memory to fetch from the machine's host ahead of time, or how much of that to use now.
+type Warm struct {
+	Bytes int64
+	Leave int64 // this much is to stay free for everything else
+}
 
 type Restore struct {
 	Round int
