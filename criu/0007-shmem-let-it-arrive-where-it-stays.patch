@@ -1,0 +1,384 @@
+shmem: let shared memory arrive where it stays
+
+What arrived at the page server went into an image, and the restore copied it from
+there into new shared memory: a second for each GiB, and room for both at once.
+
+If the images directory has a directory "shmem", the page server now writes shared
+memory into files there, one for each. The restore takes the file itself for the
+shared memory, and has nothing to copy. System V shared memory and memfds that can be
+sealed or have huge pages cannot be a file: they are copied from it as before.
+
+Memory is charged to the cgroup of whoever touches it first. So with
+CRIU_SHMEM_CGROUP set, the page server is in that cgroup while it writes these files.
+
+diff --git a/criu/include/page-xfer.h b/criu/include/page-xfer.h
+index c816483..e8b09fc 100644
+--- a/criu/include/page-xfer.h
++++ b/criu/include/page-xfer.h
+@@ -41,6 +41,8 @@ struct page_xfer {
+ 	 * O_DIRECT set and clears this if the filesystem rejects direct I/O.
+ 	 */
+ 	bool pi_use_direct;
++	/* The pages image stays empty: the pages become the shared memory itself, see open_shmem_file() */
++	bool pages_elsewhere;
+ 	/* Bytes already emitted to the pages image, including alignment padding. */
+ 	uint64_t pages_image_offset;
+ 
+diff --git a/criu/include/shmem.h b/criu/include/shmem.h
+index 7d4fcd3..204beb4 100644
+--- a/criu/include/shmem.h
++++ b/criu/include/shmem.h
+@@ -18,6 +18,11 @@ extern int add_shmem_area(pid_t pid, VmaEntry *vma, pmc_t *pmc);
+ extern int fixup_sysv_shmems(void);
+ extern int dump_one_memfd_shmem(int fd, unsigned long shmid, unsigned long size);
+ extern int dump_one_sysv_shmem(void *addr, unsigned long size, unsigned long shmid);
++/*
++ * If the images directory has a directory "shmem", the page server writes the content of shared memory into files there, one
++ * for each, named after its shmid. On restore such a file becomes the shared memory itself.
++ */
++extern int open_shmem_file(unsigned long shmid, int flags, int *fd);
+ extern int restore_sysv_shmem_content(void *addr, unsigned long size, unsigned long shmid);
+ extern int restore_shmem_fd_content(int fd, unsigned long shmid, unsigned long size);
+ 
+diff --git a/criu/page-xfer.c b/criu/page-xfer.c
+index a5fe6f8..84fa5fa 100644
+--- a/criu/page-xfer.c
++++ b/criu/page-xfer.c
+@@ -30,6 +30,7 @@
+ #include "tls.h"
+ #include "pagemap-block.h"
+ #include "compression.h"
++#include "shmem.h"
+ 
+ static int page_server_sk = -1;
+ 
+@@ -819,7 +820,7 @@ static int write_pagemap_loc(struct page_xfer *xfer, struct iovec *iov, u32 flag
+ 	pe.has_nr_pages = true;
+ 
+ 	if (flags & PE_PRESENT) {
+-		if (opts.auto_dedup && xfer->parent != NULL) {
++		if (opts.auto_dedup && xfer->parent != NULL && !xfer->pages_elsewhere) {
+ 			ret = dedup_one_iovec(xfer->parent, pe.vaddr, pagemap_len(&pe));
+ 			if (ret == -1) {
+ 				pr_perror("Auto-deduplication failed");
+@@ -874,6 +875,7 @@ static int open_page_local_xfer(struct page_xfer *xfer, int fd_type, unsigned lo
+ 	 * images stay buffered.
+ 	 */
+ 	xfer->pi_use_direct = false;
++	xfer->pages_elsewhere = false;
+ 
+ 	/*
+ 	 * Open page-read for parent images (if it exists). It will
+@@ -1533,11 +1535,14 @@ struct page_xfer_job {
+ 	int p[2];
+ 	unsigned pipe_size;
+ 	struct page_xfer loc_xfer;
++	int shmem;	  /* the file that becomes this shared memory, or -1 */
++	loff_t shmem_end; /* how far it is as it has to be */
+ };
+ 
+ static struct page_xfer_job cxfer = {
+ 	.dst_id = ~0,
+ 	.p = { -1, -1 },
++	.shmem = -1,
+ };
+ 
+ static struct pipe_read_dest pipe_read_dest = {
+@@ -1545,8 +1550,108 @@ static struct pipe_read_dest pipe_read_dest = {
+ 	.sink_fd = -1,
+ };
+ 
++/*
++ * Memory is charged to the cgroup of whoever touches it first. CRIU_SHMEM_CGROUP names the one that the shared memory belongs
++ * to, a directory. The page server is in there for as long as it writes shared memory, and nowhere else otherwise.
++ */
++static int charge_shmem(bool on)
++{
++	static char home[PATH_MAX];
++	static bool is_on;
++	const char *to = getenv("CRIU_SHMEM_CGROUP");
++	char path[PATH_MAX + 32];
++	int fd, ret;
++
++	if (!to || on == is_on)
++		return 0;
++
++	if (on && !home[0]) {
++		FILE *f = fopen("/proc/self/cgroup", "r");
++
++		while (f && fgets(path, sizeof(path), f))
++			if (!strncmp(path, "0::", 3))
++				snprintf(home, sizeof(home), "/sys/fs/cgroup%.*s", (int)strcspn(path + 3, "\n"), path + 3);
++		if (f)
++			fclose(f);
++		if (!home[0]) {
++			pr_err("Can't find the page server's own cgroup\n");
++			return -1;
++		}
++	}
++
++	snprintf(path, sizeof(path), "%s/cgroup.procs", on ? to : home);
++	fd = open(path, O_WRONLY | O_CLOEXEC);
++	ret = fd < 0 ? -1 : write(fd, "0", 1);
++	if (ret < 0) {
++		pr_perror("Can't go to %s", path);
++		close_safe(&fd);
++		return -1;
++	}
++	close(fd);
++	is_on = on;
++
++	return 0;
++}
++
++/*
++ * What is next in this shared memory is at start. The entries come in order, and where there is none, there is nothing any
++ * more, whatever a round before has left there.
++ */
++static int skip_shmem(loff_t start)
++{
++	if (cxfer.shmem < 0 || start == cxfer.shmem_end)
++		return 0;
++
++	if (start < cxfer.shmem_end) {
++		pr_err("Shmem does not come in order: %#lx after %#lx\n", (long)start, (long)cxfer.shmem_end);
++		return -1;
++	}
++
++	if (cxfer.loc_xfer.parent &&
++	    fallocate(cxfer.shmem, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, cxfer.shmem_end, start - cxfer.shmem_end)) {
++		pr_perror("Can't take away what is gone from shmem");
++		return -1;
++	}
++	cxfer.shmem_end = start;
++
++	return 0;
++}
++
++static int finish_shmem(void)
++{
++	struct stat st;
++
++	if (cxfer.shmem < 0)
++		return 0;
++	if (fstat(cxfer.shmem, &st)) {
++		pr_perror("Can't stat shmem");
++		return -1;
++	}
++	if (st.st_size > cxfer.shmem_end && skip_shmem(st.st_size))
++		return -1;
++	close_safe(&cxfer.shmem);
++
++	return 0;
++}
++
++static int write_shmem(int p, unsigned long len)
++{
++	while (len) {
++		ssize_t ret = splice(p, NULL, cxfer.shmem, &cxfer.shmem_end, len, SPLICE_F_MOVE);
++
++		if (ret <= 0) {
++			pr_perror("Can't write shmem");
++			return -1;
++		}
++		len -= ret;
++	}
++
++	return 0;
++}
++
+ static void page_server_close(void)
+ {
++	close_safe(&cxfer.shmem);
+ 	if (cxfer.dst_id != ~0ULL) {
+ 		/* Make repeated/error-path cleanup harmless before closing resources. */
+ 		cxfer.dst_id = ~0ULL;
+@@ -1570,6 +1675,8 @@ static int page_server_open(int sk, struct page_server_iov *pi)
+ 
+ 	pr_info("Opening %d/%lu\n", type, id);
+ 
++	if (finish_shmem())
++		return -1;
+ 	page_server_close();
+ 
+ 	/*
+@@ -1582,6 +1689,13 @@ static int page_server_open(int sk, struct page_server_iov *pi)
+ 		return -1;
+ 
+ 	cxfer.dst_id = pi->dst_id;
++	cxfer.shmem_end = 0;
++
++	if (type == CR_FD_SHMEM_PAGEMAP && open_shmem_file(id, O_CREAT, &cxfer.shmem))
++		return -1;
++	cxfer.loc_xfer.pages_elsewhere = cxfer.shmem >= 0;
++	if (charge_shmem(cxfer.shmem >= 0))
++		return -1;
+ 
+ 	if (sk >= 0) {
+ 		char has_parent = !!cxfer.loc_xfer.parent;
+@@ -1655,6 +1769,10 @@ static int page_server_add_compressed(int sk, struct page_server_iov *pi, u32 fl
+ 
+ 	if (prep_loc_xfer(pi))
+ 		return -1;
++	if (cxfer.shmem >= 0) {
++		pr_err("Shmem that becomes memory itself cannot come compressed\n");
++		return -1;
++	}
+ 
+ 	psi2iovec(pi, &iov);
+ 
+@@ -1766,9 +1884,13 @@ static int page_server_add(int sk, struct page_server_iov *pi, u32 flags)
+ 	/* PS_IOV_ADD_F always carries an ordinary, uncompressed payload. */
+ 	if (write_pagemap_loc(lxfer, &iov, flags))
+ 		return -1;
++	if (skip_shmem(pi->vaddr))
++		return -1;
+ 
+-	if (!(flags & PE_PRESENT))
++	if (!(flags & PE_PRESENT)) {
++		cxfer.shmem_end += iov.iov_len;
+ 		return 0;
++	}
+ 
+ 	len = iov.iov_len;
+ 	while (len > 0) {
+@@ -1810,7 +1932,7 @@ static int page_server_add(int sk, struct page_server_iov *pi, u32 flags)
+ 			}
+ 		}
+ 
+-		if (write_pages_loc(lxfer, cxfer.p[0], chunk))
++		if (cxfer.shmem >= 0 ? write_shmem(cxfer.p[0], chunk) : write_pages_loc(lxfer, cxfer.p[0], chunk))
+ 			return -1;
+ 
+ 		len -= chunk;
+@@ -1954,7 +2076,9 @@ static int page_server_serve(int sk)
+ 		case PS_IOV_FORCE_CLOSE: {
+ 			int32_t status = 0;
+ 
+-			ret = 0;
++			ret = finish_shmem();
++			if (ret)
++				break;
+ 
+ 			/*
+ 			 * An answer must be sent back to inform another side,
+diff --git a/criu/shmem.c b/criu/shmem.c
+index a38a86e..365735e 100644
+--- a/criu/shmem.c
++++ b/criu/shmem.c
+@@ -475,11 +475,59 @@ static int shmem_wait_and_open(struct shmem_info *si, VmaEntry *vi)
+ 	return 0;
+ }
+ 
++int open_shmem_file(unsigned long shmid, int flags, int *fd)
++{
++	char path[64];
++
++	snprintf(path, sizeof(path), "shmem/%lu", shmid);
++	*fd = openat(get_service_fd(IMG_FD_OFF), path, O_RDWR | O_CLOEXEC | flags, 0600);
++	if (*fd < 0 && errno != ENOENT) {
++		pr_perror("Can't open %s", path);
++		return -1;
++	}
++
++	return 0;
++}
++
++/* For shared memory that cannot be the file itself: it is copied, and let go of as that goes on */
++static int copy_shmem_file(int fd, void *addr, unsigned long size)
++{
++	off_t data = 0;
++
++	while ((data = lseek(fd, data, SEEK_DATA)) >= 0 && data < size) {
++		ssize_t n = pread(fd, addr + data, min(size - data, 1UL << 20), data);
++
++		if (n <= 0) {
++			pr_perror("Can't read shmem");
++			return -1;
++		}
++		if (fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, data, n)) {
++			pr_perror("Can't let go of copied shmem");
++			return -1;
++		}
++		data += n;
++	}
++	if (data < 0 && errno != ENXIO) {
++		pr_perror("Can't look for data in shmem");
++		return -1;
++	}
++
++	return 0;
++}
++
+ static int do_restore_shmem_content(void *addr, unsigned long size, unsigned long shmid)
+ {
+-	int ret = 0;
++	int ret = 0, fd;
+ 	struct page_read pr;
+ 
++	if (open_shmem_file(shmid, 0, &fd))
++		return -1;
++	if (fd >= 0) {
++		ret = copy_shmem_file(fd, addr, size);
++		close(fd);
++		return ret;
++	}
++
+ 	ret = open_page_read(shmid, &pr, PR_SHMEM);
+ 	if (ret <= 0)
+ 		return -1;
+@@ -611,6 +659,16 @@ static int open_shmem(int pid, struct vma_area *vma)
+ 		memfd_flag |= MFD_HUGETLB | size_flag;
+ 	}
+ 
++	if (!is_hugetlb && open_shmem_file(si->shmid, 0, &f))
++		goto err;
++	if (f >= 0) {
++		if (ftruncate(f, si->size) < 0) {
++			pr_perror("Can't resize shmem 0x%" PRIx64 " size=%lu", vi->shmid, si->size);
++			goto err;
++		}
++		goto ready;
++	}
++
+ 	if (kdat.has_memfd && (!is_hugetlb || kdat.has_memfd_hugetlb)) {
+ 		f = memfd_create("", memfd_flag);
+ 		if (f < 0) {
+@@ -671,6 +729,7 @@ static int open_shmem(int pid, struct vma_area *vma)
+ 		}
+ 	}
+ 
++ready:
+ 	si->fd = f;
+ 
+ 	/* Send signal to slaves, that they can open fd for this shmem */
+diff --git a/criu/memfd.c b/criu/memfd.c
+index 0ed62b1..906e742 100644
+--- a/criu/memfd.c
++++ b/criu/memfd.c
+@@ -273,6 +273,17 @@ static int memfd_open_inode_nocache(struct memfd_restore_inode *inode)
+ 		flags = MFD_ALLOW_SEALING;
+ 	}
+ 
++	/* A file cannot get what makes a memfd special: seals, or huge pages. But most have neither. */
++	if (mie->seals == F_SEAL_SEAL && !mie->has_hugetlb_flag && open_shmem_file(mie->shmid, 0, &fd))
++		goto err;
++	if (fd >= 0) {
++		if (ftruncate(fd, mie->size) < 0) {
++			pr_perror("Can't resize shmem 0x%x size=%" PRIu64, mie->shmid, mie->size);
++			goto err;
++		}
++		goto ready;
++	}
++
+ 	if (mie->has_hugetlb_flag)
+ 		flags |= mie->hugetlb_flag;
+ 
+@@ -308,6 +319,7 @@ static int memfd_open_inode_nocache(struct memfd_restore_inode *inode)
+ 			goto err;
+ 	}
+ 
++ready:
+ 	if (mie->has_mode)
+ 		ret = cr_fchperm(fd, mie->uid, mie->gid, mie->mode);
+ 	else

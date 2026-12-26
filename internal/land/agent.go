@@ -160,9 +160,15 @@ func (a *agent) takePages(conn *net.TCPConn, q wire.Request) {
 	}
 	done := make(chan error, 1)
 	a.mu.Lock()
+	if a.state == nil {
+		a.mu.Unlock()
+		wire.Write(conn, wire.Reply{Error: "memory before prepare"})
+		return
+	}
 	a.pages[args.Round] = done
+	cgroup := a.state.Cgroup
 	a.mu.Unlock()
-	done <- pageServer(conn, args.Round, func() error { return wire.Write(conn, wire.Reply{}) })
+	done <- pageServer(conn, args.Round, cgroup, func() error { return wire.Write(conn, wire.Reply{}) })
 }
 
 func decode[T any](raw json.RawMessage) (T, error) {
@@ -311,6 +317,15 @@ func hello(args wire.Hello) (*wire.Host, error) {
 	return h, nil
 }
 
+// used is how much a file system holds.
+func used(path string) int64 {
+	var fs unix.Statfs_t
+	if unix.Statfs(path, &fs) != nil {
+		return 0
+	}
+	return int64(fs.Blocks-fs.Bfree) * fs.Bsize
+}
+
 func meminfo(name string) int64 {
 	info, _ := os.ReadFile("/proc/meminfo")
 	for _, line := range strings.Split(string(info), "\n") {
@@ -357,9 +372,13 @@ func tree(i int) string {
 }
 
 // pageServer hands the connection to CRIU, which writes the memory pages that arrive on it straight into the image files.
-func pageServer(conn *net.TCPConn, round int, ready func() error) error {
+func pageServer(conn *net.TCPConn, round int, cgroup string, ready func() error) error {
 	dir := images(round)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	// Shared memory goes into files that will be the shared memory itself.
+	if err := os.Symlink("../../shmem", filepath.Join(dir, "shmem")); err != nil {
 		return err
 	}
 	file, err := conn.File()
@@ -379,6 +398,7 @@ func pageServer(conn *net.TCPConn, round int, ready func() error) error {
 		args = append(args, "--prev-images-dir", fmt.Sprintf("../%d", round-1), "--auto-dedup")
 	}
 	cmd := exec.Command("criu", args...)
+	cmd.Env = append(os.Environ(), "CRIU_SHMEM_CGROUP="+filepath.Join("/sys/fs/cgroup", cgroup))
 	cmd.ExtraFiles = []*os.File{file}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("criu page-server: %w: %s%s", err, out, errorsIn(filepath.Join(dir, "page-server.log")))
@@ -429,9 +449,14 @@ func (a *agent) restore(ctx context.Context, args wire.Restore) (*wire.Restored,
 	go func() { synced <- toDisk() }()
 	os.RemoveAll(at("work"))
 	crashed := crashes()
-	cmd := exec.CommandContext(ctx, "runc", "--log", at("runc.log"), "restore", "--detach", "--bundle", at("bundle"),
+	words := []string{"--log", at("runc.log"), "restore", "--detach", "--bundle", at("bundle"),
 		"--image-path", dir, "--work-path", at("work"), "--pid-file", pidFile, "--tcp-established", "--ext-unix-sk", "--file-locks",
-		"--manage-cgroups-mode", "soft", a.state.Name)
+		"--manage-cgroups-mode", "soft"}
+	if free, images := meminfo("MemAvailable")+a.warmth.held(), used(at("images")); free < images+images/16+64<<20 {
+		// There is no room for the checkpoint and the processes at once. So each page is freed when it is copied, which takes longer.
+		words = append(words, "--auto-dedup")
+	}
+	cmd := exec.CommandContext(ctx, "runc", append(words, a.state.Name)...)
 	os.Remove(at("runc.log"))
 	// The container's output becomes the machine's own: vx machine logs shows it.
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
@@ -440,6 +465,7 @@ func (a *agent) restore(ctx context.Context, args wire.Restore) (*wire.Restored,
 		return nil, fmt.Errorf("runc restore: %w: %s%s", err, run.Tail(string(said), 3), errorsIn(at("work", "restore.log")))
 	}
 	r.RestoreMS = time.Since(began).Milliseconds()
+	dropShmem() // only the names: what the processes have mapped is theirs now
 	if err := deliver(args.Unread); err != nil {
 		fmt.Fprintln(os.Stderr, "transplant: datagrams that were not read:", err)
 	}
@@ -560,9 +586,18 @@ func unmount() {
 	unix.Unmount(at("images"), unix.MNT_DETACH)
 }
 
+func dropShmem() {
+	files, _ := filepath.Glob(at("shmem", "*"))
+	for _, name := range files {
+		os.Remove(name)
+	}
+	unix.Unmount(at("shmem"), unix.MNT_DETACH)
+}
+
 func clean() error {
 	unmount()
-	for _, dir := range []string{"rootfs", "binds", "images", "bundle", "work"} {
+	dropShmem()
+	for _, dir := range []string{"rootfs", "binds", "images", "shmem", "bundle", "work"} {
 		if err := os.RemoveAll(at(dir)); err != nil {
 			return err
 		}

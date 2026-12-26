@@ -30,13 +30,17 @@ func (a *agent) prepare(ctx context.Context, p wire.Prepare) error {
 	if err := clean(); err != nil {
 		return err
 	}
-	for _, dir := range []string{"rootfs", "binds", "images", "bundle"} {
+	for _, dir := range []string{"rootfs", "binds", "images", "shmem", "bundle"} {
 		if err := os.MkdirAll(at(dir), 0o755); err != nil {
 			return err
 		}
 	}
 	// The checkpoint is needed once, and has no business on the disk. What does not fit makes the move fail before the freeze.
 	if err := unix.Mount("images", at("images"), "tmpfs", unix.MS_NOSUID|unix.MS_NODEV, "size=100%,mode=700"); err != nil {
+		return err
+	}
+	// Like the kernel's own place for shared memory, this one has no limit but the container's.
+	if err := unix.Mount("shmem", at("shmem"), "tmpfs", unix.MS_NOSUID|unix.MS_NODEV, "size=0,nr_inodes=0,mode=700"); err != nil {
 		return err
 	}
 	if err := mounts(p); err != nil {
@@ -180,7 +184,7 @@ func makeCgroup(path string) error {
 			os.WriteFile(dir+"/cgroup.subtree_control", []byte("+"+c), 0)
 		}
 	}
-	return nil
+	return os.MkdirAll(filepath.Join(mount, path), 0o755) // its shared memory comes before its processes
 }
 
 // network gives the container's network namespace the interfaces it had, each at the end of a tunnel to the bridge it was on.

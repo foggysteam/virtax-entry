@@ -60,6 +60,13 @@ func (w *warmth) gather(bytes, leave, need int64) {
 	all.Wait()
 }
 
+// held is how much there is.
+func (w *warmth) held() int64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return int64(len(w.parts)) * part
+}
+
 // spend frees this much of it, for something that needs memory now. It says whether there was any.
 func (w *warmth) spend(bytes int64) bool {
 	w.mu.Lock()

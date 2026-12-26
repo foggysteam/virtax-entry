@@ -49,7 +49,7 @@ func (m *move) dump(ctx context.Context, round int, last bool) (ckpt.Dumped, err
 	args := []string{"pre-dump"}
 	if last {
 		// The container is paused, and stays so: CRIU thaws it only while it holds every process by ptrace itself.
-		args = []string{"dump", "--leave-running"}
+		args = []string{"dump", "--leave-running", "--last-dump"}
 	}
 	args = append(args, "--tree", strconv.Itoa(c.PID), "--images-dir", dir, "--log-file", "dump.log", "-v2",
 		"--track-mem", "--page-server", "--ps-socket", "3",
@@ -101,6 +101,11 @@ func (m *move) dump(ctx context.Context, round int, last bool) (ckpt.Dumped, err
 	}
 	if err := m.agent.Call(ctx, "pages-done", wire.Pages{Round: round}, nil); err != nil {
 		return ckpt.Dumped{}, err
+	}
+	// What is known about each page of shared memory takes 1% of its size, and only the last round is asked for it.
+	old, _ := filepath.Glob(filepath.Join(c.images(round-1), "shmem-tags-*"))
+	for _, name := range old {
+		os.Remove(name)
 	}
 	return ckpt.Stats(dir)
 }

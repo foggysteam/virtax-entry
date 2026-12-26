@@ -16,8 +16,8 @@ IMAGE, failed = "postgres:18-alpine", 0
 psql = lambda sql: sh(f"docker exec bank-client psql -h bank -qAtXc \"{sql}\"")
 
 for size in map(int, a.sizes.split(",")):
-    sh("docker rm -fv bank bank-client bank-shop; docker network create bank", check=False)
-    sh(f"docker run -d --name bank --network bank --shm-size {size + 1}g -e POSTGRES_HOST_AUTH_METHOD=trust {IMAGE} -c shared_buffers={size}GB -c max_connections=300 -c max_wal_size=8GB -c checkpoint_timeout=60min")
+    sh("docker rm -fv bank bank-client bank-shop; docker volume rm bank; docker network create bank", check=False)
+    sh(f"docker run -d --name bank --network bank --shm-size {size + 1}g -v bank:/var/lib/postgresql -e POSTGRES_HOST_AUTH_METHOD=trust {IMAGE} -c shared_buffers={size}GB -c max_connections=300 -c max_wal_size=8GB -c checkpoint_timeout=60min")
     sh(f"docker run -d --init --name bank-client --network bank -e PGUSER=postgres {IMAGE} sleep infinity")
     while sh("docker exec bank-client pg_isready -h bank -q && echo yes", check=False) != "yes":
         time.sleep(0.5)
@@ -28,12 +28,13 @@ for size in map(int, a.sizes.split(",")):
     used = psql("create extension pg_buffercache; select count(*) * 8 / 1024 from pg_buffercache where relfilenode is not null")
     sh(f"docker run -d --name bank-shop --network bank -e PGUSER=postgres {IMAGE} pgbench -h bank -n -c {a.clients} -j 4 -R 300 -T 3600 -l --log-prefix=/tmp/p")
     time.sleep(5)
+    began = time.time()
     r = subprocess.run([a.transplant, "move", "bank", "--json", *a.flags], capture_output=True, text=True)
     time.sleep(10)
     sh("docker kill -s ALRM bank-shop; docker wait bank-shop", check=False)
     said = sh("docker logs bank-shop 2>&1")
     paid, lost = int(re.search(r"actually processed: (\d+)", said)[1]), int(re.search(r"failed transactions: (\d+)", said)[1])
-    waits = [int(line.split()[2]) / 1e6 for line in sh("docker cp -q bank-shop:/tmp - | tar -xO").splitlines()]
+    payments = [(int(f[4]) + int(f[5]) / 1e6, int(f[2]) / 1e6) for f in map(str.split, sh("docker cp -q bank-shop:/tmp - | tar -xO").splitlines())]
     books = psql("select count(*) = %d and sum(delta) = (select sum(abalance) from pgbench_accounts) and sum(delta) = (select sum(bbalance) from pgbench_branches) from pgbench_history" % paid)
     if r.returncode or lost or books != "t":
         failed += 1
@@ -41,12 +42,17 @@ for size in map(int, a.sizes.split(",")):
     if r.returncode == 0:
         m = json.loads(r.stdout)
         step, rounds = {s["name"]: round(s["ms"]) for s in m["steps"]}, m["rounds"]
-        print(f"{size} GiB of shared buffers, {used} MiB of them in use, {a.clients} clients: stood still for {m['held_ms'] / 1000:.2f} s (copy {step['copy']} ms, restore {step['restore']} ms), after {len(rounds) - 1} stops of {sum(x['frozen_ms'] for x in rounds):.0f} ms together. "
-              f"The slowest of {paid} payments took {max(waits):.2f} s. First round {rounds[0]['pages'] // 256} MiB, last {rounds[-1]['pages'] / 256:.0f} MiB, whole move {sum(s['ms'] for s in m['steps']) / 1000:.0f} s", flush=True)
+        # The slowest payment that was under way before, while and after the container stood still.
+        held = began + sum(s["ms"] for s in m["steps"][:[s["name"] for s in m["steps"]].index("hold")]) / 1000
+        slowest = lambda which: max((wait for end, wait in payments if which(end - wait, end)), default=0)
+        while_copied, while_held = slowest(lambda start, end: end < held), slowest(lambda start, end: end >= held and start <= held + m["held_ms"] / 1000)
+        after = slowest(lambda start, end: start > held + m["held_ms"] / 1000)
+        print(f"{size} GiB of shared buffers, {used} MiB of them in use, {a.clients} clients: stood still for {m['held_ms'] / 1000:.2f} s (copy {step['copy']} ms, restore {step['restore']} ms), after {len(rounds)} stops of {sum(x['frozen_ms'] for x in rounds):.0f} ms together, the longest {max(x['frozen_ms'] for x in rounds):.0f} ms. "
+              f"The slowest of {paid} payments: {while_copied:.2f} s while it was copied, {while_held:.2f} s over the pause, {after:.2f} s after it. First round {rounds[0]['pages'] // 256} MiB, last {rounds[-1]['pages'] / 256:.0f} MiB, whole move {sum(s['ms'] for s in m['steps']) / 1000:.0f} s", flush=True)
         print(json.dumps(m["copy"]), json.dumps(m["restore"]), flush=True)
         sh(f"{a.transplant} forget bank")
         drop(a, m["machine"])
     else:
         drop(a, None)
-    sh("docker rm -fv bank bank-client bank-shop; docker network rm bank", check=False)
+    sh("docker rm -fv bank bank-client bank-shop; docker volume rm bank; docker network rm bank", check=False)
 sys.exit(1 if failed else 0)

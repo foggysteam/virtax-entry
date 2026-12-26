@@ -1,0 +1,57 @@
+seize: do not let all tasks wait for one
+
+CRIU looked every 100 ms whether a cgroup was frozen, so a stop that takes one could
+take a hundred. And a task that waits for a disk cannot be frozen until the disk is
+done: all the others stood still for as long. Now CRIU looks every millisecond, lets
+all of them go after 20, and tries again a little later.
+
+diff --git a/criu/seize.c b/criu/seize.c
+index 4966165..396b492 100644
+--- a/criu/seize.c
++++ b/criu/seize.c
+@@ -593,10 +593,15 @@ static int freeze_processes(void)
+ 	int fd, exit_code = -1;
+ 	enum freezer_state state = THAWED;
+ 
+-	static const unsigned long step_ms = 100;
++	/*
++	 * The tasks that are frozen already wait for the last one, and for us to see it. In a cgroup of version 2 that is
++	 * a word in a file, so look often.
++	 */
++	const unsigned long step_ms = cgroup_v2 ? 1 : 100;
+ 	/* Since opts.timeout is in seconds, multiply it by 1000 to convert to milliseconds. */
+ 	unsigned long nr_attempts = (opts.timeout * 1000) / step_ms;
+ 	unsigned long i = 0;
++	int rest_ms = 30;
+ 
+ 	const struct timespec req = {
+ 		.tv_nsec = step_ms * 1000000,
+@@ -649,6 +654,28 @@ static int freeze_processes(void)
+ 			if (!cgroup_v2)
+ 				cgroupv1_freezer_kludges(fd, i, &req);
+ 
++			/*
++			 * A task that waits for a disk cannot be frozen before the disk is done, and those that are frozen
++			 * already would all wait with it. So after 20 ms let them go, and try again a little later. When that
++			 * has not helped for long there may be no better moment, and then wait for as long as it takes.
++			 */
++			if (cgroup_v2 && i % 20 == 0 && rest_ms < 1000) {
++				const struct timespec rest = { .tv_nsec = min(rest_ms, 500) * 1000000L };
++
++				if (freezer_write_state(fd, THAWED)) {
++					close(fd);
++					return -1;
++				}
++				timing_stop(TIME_FREEZING);
++				nanosleep(&rest, NULL);
++				timing_start(TIME_FREEZING);
++				if (freezer_write_state(fd, FROZEN)) {
++					close(fd);
++					return -1;
++				}
++				rest_ms += rest_ms < 500 ? rest_ms : 50;
++			}
++
+ 			nanosleep(&req, NULL);
+ 		}
+ 

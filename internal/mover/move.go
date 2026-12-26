@@ -9,6 +9,7 @@ import (
 	"math"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -200,6 +201,9 @@ func (m *move) run(ctx context.Context) error {
 		if len(host.Lacks) > 0 && !m.OtherCPU {
 			return fmt.Errorf("the machine's processor lacks what this one has: %s. Programs find out when they start, and one that uses it would crash there, perhaps much later. If it does not matter, say --other-cpu", strings.Join(host.Lacks, " "))
 		}
+		if need := c.Memory + c.Memory/16 + 128<<20; host.Memory < need {
+			return fmt.Errorf("the container holds %s of memory, and the machine has %s free. It needs %s. Give it more with --memory", size(c.Memory), size(host.Memory), size(need))
+		}
 		return nil
 	})
 	if err != nil {
@@ -301,8 +305,7 @@ func (m *move) run(ctx context.Context) error {
 	m.still = true
 	began := time.Now()
 	for try := 1; ; try++ {
-		began = time.Now()
-		if err = m.step("pause", func() error { return m.pause(limited) }); err == nil {
+		if err = m.step("pause", func() error { began, err = m.pause(limited); return err }); err == nil {
 			break
 		}
 		// A health check was at work, or the program was slow to accept a connection. Let it finish.
@@ -561,24 +564,58 @@ func processes(n int) string {
 }
 
 // needs is how much memory the processes will take in the machine, with their page tables, and CRIU while it makes them.
-func (m *move) needs() int64 { return m.c.Memory + m.c.Memory/64 + 64<<20 }
+func (m *move) needs() int64 { return m.c.Memory - m.c.Shared + m.c.Memory/64 + 64<<20 }
 
-func (m *move) pause(ctx context.Context) error {
+func (m *move) pause(ctx context.Context) (since time.Time, err error) {
+	if err := m.c.goodMoment(ctx, 10*time.Second); err != nil {
+		return time.Now(), err
+	}
+	since = time.Now()
 	if err := pause(ctx, m.c.ID); err != nil {
-		return err
+		return since, err
 	}
 	others, err := m.c.strangers()
 	if err != nil {
-		return err
+		return since, err
 	}
 	if len(others) > 0 {
-		return fmt.Errorf("%w: %s", errStrangers, strings.Join(others, ", "))
+		return since, fmt.Errorf("%w: %s", errStrangers, strings.Join(others, ", "))
 	}
 	_, unaccepted, _, err := m.c.connections()
 	if err == nil && unaccepted > 0 {
 		err = errUnaccepted
 	}
-	return err
+	return since, err
+}
+
+// goodMoment waits until all processes can be stopped at once. One that waits for the disk cannot be stopped before the disk is
+// done, and all others would stand still for it meanwhile. So this tries it, for 20 ms at most, and lets them run again.
+func (c *container) goodMoment(ctx context.Context, patience time.Duration) error {
+	dir, rest := filepath.Join("/sys/fs/cgroup", c.Cgroup), 30*time.Millisecond
+	for end := time.Now().Add(patience); time.Now().Before(end); rest = min(2*rest, 500*time.Millisecond) {
+		began, stopped := time.Now(), false
+		if err := os.WriteFile(dir+"/cgroup.freeze", []byte("1"), 0); err != nil {
+			return err
+		}
+		for !stopped && time.Since(began) < 20*time.Millisecond {
+			events, err := os.ReadFile(dir + "/cgroup.events")
+			if stopped = strings.Contains(string(events), "frozen 1"); err != nil {
+				break
+			}
+			if !stopped {
+				time.Sleep(time.Millisecond)
+			}
+		}
+		if err := c.thaw(); err != nil || stopped {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-time.After(rest):
+		}
+	}
+	return nil // there may be no better one
 }
 
 // copyLast sends what is left, memory and files side by side, while nothing in the container moves.

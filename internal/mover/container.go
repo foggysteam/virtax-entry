@@ -49,6 +49,7 @@ type container struct {
 	Names    map[string][]string // who it finds by name through Docker, if it does
 	OneTime  bool                // docker run --rm
 	Memory   int64               // what its processes hold, without the files the kernel keeps for them
+	Shared   int64               // the part of it that they share
 }
 
 func (c *container) short() string { return c.ID[:12] }
@@ -152,6 +153,9 @@ func examine(ctx context.Context, name string, copyShared bool) (*container, err
 		if name, value, _ := strings.Cut(line, " "); name == "anon" || name == "shmem" {
 			n, _ := strconv.ParseInt(value, 10, 64)
 			c.Memory += n
+			if name == "shmem" {
+				c.Shared = n
+			}
 		}
 	}
 	return c, nil

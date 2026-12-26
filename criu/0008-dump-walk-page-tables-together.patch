@@ -1,0 +1,465 @@
+dump: walk the page tables of all tasks at once
+
+To read the smaps of a task, to look for guard pages in it and to reset its
+soft-dirty marks, the kernel walks over all its page tables, each time. For a
+database that is some 20 ms for each GiB that a process shares with the others, and
+CRIU did it for one process after the other while all of them stood still. Now all
+processors do it together, before the rest of a dump, or after it for the marks.
+
+--last-dump says that no other dump will build on this one, so that the marks need no
+reset at all.
+
+diff --git a/criu/Makefile.crtools b/criu/Makefile.crtools
+index a8efc57..65e5a48 100644
+--- a/criu/Makefile.crtools
++++ b/criu/Makefile.crtools
+@@ -4,6 +4,7 @@ ldflags-y		+= -r
+ 
+ obj-y			+= action-scripts.o
+ obj-y			+= external.o
++obj-y			+= ahead.o
+ obj-y			+= aio.o
+ obj-y			+= apparmor.o
+ obj-y			+= bfd.o
+diff --git a/criu/ahead.c b/criu/ahead.c
+new file mode 100644
+index 0000000..f0497ab
+--- /dev/null
++++ b/criu/ahead.c
+@@ -0,0 +1,261 @@
++#include <fcntl.h>
++#include <signal.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <sys/prctl.h>
++#include <sys/syscall.h>
++#include <sys/wait.h>
++#include <unistd.h>
++#include <linux/memfd.h>
++
++#include "ahead.h"
++#include "cr_options.h"
++#include "kerndat.h"
++#include "log.h"
++#include "mem.h"
++#include "page.h"
++#include "pagemap_scan.h"
++#include "pstree.h"
++#include "util.h"
++#include "xmalloc.h"
++
++#undef LOG_PREFIX
++#define LOG_PREFIX "ahead: "
++
++/*
++ * What takes the kernel long
++ *
++ * To list the mappings of a task with their flags, to find guard pages, and to start tracking its writes anew, the kernel
++ * walks over all page tables of the task, each time. When many tasks share a lot of memory, as those of a database do, that
++ * is most of the time for which they stand still. None of it depends on anything else here, so all processors do it at once.
++ *
++ * All of this is only ahead of its time. What did not work here is done in its place, and fails there.
++ */
++#define HELPERS 15
++
++struct task {
++	pid_t pid;
++	int smaps; /* a copy of its smaps, with the lines that parse_smaps() looks at, or -1 */
++	bool smaps_done;
++	bool no_guards;
++	bool reset_done;
++};
++
++static struct shared {
++	unsigned int next;
++	unsigned int nr;
++	struct task tasks[];
++} *all;
++
++/* The helpers send no signal when they end, because the handler for SIGCHLD would take it for the end of a task */
++static void together(void (*one)(struct task *))
++{
++	int i, helpers = min(min(sysconf(_SC_NPROCESSORS_ONLN), (long)all->nr) - 1, (long)HELPERS), pids[HELPERS];
++	unsigned int n;
++
++	all->next = 0;
++	for (i = 0; i < helpers; i++) {
++		pids[i] = syscall(SYS_clone, 0, NULL, NULL, NULL, NULL);
++		if (pids[i] == 0) {
++			prctl(PR_SET_PDEATHSIG, SIGKILL);
++			while ((n = __atomic_fetch_add(&all->next, 1, __ATOMIC_RELAXED)) < all->nr)
++				one(&all->tasks[n]);
++			_exit(0);
++		}
++		if (pids[i] < 0) {
++			pr_pwarn("Can't start a helper");
++			helpers = i;
++		}
++	}
++	while ((n = __atomic_fetch_add(&all->next, 1, __ATOMIC_RELAXED)) < all->nr)
++		one(&all->tasks[n]);
++	for (i = 0; i < helpers; i++)
++		while (waitpid(pids[i], NULL, __WALL) < 0 && errno == EINTR)
++			;
++}
++
++static int collect(void)
++{
++	struct pstree_item *item;
++	size_t nr = 0, len;
++
++	if (all)
++		return 0;
++
++	for_each_pstree_item(item)
++		nr++;
++	len = sizeof(*all) + nr * sizeof(all->tasks[0]);
++	all = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
++	if (all == MAP_FAILED) {
++		all = NULL;
++		pr_perror("Can't map room to look ahead");
++		return -1;
++	}
++
++	for_each_pstree_item(item) {
++		if (item->pid->state == TASK_DEAD || item->pid->state == TASK_ZOMBIE)
++			continue;
++		all->tasks[all->nr].pid = item->pid->real;
++		all->tasks[all->nr++].smaps = -1;
++	}
++
++	return 0;
++}
++
++static struct task *find(pid_t pid)
++{
++	unsigned int i;
++
++	for (i = 0; all && i < all->nr; i++)
++		if (all->tasks[i].pid == pid)
++			return &all->tasks[i];
++
++	return NULL;
++}
++
++static bool write_line(int fd, char *buf, size_t *fill, size_t size, const char *line, size_t len)
++{
++	if (len > size - *fill || !line) {
++		if (write(fd, buf, *fill) != *fill)
++			return false;
++		*fill = 0;
++	}
++	if (len > size)
++		return false;
++	memcpy(buf + *fill, line ?: "", len);
++	*fill += len;
++
++	return true;
++}
++
++static void copy_smaps(struct task *t)
++{
++	char in[2 * PAGE_SIZE], out[4 * PAGE_SIZE], *line, *end;
++	size_t have = 0, fill = 0;
++	int fd = open_proc(t->pid, "smaps");
++
++	if (fd < 0)
++		return;
++
++	while (1) {
++		/*
++		 * Less than one mapping at a time. When the kernel is asked for more, it also looks at the next one, throws that away
++		 * if it does not fit in a page together with the first, and looks at it again the next time.
++		 */
++		ssize_t n = read(fd, in + have, min(sizeof(in) - have, (unsigned long)256));
++
++		if (n < 0 || (n == 0 && have))
++			goto out;
++		if (n == 0)
++			break;
++		have += n;
++		for (line = in; (end = memchr(line, '\n', in + have - line)); line = end + 1) {
++			bool range = (*line >= '0' && *line <= '9') || (*line >= 'a' && *line <= 'f');
++
++			if ((range || !strncmp(line, "VmFlags:", 8)) &&
++			    !write_line(t->smaps, out, &fill, sizeof(out), line, end + 1 - line))
++				goto out;
++		}
++		have -= line - in;
++		memmove(in, line, have);
++		if (have == sizeof(in))
++			goto out;
++	}
++	t->smaps_done = write_line(t->smaps, out, &fill, sizeof(out), NULL, 0);
++out:
++	close(fd);
++}
++
++static void look_for_guards(struct task *t)
++{
++	struct page_region region;
++	struct pm_scan_arg args = {
++		.size = sizeof(args),
++		.end = kdat.task_size,
++		.vec = (long)&region,
++		.vec_len = 1,
++		.category_mask = PAGE_IS_GUARD,
++		.return_mask = PAGE_IS_GUARD,
++	};
++	int fd = open_proc(t->pid, "pagemap");
++
++	if (fd < 0)
++		return;
++	t->no_guards = ioctl(fd, PAGEMAP_SCAN, &args) == 0 && args.walk_end == kdat.task_size;
++	close(fd);
++}
++
++static void look(struct task *t)
++{
++	if (t->smaps >= 0)
++		copy_smaps(t);
++}
++
++static void look_for_all(struct task *t)
++{
++	look(t);
++	look_for_guards(t);
++}
++
++/* All tasks have to stand still from here until each of them is looked at */
++int look_ahead(bool guards)
++{
++	unsigned int i;
++
++	if (collect())
++		return -1;
++	if (all->nr < 2)
++		return 0;
++
++	for (i = 0; i < all->nr; i++)
++		all->tasks[i].smaps = syscall(SYS_memfd_create, "smaps", MFD_CLOEXEC);
++	together(guards && kdat.has_pagemap_scan_guard_pages ? look_for_all : look);
++
++	return 0;
++}
++
++/* Good for one time: what is done to the task after that changes its mappings */
++int smaps_ahead(pid_t pid)
++{
++	struct task *t = find(pid);
++	int fd;
++
++	if (!t || t->smaps < 0)
++		return -1;
++
++	fd = t->smaps;
++	t->smaps = -1;
++	if (!t->smaps_done || lseek(fd, 0, SEEK_SET) < 0)
++		close_safe(&fd);
++
++	return fd;
++}
++
++bool no_guards_ahead(pid_t pid)
++{
++	struct task *t = find(pid);
++
++	return t && t->no_guards;
++}
++
++static void reset(struct task *t)
++{
++	t->reset_done = do_task_reset_dirty_track(t->pid) == 0;
++}
++
++int reset_dirty_track_together(void)
++{
++	unsigned int i;
++
++	if (collect())
++		return -1;
++	together(reset);
++	for (i = 0; i < all->nr; i++)
++		if (!all->tasks[i].reset_done) {
++			pr_err("Can't start tracking the writes of %d\n", all->tasks[i].pid);
++			return -1;
++		}
++
++	return 0;
++}
+diff --git a/criu/config.c b/criu/config.c
+index 6415385..bd58931 100644
+--- a/criu/config.c
++++ b/criu/config.c
+@@ -709,6 +709,7 @@ int parse_options(int argc, char **argv, bool *usage_error, bool *has_exec_cmd,
+ 		{ "prev-images-dir", required_argument, 0, 1053 },
+ 		{ "ms", no_argument, 0, 1054 },
+ 		BOOL_OPT("track-mem", &opts.track_mem),
++		BOOL_OPT("last-dump", &opts.last_dump),
+ 		BOOL_OPT("auto-dedup", &opts.auto_dedup),
+ 		{ "libdir", required_argument, 0, 'L' },
+ 		{ "cpu-cap", optional_argument, 0, 1057 },
+diff --git a/criu/cr-dump.c b/criu/cr-dump.c
+index 97572ab..bc1e9a7 100644
+--- a/criu/cr-dump.c
++++ b/criu/cr-dump.c
+@@ -66,6 +66,7 @@
+ #include "compression.h"
+ #include "kerndat.h"
+ #include "stats.h"
++#include "ahead.h"
+ #include "mem.h"
+ #include "page-pipe.h"
+ #include "posix-timer.h"
+@@ -1861,10 +1862,16 @@ int cr_pre_dump_tasks(pid_t pid)
+ 	if (get_parent_inventory(&parent_ie))
+ 		goto err;
+ 
++	if (look_ahead(false))
++		goto err;
++
+ 	for_each_pstree_item(item)
+ 		if (pre_dump_one_task(item, parent_ie))
+ 			goto err;
+ 
++	if (reset_dirty_track_together())
++		goto err;
++
+ 	ret = cr_dump_shmem();
+ 	if (ret)
+ 		goto err;
+@@ -2128,6 +2135,9 @@ int cr_dump_tasks(pid_t pid)
+ 	if (collect_and_suspend_lsm() < 0)
+ 		goto err;
+ 
++	if (look_ahead(true))
++		goto err;
++
+ 	for_each_pstree_item(item) {
+ 		if (dump_one_task(item, parent_ie))
+ 			goto err;
+diff --git a/criu/crtools.c b/criu/crtools.c
+index 034ae83..1de6147 100644
+--- a/criu/crtools.c
++++ b/criu/crtools.c
+@@ -535,6 +535,7 @@ usage:
+ 	       "\n"
+ 	       "* Memory dumping options:\n"
+ 	       "  --track-mem           turn on memory changes tracker in kernel\n"
++	       "  --last-dump           no other dump builds on this one: do not track what changes from now on\n"
+ 	       "  --prev-images-dir DIR path to images from previous dump (relative to -D)\n"
+ 	       "  --page-server         send pages to page server (see options below as well)\n"
+ 	       "  --auto-dedup          when used on dump it will deduplicate \"old\" data in\n"
+diff --git a/criu/include/ahead.h b/criu/include/ahead.h
+new file mode 100644
+index 0000000..657987f
+--- /dev/null
++++ b/criu/include/ahead.h
+@@ -0,0 +1,12 @@
++#ifndef __CR_AHEAD_H__
++#define __CR_AHEAD_H__
++
++#include <stdbool.h>
++#include <sys/types.h>
++
++extern int look_ahead(bool guards);
++extern int smaps_ahead(pid_t pid);
++extern bool no_guards_ahead(pid_t pid);
++extern int reset_dirty_track_together(void);
++
++#endif /* __CR_AHEAD_H__ */
+diff --git a/criu/include/cr_options.h b/criu/include/cr_options.h
+index ee9b605..cda63f6 100644
+--- a/criu/include/cr_options.h
++++ b/criu/include/cr_options.h
+@@ -178,6 +178,7 @@ struct cr_options {
+ 	char *addr;
+ 	int ps_socket;
+ 	int track_mem;
++	int last_dump;
+ 	char *img_parent;
+ 	int auto_dedup;
+ 	unsigned int cpu_cap;
+diff --git a/criu/mem.c b/criu/mem.c
+index 745235f..a75cca0 100644
+--- a/criu/mem.c
++++ b/criu/mem.c
+@@ -11,6 +11,7 @@
+ #include "types.h"
+ #include "cr_options.h"
+ #include "servicefd.h"
++#include "ahead.h"
+ #include "mem.h"
+ #include "mman.h"
+ #include "parasite-syscall.h"
+@@ -663,9 +664,12 @@ static int __parasite_dump_pages_seized(struct pstree_item *item, struct parasit
+ 	 * Step 4 -- clean up
+ 	 */
+ 
+-	ret = task_reset_dirty_track(item->pid->real);
+-	if (ret)
+-		goto out_xfer;
++	/* A pre-dump does this for all tasks together, before they run on */
++	if (!mdc->pre_dump && !opts.last_dump) {
++		ret = task_reset_dirty_track(item->pid->real);
++		if (ret)
++			goto out_xfer;
++	}
+ 	exit_code = 0;
+ out_xfer:
+ 	if (!mdc->pre_dump)
+@@ -1754,7 +1758,7 @@ int collect_madv_guards(pid_t pid, struct vm_area_list *vma_area_list)
+ 		.return_mask = PAGE_IS_GUARD,
+ 	};
+ 
+-	if (!kdat.has_pagemap_scan_guard_pages) {
++	if (!kdat.has_pagemap_scan_guard_pages || no_guards_ahead(pid)) {
+ 		ret = 0;
+ 		goto out;
+ 	}
+diff --git a/criu/proc_parse.c b/criu/proc_parse.c
+index 2e030f0..0f669d8 100644
+--- a/criu/proc_parse.c
++++ b/criu/proc_parse.c
+@@ -24,6 +24,7 @@
+ #include "posix-timer.h"
+ #include "kerndat.h"
+ #include "vdso.h"
++#include "ahead.h"
+ #include "vma.h"
+ #include "mem.h"
+ #include "bfd.h"
+@@ -828,7 +829,9 @@ int parse_smaps(pid_t pid, struct vm_area_list *vma_area_list, dump_filemap_t du
+ 
+ 	vm_area_list_init(vma_area_list);
+ 
+-	f.fd = open_proc(pid, "smaps");
++	f.fd = smaps_ahead(pid);
++	if (f.fd < 0)
++		f.fd = open_proc(pid, "smaps");
+ 	if (f.fd < 0)
+ 		goto err_n;
+ 
+diff --git a/criu/shmem.c b/criu/shmem.c
+index 365735e..65a06ee 100644
+--- a/criu/shmem.c
++++ b/criu/shmem.c
+@@ -1263,6 +1263,17 @@ again:
+ 
+ 		pages[!same]++;
+ 		ret = -1;
++
++		/* All that are the same in a row are one hole */
++		if (same && all) {
++			unsigned long n = 1;
++
++			while (pfn + n < nr && all->same[pfn + n])
++				n++;
++			pp->holes[pp->free_hole - 1].iov_len += (n - 1) * PAGE_SIZE;
++			pages[0] += n - 1;
++			pfn += n - 1;
++		}
+ 	}
+ 
+ 	pr_info("Shmem %lu: %lu pages sent, %lu as they were\n", shmid, pages[1], pages[0]);

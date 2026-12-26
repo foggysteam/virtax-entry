@@ -1,0 +1,35 @@
+pagemap: free what is read in pieces with --auto-dedup
+
+A restore with --auto-dedup frees each page of the image once it is copied, so that
+there is no need of room for both. But a mapping was read in one go, whatever its
+size, and freed after that. The restorer has a limit for this, and this place now too.
+
+diff --git a/criu/pagemap.c b/criu/pagemap.c
+index a26fc61..9fe71ef 100644
+--- a/criu/pagemap.c
++++ b/criu/pagemap.c
+@@ -1725,6 +1725,9 @@ static bool page_read_chain_has_encoded_async(struct page_read *pr)
+  * queue. Any error drains the remaining subtree before close_page_read()
+  * checks that all queues are empty.
+  */
++/* With auto-dedup, what is read is freed. So read no more at once than there surely is room for twice. */
++#define DEDUP_AT_ONCE (4UL << 20)
++
+ static int process_async_reads_ctx(struct page_read *pr,
+ 				   struct encoded_read_ctx *encoded_ctx)
+ {
+@@ -1807,7 +1810,13 @@ static int process_async_reads_ctx(struct page_read *pr,
+ 		}
+ 
+ 	more:
+-		ret = preadv(fd, piov->to, piov->nr, piov->from);
++		if (opts.auto_dedup && piov->end - piov->from > DEDUP_AT_ONCE) {
++			struct iovec part = *piov->to;
++
++			part.iov_len = min(part.iov_len, (size_t)DEDUP_AT_ONCE);
++			ret = preadv(fd, &part, 1, piov->from);
++		} else
++			ret = preadv(fd, piov->to, piov->nr, piov->from);
+ 		if (fault_injected(FI_PARTIAL_PAGES)) {
+ 			/*
+ 			 * We might have read everything, but for debug

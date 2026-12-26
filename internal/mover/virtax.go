@@ -216,8 +216,8 @@ func (m *move) makeMachine(ctx context.Context) error {
 	}
 	memory := m.Memory
 	if memory == 0 {
-		// Twice: the checkpoint and the processes made from it are there at the same time. And what the rounds send again.
-		memory = max(1<<30, m.c.Memory*2+m.c.Memory/16+768<<20)
+		// The checkpoint need not fit in beside the processes made from it. But a machine with room for its files too is a faster one.
+		memory = max(1<<30, m.c.Memory+m.c.Memory/4+768<<20)
 	}
 	const mib = 1 << 20
 	labels := []string{"--label", x.label(), "--label", of(m.c.ID)}
