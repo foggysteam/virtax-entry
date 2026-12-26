@@ -292,7 +292,11 @@ func (m *move) run(ctx context.Context) error {
 			}
 			written <- next.write()
 		}()
-		return errors.Join(m.agent.Call(limited, "restore", wire.Restore{Round: last, Memory: m.needs(), Stdio: c.Stdio}, &back), <-written)
+		unread, err := c.unread() // as late as possible: answers to what the program asked still come in
+		if err != nil {
+			say("  what its UDP sockets have not read is lost: %v", err)
+		}
+		return errors.Join(m.agent.Call(limited, "restore", wire.Restore{Round: last, Memory: m.needs(), Stdio: c.Stdio, Unread: unread}, &back), <-written)
 	})
 	if err != nil {
 		return err

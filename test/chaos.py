@@ -223,9 +223,6 @@ if a.random:
 rng.shuffle(plan)
 tally, hits, failed, lost_machines, died, waits, requests = collections.Counter(), collections.Counter(), 0, 0, 0, [], 0
 for i, (how, when, guard) in enumerate(plan):
-    if a.seconds and time.time() - began > a.seconds:
-        print(f"stopped by the clock after {i} of {len(plan)}")
-        break
     owner, wrong = trial(world, how, when, guard)
     tally[owner] += 1
     waits.append(getattr(trial, "held", 0))
@@ -243,7 +240,8 @@ for i, (how, when, guard) in enumerate(plan):
     if trial.gone:
         lost_machines += 1
         print("         its machine was ended after the move: the memory is gone, the original kept silent, and the machine started again brings it back from its files")
-    if owner != "original" or wrong or trial.lost or i + 1 == len(plan):
+    over = i + 1 == len(plan) or a.seconds and time.time() - began > a.seconds
+    if owner != "original" or wrong or trial.lost or over:  # these clients end here, and what they asked is counted
         last = {"answered": 0, "wrong": []} if trial.gone or trial.lost else world.end()
         requests += last["answered"]
         if new := [w for w in last["wrong"] if w not in wrong]:
@@ -254,7 +252,10 @@ for i, (how, when, guard) in enumerate(plan):
             sh(f"{a.transplant} forget {NAME}")
         if owner == "moved" or not virtax:
             drop(a, s.get("MachineID") if owner == "moved" else None)
-        if i + 1 < len(plan):
+        if not over:
             world = World(workers=a.workers)
+    if over:
+        print(f"{i + 1} of {len(plan)} in the time that it had")
+        break
 print(json.dumps({"kills": sum(tally.values()), "failed": failed, "gone_with_their_machine": lost_machines, "died_with_a_killed_criu": died, "ended": dict(tally), "landed": dict(hits), "requests_answered": requests, "longest_wait_ms": max(waits, default=0), "seed": a.seed, "seconds": round(time.time() - began)}))
 sys.exit(1 if failed else 0)

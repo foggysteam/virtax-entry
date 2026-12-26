@@ -406,6 +406,9 @@ func (a *agent) restore(ctx context.Context, args wire.Restore) (*wire.Restored,
 		return nil, fmt.Errorf("runc restore: %w: %s%s", err, run.Tail(string(said), 3), errorsIn(at("work", "restore.log")))
 	}
 	r.RestoreMS = time.Since(began).Milliseconds()
+	if err := deliver(args.Unread); err != nil {
+		fmt.Fprintln(os.Stderr, "transplant: datagrams that were not read:", err)
+	}
 	if err := <-synced; err != nil {
 		return nil, err
 	}

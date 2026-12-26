@@ -35,11 +35,13 @@ def visit(keeps):
             time.sleep(0.05)
         with lock:
             seen["longest_ms"] = max(seen["longest_ms"], round((time.monotonic() - began) * 1000))
+        since[keeps] = float("inf")  # it waits for nothing now
+        time.sleep(0.002)
 for keeps in (False, True):
     threading.Thread(target=visit, args=(keeps,), daemon=True).start()
 for line in sys.stdin:
     with lock:
-        waits = max(time.monotonic() - t for t in since.values())
+        waits = max(0, *(time.monotonic() - t for t in since.values()))
         print(json.dumps(seen | {"longest_ms": max(seen["longest_ms"], round(waits * 1000))}), flush=True)
         seen.update(answers=0, errors=[], longest_ms=0)
 '''
@@ -107,19 +109,25 @@ for _ in range(100):
 notes, first = ["before"], get("keep/before")
 time.sleep(1)
 look()
+get("lookups")
 
 r = subprocess.run([a.transplant, "move", "web", "--json", *a.flags], capture_output=True, text=True)
 if r.returncode:
     raise SystemExit(r.stderr)
 result = json.loads(r.stdout)
 time.sleep(1.5)
-seen, now = visits(), get("keep/after")
+seen, now, lookups = visits(), get("keep/after"), get("lookups")
 notes.append("after")
 there = now["kernel"]
 steps = ", ".join("%s %d" % (s["name"], s["ms"]) for s in result["steps"])
 check(now["life"] == first["life"] and there != os.uname().release, f"web moved and is still the same process: held {result['held_ms']:.0f} ms: {steps}")
 check(not seen["errors"] and not seen["backwards"] and seen["longest_ms"] < result["held_ms"] + 500,
       f"its visitors were answered {seen['answers']} times during the move and just after, longest wait {seen['longest_ms']} ms, {seen['errors'][:3]}")
+time.sleep(4.5)  # a resolver whose answer was lost asks again after 2.5 to 5 seconds, and only then says so
+later = get("lookups")
+longest = max(lookups["longest_ms"], later["longest_ms"])
+check(not lookups["failed"] and not later["failed"] and longest < result["held_ms"] + 500,
+      f"it looked up {lookups['lookups'] + later['lookups']} names meanwhile, longest wait {longest} ms, {lookups['failed'] + later['failed']} failed")
 seen = visits(1.5)
 check(seen["answers"] > 20 and not seen["errors"], f"after it: {seen['answers']} answers in 1.5 s, web finds the store and the visitor finds web {seen['errors'][:3]}")
 found = {n: get(f"find/{n}").get("found") for n in ("store", "STORE", "web", "nobody.invalid", "example.com")}

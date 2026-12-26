@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"syscall"
 	"time"
 
@@ -126,6 +127,13 @@ type Restore struct {
 	Round  int
 	Memory int64    // about how much of it the processes will need
 	Stdio  []string // what the container's first three descriptors were
+	Unread []Datagram
+}
+
+// Datagram is one that a UDP socket of the container had received, and the program not read yet.
+type Datagram struct {
+	From, To netip.AddrPort // To is what the socket is bound to
+	Body     []byte
 }
 
 type Restored struct {
