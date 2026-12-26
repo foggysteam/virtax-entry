@@ -299,7 +299,7 @@ func (m *move) run(ctx context.Context) error {
 		return err
 	}
 	m.r.HeldMS = ms(time.Since(began))
-	c.refuseRivals(ctx)
+	c.endOriginal(ctx)
 	m.j.Step = "done"
 	say("moved: %d processes, held still for %.0f ms", back.Processes, m.r.HeldMS)
 	return m.j.write()

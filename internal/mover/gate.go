@@ -198,7 +198,7 @@ func (c *container) rebuild(ctx context.Context, machine string) error {
 	if err := nft(ctx, script); err != nil {
 		return err
 	}
-	c.refuseRivals(ctx)
+	c.endOriginal(ctx)
 	return c.lead(ctx)
 }
 
@@ -229,10 +229,14 @@ func (c *container) lead(ctx context.Context) error {
 	return c.stopWaiting()
 }
 
-// refuseRivals is for later. The original stays where it is, paused. If somebody starts it again, or gives its address to
-// another container, that one gets a new device, which the gate does not know. So nothing else on these bridges may speak for
-// the container that moved.
-func (c *container) refuseRivals(ctx context.Context) {
+// endOriginal is for later, when the gate may be gone, because somebody loaded another firewall. The original stays where it
+// is, paused, but this host's kernel would still accept connections for it. So its device goes down for good. And if somebody
+// starts it again, or gives its address to another container, that one gets a new device. So nothing else on these bridges may
+// speak for the container that moved.
+func (c *container) endOriginal(ctx context.Context) {
+	for _, l := range c.Links {
+		run.Out(ctx, "ip", "link", "set", l.Veth, "down") // gone, if this host or its Docker has restarted
+	}
 	rivals := fmt.Sprintf("add table bridge %[1]s\ndelete table bridge %[1]s\nadd table bridge %[1]s\nadd chain bridge %[1]s rivals { type filter hook prerouting priority -300; }\n", c.table())
 	for _, l := range c.Links {
 		for _, is := range []string{"ether saddr " + l.MAC, "ip saddr " + l.ip(), "arp saddr ip " + l.ip()} {

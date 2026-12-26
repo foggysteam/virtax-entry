@@ -164,7 +164,7 @@ func Recover(ctx context.Context, dir string, say func(string, ...any)) error {
 	if err := j.forward(ctx); err != nil {
 		return err
 	}
-	c.refuseRivals(ctx)
+	c.endOriginal(ctx)
 	j.Step = "done"
 	return j.write()
 }
