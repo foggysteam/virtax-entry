@@ -3,7 +3,7 @@
 #   after.py [--transplant PATH] -- FLAGS FOR transplant move
 import argparse, json, os, signal, socket, struct, subprocess, sys, time
 
-from moves import World, drop, sh
+from moves import World, drop, patient, sh
 
 here = os.path.dirname(os.path.abspath(__file__))
 p = argparse.ArgumentParser()
@@ -125,6 +125,21 @@ left = sh("nft list tables | grep transplant_; ip -o link | grep ' tp[0-9a-f]'; 
 check(r.returncode == 0 and not left, f"forget leaves nothing behind {r.stderr} {left}")
 drop(a, machine)
 
+# The original ends by itself while it is paused for the move, when its restart policy is set aside.
+world = World()
+was = patient()
+halted = subprocess.Popen([a.transplant, "move", "ledger", *a.flags], env=dict(os.environ, TRANSPLANT_WORKER="1", TRANSPLANT_HALT="copy:before"), stderr=subprocess.PIPE, text=True)
+while open(f"/proc/{halted.pid}/stat").read().rsplit(")", 1)[1].split()[0] != "T":
+    time.sleep(0.02)
+sh("kill -9 $(docker inspect -f '{{.State.Pid}}' ledger)")
+time.sleep(0.5)
+os.kill(halted.pid, signal.SIGCONT)
+said = halted.communicate()[1]
+world.clients.kill()
+answer, policy = patient(), sh("docker inspect -f '{{.HostConfig.RestartPolicy.Name}} {{.State.Paused}}' ledger")
+check(halted.returncode == 1 and "is started again" in said and answer.split()[3:4] not in ([], was.split()[3:4]) and answer.split()[4:5] == [os.uname().release] and policy == "unless-stopped false" and run("status").stdout.strip() == "null",
+      f"the original ended during the pause: it is started again, as its restart policy wants ({answer}) {policy} {said if 'is started again' not in said else ''}")
+
 if virtax:
     # The machine ends exactly between the commit and the release. The copy never spoke, so the original goes on by itself.
     world = World()
@@ -150,7 +165,7 @@ if virtax:
     silent = sh(f"ip netns exec outside python3 {here}/ask.py 192.0.2.1")
     sh(f"vx machine start {m} --wait")
     again = run("recover")
-    answer = sh(f"ip netns exec outside python3 {here}/ask.py 192.0.2.1")
+    answer = patient()
     check(r.returncode == 1 and "cannot go on" in r.stderr and silent.startswith("nobody") and again.returncode == 0 and len(answer.split()) == 6 and answer.split()[4] != os.uname().release,
           f"the machine ended after the copy spoke: the original keeps silent ({silent}), and the machine started again answers ({answer}) {again.stderr if again.returncode else ''}")
     run("forget", "ledger")

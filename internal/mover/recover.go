@@ -82,8 +82,23 @@ func (j *journal) undo(ctx context.Context, say func(string, ...any)) error {
 		}
 	}
 	if !c.OneTime && !gone {
+		if !alive {
+			c.thaw() // it ended, and Docker cannot start it again while its cgroup is frozen
+		}
 		if err := setRestart(ctx, c.ID, c.Restart); err != nil {
 			return err
+		}
+		// Docker did not start it again if it ended while its policy was set aside, or could not, and then it names an error.
+		// If Docker only finds out from now on, it does.
+		setAside, p := i.HostConfig.RestartPolicy.Name == "no", c.Restart.Name
+		if i, err = inspect(ctx, c.ID); err != nil {
+			return err
+		}
+		if s := i.State; (setAside || s.Error != "") && !s.Running && !s.Restarting && (p == "always" || p == "unless-stopped" || p == "on-failure" && s.ExitCode != 0) {
+			say("%s: it ended during the move, with exit code %d. It is started again, as its restart policy %s wants", c.Name, s.ExitCode, p)
+			if err := engine(ctx, "POST", "/containers/"+c.ID+"/start", nil, nil); err != nil {
+				return err
+			}
 		}
 	}
 	if err := j.Machine.giveUp(ctx); err != nil {
@@ -132,7 +147,13 @@ func Recover(ctx context.Context, dir string, say func(string, ...any)) error {
 		say("%s: a move of it is under way", j.Container.Name)
 		return nil
 	}
-	held, err := lock(dir, 15*time.Second)
+	held, err := lock(dir, 0)
+	if err != nil {
+		for _, pid := range holders(dir) {
+			cut(pid)
+		}
+		held, err = lock(dir, 15*time.Second)
+	}
 	if err != nil {
 		for _, pid := range holders(dir) {
 			say("process %d of the dead move does not end, so it is killed", pid)

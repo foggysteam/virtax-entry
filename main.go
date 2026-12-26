@@ -138,10 +138,11 @@ func move(args []string) error {
 	if o.CRIU == "" {
 		o.CRIU = filepath.Join(filepath.Dir(self), "criu")
 	}
+	signal.Ignore(syscall.SIGPIPE) // when nobody reads any more what is said here, the move still has to end well
 	if os.Getenv("TRANSPLANT_WORKER") == "" {
 		return guard(self)
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
 	r, err := mover.Move(ctx, o)
 	if r != nil && *asJSON {
@@ -156,7 +157,7 @@ func guard(self string) error {
 	// If memory runs out during a move, the kernel should not pick the mover, or a CRIU at work in the container.
 	os.WriteFile("/proc/self/oom_score_adj", []byte("-1000"), 0)
 	signals := make(chan os.Signal, 4)
-	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	cmd := exec.Command(self, os.Args[1:]...)
 	cmd.Env = append(os.Environ(), "TRANSPLANT_WORKER=1")
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr

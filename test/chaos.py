@@ -3,13 +3,13 @@
 #   chaos.py [--steps] [--random N] [--seed S] [--transplant PATH] -- FLAGS FOR transplant move
 import argparse, collections, json, os, random, re, signal, subprocess, sys, time
 
-from moves import World, drop, sh
+from moves import World, drop, patient, sh
 
 here = os.path.dirname(os.path.abspath(__file__))
 p = argparse.ArgumentParser()
 p.add_argument("--steps", action="store_true", help="die once before and once after every step, with and without the guard")
 p.add_argument("--random", type=int, default=0, help="this many kills at random moments")
-p.add_argument("--only", default="", help="of the ways to kill at random, only this one")
+p.add_argument("--only", default="", help="of the ways to end a move at random, only those that begin so")
 p.add_argument("--seed", type=int, default=int(time.time()))
 p.add_argument("--workers", type=int, default=6)
 p.add_argument("--transplant", default=os.path.join(here, "..", "out", "transplant"))
@@ -80,16 +80,20 @@ def gone(world, s):
     if after["answered"] != before["answered"]:
         return [f"somebody answers although the machine is gone: {after}"]
     sh(f"vx machine start {s['MachineID']} --wait")
-    began, answer = time.time(), ""
-    while time.time() - began < 30:
-        recovered = subprocess.run([a.transplant, "recover"], capture_output=True, text=True)
-        answer = sh(f"ip netns exec outside python3 {here}/ask.py 192.0.2.1", check=False)
-        if len(answer.split()) == 6:
-            break
-        time.sleep(0.2)
-    if recovered.returncode or len(answer.split()) != 6 or answer.split()[4] == os.uname().release:
+    recovered = subprocess.run([a.transplant, "recover"], capture_output=True, text=True)
+    answer = patient(os.uname().release)
+    if recovered.returncode or answer.startswith("nobody"):
         return [f"started again, the machine does not bring it back: {answer} {recovered.stderr}"]
     return []
+
+
+def lost(world):
+    """CRIU puts a breakpoint into the program for a moment, to get into it. A kill -9 of CRIU itself just then ends the program:
+    nobody is left to catch it. transplant never does that, but this test does. Docker's restart policy has to bring it back."""
+    trial.held = trial.new = 0
+    world.clients.kill()
+    answer = patient()
+    return leftovers() + ([f"it is not started again: {answer}"] if answer.startswith("nobody") or answer.split()[4] != os.uname().release else [])
 
 
 def trial(world, how, when, guard=True):
@@ -101,6 +105,7 @@ def trial(world, how, when, guard=True):
         env["TRANSPLANT_DIE"] = when
     log = open("/tmp/chaos.log", "w")
     world.say("mark")
+    program = sh(f"docker inspect -f '{{{{.State.Pid}}}}' {NAME}")
     move = subprocess.Popen([a.transplant, "move", NAME, *a.flags], env=env, stdout=log, stderr=log)
     trial.hit = True
     if how in ("mid-dump", "mid-round"):
@@ -110,6 +115,19 @@ def trial(world, how, when, guard=True):
             os.kill(pid, signal.SIGKILL)
         except (ProcessLookupError, TypeError):
             trial.hit = False
+    elif how.startswith("stop"):
+        # What a user does, and a closed terminal, and a service manager. It has to end in good order, at any moment.
+        if how == "stop in a round" or how == "stop in the last copy":
+            dump(move, "pre-dump" if how == "stop in a round" else "dump")
+        time.sleep(when)
+        family = [move.pid] + [int(x) for x in sh(f"pgrep -P {move.pid}", check=False).split()] if how == "stop all of it" else [move.pid]
+        family += [int(x) for x in sh("pgrep -f '^[^ ]*criu (pre-)?dump'", check=False).split()] if how == "stop all of it" else []
+        for pid in family:
+            try:
+                os.kill(pid, signal.SIGTERM if len(family) > 1 else (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)[trial.count % 3])
+            except ProcessLookupError:
+                pass
+        trial.count += 1
     elif how != "step":
         time.sleep(when)
         if how == "worker":
@@ -143,6 +161,9 @@ def trial(world, how, when, guard=True):
     trial.gone = how == "the machine" and owner == "moved"
     if trial.gone:
         return owner, gone(world, s)
+    trial.lost = owner == "original" and how in ("criu", "mid-dump", "mid-round", "all of it") and not os.path.exists(f"/proc/{program}")
+    if trial.lost:
+        return owner, lost(world)
     # A test that kills nothing passes always. So the kill has to have landed, and where it landed says who must have won.
     if how == "step":
         if move.returncode != (3 if guard else -signal.SIGKILL):
@@ -151,6 +172,10 @@ def trial(world, how, when, guard=True):
             wrong.append(f"{owner} has the connection after a kill at {when}")
     elif how in ("mid-dump", "mid-round") and trial.hit and (move.returncode != 1 or owner != "original"):
         wrong.append(f"the move ended with {move.returncode} although its CRIU was killed")
+    elif how.startswith("stop"):
+        trial.hit = move.returncode == 1
+        if move.returncode not in (0, 1) or (owner == "moved") != (move.returncode == 0):
+            wrong.append(f"stopped, the move ended with {move.returncode}, and {owner} has the connection")
     elif move.returncode == 1 and how in ("worker", "mover and guard"):
         wrong.append("the move failed by itself")
     time.sleep(0.6)
@@ -175,11 +200,11 @@ def trial(world, how, when, guard=True):
     return owner, wrong
 
 
-plan = []
+trial.count, plan = 0, []
 if a.steps:
     plan += [("step", f"{s}:{w}", g) for s in STEPS for w in ("before", "after") for g in (True, False)]
-hows = ["worker", "mover and guard", "criu", "mid-dump", "mid-round", "all of it"] + (["the machine", "the agent"] if virtax else [])
-hows = [a.only] if a.only else hows
+hows = ["worker", "mover and guard", "criu", "mid-dump", "mid-round", "all of it", "stop", "stop in a round", "stop in the last copy", "stop all of it"] + (["the machine", "the agent"] if virtax else [])
+hows = [h for h in hows if h.startswith(a.only)]
 world = World(workers=a.workers)
 if a.random:
     # One move that nobody disturbs says how long a move and its last copy take, so that the kills fall all over them. The
@@ -192,9 +217,9 @@ if a.random:
     span = sum(took.values())
     for i in range(a.random):
         how = hows[i % len(hows)]
-        plan.append((how, rng.uniform(0, took["copy"] * 0.8 if how == "mid-dump" else 0.03 if how == "mid-round" else span * 1.02), True))
+        plan.append((how, rng.uniform(0, took["copy"] * 0.8 if how in ("mid-dump", "stop in the last copy") else 0.03 if how in ("mid-round", "stop in a round") else span * 1.02), True))
 rng.shuffle(plan)
-tally, hits, failed, lost, waits, requests = collections.Counter(), collections.Counter(), 0, 0, [], 0
+tally, hits, failed, lost_machines, died, waits, requests = collections.Counter(), collections.Counter(), 0, 0, 0, [], 0
 for i, (how, when, guard) in enumerate(plan):
     if a.seconds and time.time() - began > a.seconds:
         print(f"stopped by the clock after {i} of {len(plan)}")
@@ -203,18 +228,21 @@ for i, (how, when, guard) in enumerate(plan):
     tally[owner] += 1
     waits.append(getattr(trial, "held", 0))
     label = when if how == "step" else f"{how} at {when:.3f} s"
-    print(f"{'FAIL' if wrong else 'gone' if trial.gone else 'ok  '} {i + 1:3} {label:28} {'' if guard else 'no guard':9} -> {owner}, longest wait {waits[-1]} ms, new connections {trial.new} ms{'' if trial.hit else ', the kill hit nothing'}{', sockets mended' if trial.mended else ''}", flush=True)
+    print(f"{'FAIL' if wrong else 'gone' if trial.gone else 'LOST' if trial.lost else 'ok  '} {i + 1:3} {label:28} {'' if guard else 'no guard':9} -> {owner}, longest wait {waits[-1]} ms, new connections {trial.new} ms{'' if trial.hit else ', the kill hit nothing'}{', sockets mended' if trial.mended else ''}", flush=True)
     hits["missed" if not trial.hit else "mended" if trial.mended else "hit"] += 1
     for w in wrong:
         print("       ", w)
     if wrong:
         failed += 1
         print("        " + open("/tmp/chaos.log").read().replace("\n", "\n        "))
+    if trial.lost:
+        died += 1
+        print("         kill -9 hit CRIU in the moment when it enters the program, which ended the program. Docker has started it again")
     if trial.gone:
-        lost += 1
+        lost_machines += 1
         print("         its machine was ended after the move: the memory is gone, the original kept silent, and the machine started again brings it back from its files")
-    if owner != "original" or wrong or i + 1 == len(plan):
-        last = {"answered": 0, "wrong": []} if trial.gone else world.end()
+    if owner != "original" or wrong or trial.lost or i + 1 == len(plan):
+        last = {"answered": 0, "wrong": []} if trial.gone or trial.lost else world.end()
         requests += last["answered"]
         if new := [w for w in last["wrong"] if w not in wrong]:
             failed += 1
@@ -226,5 +254,5 @@ for i, (how, when, guard) in enumerate(plan):
             drop(a, s.get("MachineID") if owner == "moved" else None)
         if i + 1 < len(plan):
             world = World(workers=a.workers)
-print(json.dumps({"kills": sum(tally.values()), "failed": failed, "gone_with_their_machine": lost, "ended": dict(tally), "landed": dict(hits), "requests_answered": requests, "longest_wait_ms": max(waits, default=0), "seed": a.seed, "seconds": round(time.time() - began)}))
+print(json.dumps({"kills": sum(tally.values()), "failed": failed, "gone_with_their_machine": lost_machines, "died_with_a_killed_criu": died, "ended": dict(tally), "landed": dict(hits), "requests_answered": requests, "longest_wait_ms": max(waits, default=0), "seed": a.seed, "seconds": round(time.time() - began)}))
 sys.exit(1 if failed else 0)

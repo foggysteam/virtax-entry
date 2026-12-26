@@ -33,6 +33,16 @@ def drop(options, machine):
         time.sleep(2)  # virtax gives the memory back a moment later, and a small host has no room for the next machine before
 
 
+def patient(kernel=None, seconds=15):
+    """Asks as a new client until somebody answers, on another kernel than this one if one is named. Returns the answer, or why not."""
+    for _ in range(seconds * 5):
+        answer = sh(f"ip netns exec outside python3 {here}/ask.py 192.0.2.1", check=False)
+        if len(answer.split()) == 6 and answer.split()[4] != kernel:
+            return answer
+        time.sleep(0.2)
+    return f"nobody: {answer}"
+
+
 class World:
     """One container, and clients outside this host that reach it through its published port."""
 

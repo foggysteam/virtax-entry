@@ -31,7 +31,8 @@ type inspected struct {
 	Name  string
 	State struct {
 		Running, Paused, Restarting bool
-		Pid                         int
+		Pid, ExitCode               int
+		Error                       string
 	}
 	Config struct {
 		Tty          bool

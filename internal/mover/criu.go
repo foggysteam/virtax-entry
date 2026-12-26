@@ -69,7 +69,13 @@ func (m *move) dump(ctx context.Context, round int, last bool) (ckpt.Dumped, err
 			args = append(args, "--external", fmt.Sprintf("mnt[%s]:/dev/null", path))
 		}
 	}
-	cmd := exec.CommandContext(ctx, m.CRIU, args...)
+	// A CRIU that is killed can take the program down with it: its own code may be running in there. So nothing here kills it,
+	// and it does not hear a signal that is meant for everybody. When the connection is cut it ends by itself, and puts all back.
+	cmd := exec.CommandContext(ctx, "/bin/sh", append([]string{"-c", `trap "" HUP INT TERM; exec "$0" "$@"`, m.CRIU}, args...)...)
+	cmd.Cancel = func() error {
+		unix.Shutdown(int(socket.Fd()), unix.SHUT_RDWR)
+		return nil
+	}
 	cmd.ExtraFiles = []*os.File{socket}
 	// CRIU has helpers, and one that lost its CRIU can stay for ever. So nothing here waits for a pipe that such a helper
 	// holds, and all of them end when CRIU does.
@@ -95,6 +101,28 @@ func (m *move) dump(ctx context.Context, round int, last bool) (ckpt.Dumped, err
 		return ckpt.Dumped{}, err
 	}
 	return ckpt.Stats(dir)
+}
+
+// cut ends a CRIU that has lost its mover, in the way that dump does.
+func cut(pid int) {
+	if name, _ := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid)); !strings.HasPrefix(string(name), "criu") {
+		return
+	}
+	process, err := unix.PidfdOpen(pid, 0)
+	if err != nil {
+		return
+	}
+	defer unix.Close(process)
+	fd, err := unix.PidfdGetfd(process, 3, 0)
+	if err != nil {
+		return
+	}
+	defer unix.Close(fd)
+	if peer, err := unix.Getpeername(fd); err == nil {
+		if to, ok := peer.(*unix.SockaddrInet4); ok && to.Port == wire.Port {
+			unix.Shutdown(fd, unix.SHUT_RDWR)
+		}
+	}
 }
 
 func logged(path string) string {
