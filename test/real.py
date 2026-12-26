@@ -16,6 +16,7 @@ APPS = {
     "postgres": ("postgres:18-alpine", 5432, "-e POSTGRES_HOST_AUTH_METHOD=trust -v real-pg:/var/lib/postgresql", "", "pg_isready -h 127.0.0.1 -q"),
     "redis": ("redis:8-alpine", 6379, "-v real-redis:/data", "redis-server --appendonly yes", "redis-cli ping"),
     "chat": ("node:24-alpine", 8080, f"-v {here}/apps/chat.js:/chat.js:ro", "node /chat.js", "wget -qO- http://127.0.0.1:8080"),
+    "echo": ("python:3.13-alpine", "5300/udp", f"-v {here}/apps/echo.py:/echo.py:ro", "python -u /echo.py", "grep -q :14B4 /proc/net/udp"),
 }
 
 failed = 0
@@ -25,7 +26,7 @@ for name, (image, port, options, command, ready) in APPS.items():
     for _ in range(a.times):
         outside()
         sh(f"docker rm -fv {name}; docker volume rm real-pg real-redis", check=False)
-        sh(f"docker run -d --name {name} -p {port}:{port} {options} {image} {command}")
+        sh(f"docker run -d --name {name} -p {str(port).partition('/')[0]}:{port} {options} {image} {command}")
         for _ in range(150):
             if subprocess.run(f"docker exec {name} {ready}", shell=True, capture_output=True).returncode == 0:
                 break

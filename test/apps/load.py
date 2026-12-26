@@ -1,6 +1,6 @@
 # Load on real programs, each through its own protocol and without a client library, so that nothing reconnects behind the
 # test's back. Every connection is opened once. Starts on its own, reads "mark" and "end" like test/clients.py, and judges.
-#   load.py postgres|redis|chat HOST
+#   load.py postgres|redis|chat|echo HOST
 import base64, json, os, random, socket, struct, sys, threading, time
 
 kind, host = sys.argv[1], sys.argv[2]
@@ -289,7 +289,43 @@ def chat():
     final.append(check)
 
 
-{"postgres": postgres, "redis": redis, "chat": chat}[kind]()
+def echo():
+    # UDP may lose datagrams, and nothing here sends one again. So a single one that is lost or doubled is seen.
+    asked, answers, secrets = {}, {}, set()
+
+    def talk(number):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect((host, 5300))
+        thread(f"listener {number}", listen, s)
+        n = 0
+        while not stop:
+            n += 1
+            asked[f"{number}:{n}"] = time.monotonic()
+            s.send(f"{number}:{n}".encode())
+            time.sleep(0.02)
+
+    def listen(s):
+        while True:
+            what, n, secret = s.recv(1000).decode().split()
+            secrets.add(secret)
+            answers.setdefault(what, []).append(int(n))
+            did("datagrams there and back", time.monotonic() - asked[what])
+
+    for i in range(4):
+        thread(f"asker {i}", talk, i)
+
+    def check():
+        time.sleep(1)
+        if lost := [what for what in asked if what not in answers]:
+            bad(f"{len(lost)} of {len(asked)} datagrams were not answered, such as {lost[:5]}")
+        if twice := [what for what, all in answers.items() if len(all) > 1]:
+            bad(f"{len(twice)} datagrams were answered twice, such as {twice[:5]}")
+        if len(secrets) != 1:
+            bad(f"{len(secrets)} programs answered")
+    final.append(check)
+
+
+{"postgres": postgres, "redis": redis, "chat": chat, "echo": echo}[kind]()
 for word in sys.stdin:
     if word.strip() == "mark":
         with lock:
