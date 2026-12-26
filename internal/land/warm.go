@@ -57,16 +57,17 @@ func (w *warmth) spend(bytes int64) bool {
 	return any
 }
 
-// feed frees the warmed memory while a restore uses it up, until stop is called: there is always a little, and never much.
-// Every two seconds the host takes back whatever is free, and the restore stands still meanwhile. If all of it were free, and
-// the host looked just then, the restore would also have to fetch everything again and take three times as long.
+// feed frees the warmed memory while a restore uses it up, until stop is called. There is always a little more free than there
+// was at the start. Not less, because what was free then is with the host already, and would have to be fetched. And not much
+// more: every two seconds the host takes back whatever is free, and the container stands still meanwhile. If all of it were
+// free, and the host looked just then, the restore would have to fetch everything again and take three times as long.
 func (w *warmth) feed(free func() int64) (stop func()) {
-	const enough = 64 << 20
-	end, ended := make(chan struct{}), make(chan struct{})
+	const more = 24 << 20
+	start, end, ended := free(), make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(ended)
 		for {
-			if short := enough - free(); short > 0 && w.spend(short) {
+			if short := start + more - free(); short > 0 && w.spend(short) {
 				continue
 			}
 			select {
