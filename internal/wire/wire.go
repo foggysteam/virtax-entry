@@ -141,6 +141,7 @@ type Restored struct {
 	Changed   []string // what had to be left behind for this kernel
 	FitMS     int64
 	RestoreMS int64
+	DiskMS    int64 // how much longer its files took to reach the disk
 }
 
 // Which names the move that a release or a drop is about.

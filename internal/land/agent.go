@@ -412,6 +412,7 @@ func (a *agent) restore(ctx context.Context, args wire.Restore) (*wire.Restored,
 	if err := <-synced; err != nil {
 		return nil, err
 	}
+	r.DiskMS = time.Since(began).Milliseconds() - r.RestoreMS
 	pids, err := processes(a.state.Cgroup)
 	if err != nil {
 		return nil, err

@@ -48,6 +48,13 @@ type Result struct {
 	FilesBytes []int64 `json:"files_bytes"` // each pass, the last one while the container stood still
 	Steps      []Step  `json:"steps"`
 	Retries    int     `json:"retries,omitempty"`
+	// What the step "restore" waited for. The disk is waited for after the processes, and the journal beside both.
+	Restore struct {
+		FitMS       int64 `json:"fit_ms"`
+		ProcessesMS int64 `json:"processes_ms"`
+		DiskMS      int64 `json:"disk_ms"`
+		JournalMS   int64 `json:"journal_ms"`
+	} `json:"restore"`
 }
 
 type Round struct {
@@ -284,7 +291,7 @@ func (m *move) run(ctx context.Context) error {
 	err = m.step("restore", func() error {
 		// If this host restarts in the middle of the commit, the original is gone and the copy is all there is. The disk has
 		// to say so before, and can be told now: until the commit, the gate or the machine still says that it has not moved.
-		written := make(chan error, 1)
+		written, began := make(chan error, 1), time.Now()
 		next := *m.j
 		next.Step = "commit"
 		go func() {
@@ -292,7 +299,9 @@ func (m *move) run(ctx context.Context) error {
 				written <- nil
 				return
 			}
-			written <- next.write()
+			err := next.write()
+			m.r.Restore.JournalMS = time.Since(began).Milliseconds()
+			written <- err
 		}()
 		unread, err := c.unread() // as late as possible: answers to what the program asked still come in
 		if err != nil {
@@ -304,6 +313,7 @@ func (m *move) run(ctx context.Context) error {
 		return err
 	}
 	m.r.Processes = back.Processes
+	m.r.Restore.FitMS, m.r.Restore.ProcessesMS, m.r.Restore.DiskMS = back.FitMS, back.RestoreMS, back.DiskMS
 	for _, change := range back.Changed {
 		say("  %s", change)
 	}
