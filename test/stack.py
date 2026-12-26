@@ -74,6 +74,11 @@ def back(old, what, limit=60):
         now = get("kept")
         if now and now["life"] != old:
             took = time.monotonic() - began
+            look()
+            for _ in range(70):  # a visitor whose web lost its power in the middle of an answer first waits its 5 seconds
+                time.sleep(0.1)
+                if look()["answers"]:
+                    break
             seen = visits(1.5)
             good = now["kept"] == notes and seen["answers"] > 20 and not seen["errors"] and now["kernel"] == there
             check(good, f"{what}: back after {took:.1f} s with its files, {seen['answers']} answers by name in 1.5 s {'' if good else (now, notes, seen)}")
@@ -104,7 +109,7 @@ result = json.loads(r.stdout)
 seen, now = visits(), get("keep/after")
 notes.append("after")
 there = now["kernel"]
-check(now["life"] == first["life"] and there != os.uname().release, f"web moved and is still the same process: held {result.get('held_ms')} ms")
+check(now["life"] == first["life"] and there != os.uname().release, f"web moved and is still the same process: held {result['held_ms']:.0f} ms: {', '.join(f"{s['name']} {s['ms']:.0f}" for s in result['steps'])}")
 check(not seen["errors"] and not seen["backwards"], f"its visitor was answered {seen['answers']} times during the move, longest wait {seen['longest_ms']} ms, {seen['errors'][:3]}")
 seen = visits(1.5)
 check(seen["answers"] > 20 and not seen["errors"], f"after it: {seen['answers']} answers in 1.5 s, web finds the store and the visitor finds web {seen['errors'][:3]}")
