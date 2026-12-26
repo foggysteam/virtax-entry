@@ -57,7 +57,7 @@ func (w *warmth) spend(bytes int64) bool {
 // takes its time. The host takes back everything that was freed in the last two seconds at once, and while it does the
 // container waits, which can be longer than it waited for the whole move.
 func (w *warmth) giveBack() {
-	const each = 250 * time.Millisecond
+	const each = 500 * time.Millisecond
 	pause := func() {
 		if meminfo("MemAvailable") > meminfo("MemTotal")/8 { // or else somebody needs it now
 			time.Sleep(each)
