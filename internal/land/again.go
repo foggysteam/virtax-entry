@@ -55,6 +55,9 @@ func (a *agent) startAgain(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if err := asks(ctx, s.Prepare, "3", "1000"); err != nil {
+		return err
+	}
 	if err := a.answerNames(); err != nil {
 		return err
 	}

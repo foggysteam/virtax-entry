@@ -11,30 +11,36 @@ p.add_argument("flags", nargs="*")
 a = p.parse_args()
 virtax, wrong = "--to" not in a.flags, []
 
-# In a container of the same stack: asks web by name, a new connection each time, and prints what it saw when told to.
+# In a container of the same stack: asks web by name, one visitor on a new connection each time and one on a connection that it
+# keeps, and prints what they saw when told to. The longest wait counts a visit that still waits.
 VISITOR = r'''
 import http.client, json, sys, threading, time
-seen, lock = {"answers": 0, "errors": [], "longest_ms": 0, "last": 0, "backwards": 0}, threading.Lock()
-def visit():
+seen, lock, since = {"answers": 0, "errors": [], "longest_ms": 0, "backwards": 0}, threading.Lock(), {}
+def visit(keeps):
+    c, last = None, 0
     while True:
-        began = time.monotonic()
+        began = since[keeps] = time.monotonic()
         try:
-            c = http.client.HTTPConnection("web", 80, timeout=5)
+            c = keeps and c or http.client.HTTPConnection("web", 80, timeout=5)
             c.request("GET", "/count")
             n = json.loads(c.getresponse().read())["count"]
             with lock:
                 seen["answers"] += 1
-                seen["backwards"] += n <= seen["last"]
-                seen["last"] = n
+                seen["backwards"] += n <= last
+                last = n
         except Exception as e:
+            c = None
             with lock:
                 seen["errors"].append(f"{type(e).__name__}: {e}"[:80])
             time.sleep(0.05)
-        seen["longest_ms"] = max(seen["longest_ms"], round((time.monotonic() - began) * 1000))
-threading.Thread(target=visit, daemon=True).start()
+        with lock:
+            seen["longest_ms"] = max(seen["longest_ms"], round((time.monotonic() - began) * 1000))
+for keeps in (False, True):
+    threading.Thread(target=visit, args=(keeps,), daemon=True).start()
 for line in sys.stdin:
     with lock:
-        print(json.dumps(seen), flush=True)
+        waits = max(time.monotonic() - t for t in since.values())
+        print(json.dumps(seen | {"longest_ms": max(seen["longest_ms"], round(waits * 1000))}), flush=True)
         seen.update(answers=0, errors=[], longest_ms=0)
 '''
 
@@ -106,12 +112,14 @@ r = subprocess.run([a.transplant, "move", "web", "--json", *a.flags], capture_ou
 if r.returncode:
     raise SystemExit(r.stderr)
 result = json.loads(r.stdout)
+time.sleep(1.5)
 seen, now = visits(), get("keep/after")
 notes.append("after")
 there = now["kernel"]
 steps = ", ".join("%s %d" % (s["name"], s["ms"]) for s in result["steps"])
 check(now["life"] == first["life"] and there != os.uname().release, f"web moved and is still the same process: held {result['held_ms']:.0f} ms: {steps}")
-check(not seen["errors"] and not seen["backwards"], f"its visitor was answered {seen['answers']} times during the move, longest wait {seen['longest_ms']} ms, {seen['errors'][:3]}")
+check(not seen["errors"] and not seen["backwards"] and seen["longest_ms"] < result["held_ms"] + 500,
+      f"its visitors were answered {seen['answers']} times during the move and just after, longest wait {seen['longest_ms']} ms, {seen['errors'][:3]}")
 seen = visits(1.5)
 check(seen["answers"] > 20 and not seen["errors"], f"after it: {seen['answers']} answers in 1.5 s, web finds the store and the visitor finds web {seen['errors'][:3]}")
 found = {n: get(f"find/{n}").get("found") for n in ("store", "STORE", "web", "nobody.invalid", "example.com")}

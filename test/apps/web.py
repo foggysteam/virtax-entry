@@ -19,6 +19,9 @@ def find(name):
 
 
 class Web(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"  # so that a connection can be kept
+    disable_nagle_algorithm = True
+
     def do_GET(self):
         what, _, arg = self.path[1:].partition("/")
         if what == "end":

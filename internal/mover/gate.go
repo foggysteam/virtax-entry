@@ -2,6 +2,7 @@ package mover
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -115,7 +116,7 @@ func (c *container) holdNew(ctx context.Context) error {
 		for _, chain := range []string{"new", "new_here"} {
 			script += fmt.Sprintf("add rule inet %s %s ip daddr %s tcp flags & (syn | ack) == syn meta mark set %d\n", c.table(), chain, l.ip(), l.VNI)
 		}
-		// Containers on the same bridge do not pass through this host's routes. Theirs is dropped, and sent again by TCP.
+		// What still gets past that is dropped, and sent again by TCP.
 		script += fmt.Sprintf(`add chain netdev %[1]s old_new_%[2]d { type filter hook egress device "%[3]s" priority -1; }
 add rule netdev %[1]s old_new_%[2]d tcp flags & (syn | ack) == syn drop
 `, c.table(), i, l.Veth)
@@ -123,6 +124,7 @@ add rule netdev %[1]s old_new_%[2]d tcp flags & (syn | ack) == syn drop
 	if _, err := run.In(ctx, links.String(), "ip", "-batch", "-"); err != nil {
 		return err
 	}
+	c.takeUp(ctx, "tcp flags & (syn | ack) == syn") // before anything is dropped
 	if err := nft(ctx, script); err != nil {
 		return err
 	}
@@ -132,13 +134,34 @@ add rule netdev %[1]s old_new_%[2]d tcp flags & (syn | ack) == syn drop
 			break
 		}
 	}
-	return nil
+	// The gate is about to close. From now on nobody learns the container's hardware address anew: see closeGate.
+	script = ""
+	for i, l := range c.Links {
+		script += fmt.Sprintf("add chain netdev %[1]s old_quiet_%[2]d { type filter hook ingress device %[3]q priority -1; }\nadd rule netdev %[1]s old_quiet_%[2]d arp operation reply drop\n", c.table(), i, l.Veth)
+	}
+	return nft(ctx, script)
+}
+
+// takeUp makes packets of other containers on the same bridge wait with all others. They would go straight to the container's
+// device, be dropped there, and be sent again by TCP later and later. So the bridge hands them to this host as if they were
+// for it, and it sends them on by its routes. A kernel without nftables for bridges does without.
+func (c *container) takeUp(ctx context.Context, which string) {
+	script := fmt.Sprintf("add table bridge %[1]s\nadd chain bridge %[1]s neighbours { type filter hook prerouting priority -200; }\n", c.table())
+	for _, l := range c.Links {
+		bridge, err := net.InterfaceByName(l.Bridge)
+		if err != nil {
+			return
+		}
+		script += fmt.Sprintf("add rule bridge %s neighbours meta ibrname %q ip daddr %s %s meta pkttype set host ether daddr set %s\n", c.table(), l.Bridge, l.ip(), which, bridge.HardwareAddr)
+	}
+	nft(ctx, script)
 }
 
 // letNewIn sends the new connections that waited to the container's hardware address, wherever that is by now. None may
 // have waited, and it may be repeated.
 func (c *container) letNewIn(ctx context.Context) {
-	run.In(ctx, fmt.Sprintf("flush chain inet %[1]s new\nflush chain inet %[1]s new_here\n", c.table()), "nft", "-f", "-")
+	nft(ctx, fmt.Sprintf("flush chain inet %[1]s new\nflush chain inet %[1]s new_here\n", c.table()))
+	nft(ctx, fmt.Sprintf("flush chain bridge %s neighbours\n", c.table()))
 	for _, l := range c.Links {
 		run.Out(ctx, "ip", "neigh", "replace", l.waitingRoom(), "lladdr", l.MAC, "dev", l.Bridge, "nud", "reachable")
 		run.Out(ctx, "ip", "rule", "del", "priority", "100", "fwmark", fmt.Sprint(l.VNI), "lookup", fmt.Sprint(l.VNI))
@@ -150,18 +173,24 @@ func (c *container) letNewIn(ctx context.Context) {
 func solicit(bridge string) string { return "/proc/sys/net/ipv4/neigh/" + bridge + "/mcast_solicit" }
 
 // closeGate silences the container. What arrives for it from now on waits in this host's queue for its hardware address,
-// instead of being lost, for as long as the kernel keeps asking for that address.
+// instead of being lost, for as long as the kernel keeps asking for that address. So this host forgets the address first.
 func (c *container) closeGate(ctx context.Context) error {
+	taken := make(chan struct{})
+	go func() {
+		c.takeUp(ctx, "")
+		close(taken)
+	}()
+	c.settle(15 * time.Millisecond)
+	<-taken
 	script, links := "", strings.Builder{}
 	for i, l := range c.Links {
 		script += c.drop("old", l.Veth, i)
 		fmt.Fprintf(&links, "neigh flush to %s dev %s\n", l.ip(), l.Bridge)
 	}
-	if err := nft(ctx, script+fmt.Sprintf("delete chain netdev %[1]s original\nadd chain netdev %[1]s nobody\n", c.table())); err != nil {
+	if _, err := run.In(ctx, links.String(), "ip", "-batch", "-"); err != nil {
 		return err
 	}
-	_, err := run.In(ctx, links.String(), "ip", "-batch", "-")
-	return err
+	return nft(ctx, script+fmt.Sprintf("delete chain netdev %[1]s original\nadd chain netdev %[1]s nobody\n", c.table()))
 }
 
 // commit is the point of no return.
@@ -266,7 +295,8 @@ func (c *container) endOriginal(ctx context.Context) {
 
 func (c *container) stopWaiting() error {
 	for _, l := range c.Links {
-		if err := os.WriteFile(solicit(l.Bridge), []byte("3"), 0); err != nil {
+		// The whole network may be gone by now, for example after docker compose down.
+		if err := os.WriteFile(solicit(l.Bridge), []byte("3"), 0); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	}
@@ -280,7 +310,6 @@ func (c *container) reopen(ctx context.Context) error {
 		run.Out(ctx, "ip", "link", "del", l.Tunnel)
 		run.Out(ctx, "ip", "route", "del", l.ip()+"/32", "dev", l.Bridge)
 	}
-	run.Out(ctx, "nft", "delete", "table", "bridge", c.table())
 	if err := nft(ctx, c.noTables()); err != nil {
 		return err
 	}
@@ -289,5 +318,6 @@ func (c *container) reopen(ctx context.Context) error {
 		run.Out(ctx, "ip", "neigh", "replace", l.ip(), "lladdr", l.MAC, "dev", l.Bridge, "nud", "reachable")
 	}
 	c.letNewIn(ctx)
+	run.Out(ctx, "nft", "delete", "table", "bridge", c.table())
 	return c.stopWaiting()
 }

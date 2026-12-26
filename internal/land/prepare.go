@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -191,13 +192,25 @@ func network(ctx context.Context, p wire.Prepare, sysctls map[string]string) err
 			return err
 		}
 	}
-	for _, n := range p.Nets {
-		if _, err := run.In(ctx, "3600", "ip", "netns", "exec", netns, "tee", "/proc/sys/net/ipv4/neigh/"+n.Name+"/mcast_solicit"); err != nil {
-			return err
-		}
+	// Other containers on its networks are asked for their addresses while the gate is still closed. The kernel would ask again
+	// only a second later, so it asks more often until the copy has been released.
+	if err := asks(ctx, p, "3600", "20"); err != nil {
+		return err
 	}
 	if _, err := run.In(ctx, "link set lo up\n"+addresses(p), "ip", "-n", netns, "-batch", "-"); err != nil {
 		return err
+	}
+	return nil
+}
+
+// asks says how often, and at what interval in ms, the container's network asks for a hardware address.
+func asks(ctx context.Context, p wire.Prepare, times, interval string) error {
+	for _, n := range p.Nets {
+		for name, value := range map[string]string{"mcast_solicit": times, "retrans_time_ms": interval} {
+			if _, err := run.In(ctx, value, "ip", "netns", "exec", netns, "tee", "/proc/sys/net/ipv4/neigh/"+n.Name+"/"+name); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -245,6 +258,11 @@ func (a *agent) release(ctx context.Context, args wire.Which) error {
 		return err
 	}
 	if !a.state.Released { // the mover asks again when it is not sure
+		nets := a.state.Prepare
+		go func() {
+			time.Sleep(time.Second)
+			asks(context.Background(), nets, "3", "1000") // as it is everywhere
+		}()
 		go func() {
 			// What the restore did not need after all is taken again, before the host fetches it all at once.
 			a.warmth.gather(128<<20, meminfo("MemTotal")/16)

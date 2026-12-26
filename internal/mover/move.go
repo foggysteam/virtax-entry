@@ -264,10 +264,7 @@ func (m *move) run(ctx context.Context) error {
 	// The gate closes after the container has stopped, not before. What it had already written still gets out and is
 	// acknowledged. Lost here, it would be sent again only a full second after the restore: a restored connection does not
 	// know yet how fast the other side answers.
-	if err = m.step("close", func() error {
-		c.settle(15 * time.Millisecond)
-		return c.closeGate(limited)
-	}); err != nil {
+	if err = m.step("close", func() error { return c.closeGate(limited) }); err != nil {
 		return err
 	}
 	if err = m.step("copy", func() error { return m.copyLast(limited, last) }); err != nil {
