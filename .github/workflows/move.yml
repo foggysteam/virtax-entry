@@ -8,6 +8,12 @@ on:
 permissions:
   contents: read
 jobs:
+  unit:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - run: test -z "$(gofmt -l .)" && go vet ./... && sudo env PATH="$PATH" GOCACHE="$(go env GOCACHE)" GOMODCACHE="$(go env GOMODCACHE)" go test ./...
   move:
     runs-on: ubuntu-26.04
     timeout-minutes: 25
@@ -16,10 +22,10 @@ jobs:
       - name: virtax, transplant, patched CRIU and room on the disk, side by side
         run: |
           df -h / | tail -1; lscpu | grep '^Model name'; nproc; free -h | sed -n 2p; uname -r
+          for d in /usr/local/lib/android /usr/share/dotnet /usr/share/swift /opt/hostedtoolcache/CodeQL /usr/local/.ghcup /opt/microsoft /opt/google; do sudo rm -rf $d & done
           mkdir -p out
-          (go vet ./... && go build -trimpath -ldflags='-s -w' -o out/transplant . && sudo "$(command -v go)" test ./...; echo "transplant: $?"
-           for d in /usr/local/lib/android /usr/share/dotnet /usr/share/swift /opt/hostedtoolcache/CodeQL /usr/local/.ghcup /opt/microsoft /opt/google; do sudo rm -rf $d & done; wait) &
-          (docker build -q -o out criu > criu.log 2>&1 || tail -20 criu.log; docker pull -q python:3.13-alpine; ls -l out) &
+          (CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o out/transplant .; docker build -q -o out criu > criu.log 2>&1 || tail -20 criu.log; ls -l out) &
+          (for i in python:3.13-alpine postgres:18-alpine redis:8-alpine node:24-alpine; do docker pull -q $i; done) &
           sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends openssh-server jq criu nftables >/dev/null
           WAIT=120 bash test/virtax-up.sh; wait; df -h / | tail -1
       - name: run
