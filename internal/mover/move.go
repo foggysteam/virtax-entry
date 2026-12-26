@@ -27,6 +27,7 @@ type Options struct {
 	Memory     int64 // bytes, 0: by what the container uses
 	CRIU       string
 	HeldAtMost time.Duration
+	CopyShared bool // take along files that another running container uses too
 	NoPrecopy  bool
 	Rehearse   bool
 	Say        func(format string, args ...any)
@@ -94,7 +95,7 @@ func die(name, when string) {
 
 // Move moves a container. Unless it returns that the move went through, the original runs on as if nothing had happened.
 func Move(ctx context.Context, o Options) (*Result, error) {
-	c, err := examine(ctx, o.Container)
+	c, err := examine(ctx, o.Container, o.CopyShared)
 	if err != nil {
 		return nil, err
 	}

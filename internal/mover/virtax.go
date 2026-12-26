@@ -247,10 +247,10 @@ func diskUsed(path string) (total int64) {
 	return total
 }
 
-// started waits until the machine runs, and learns its address. vx can wait too, but it does not stop when the machine has
-// ended before it ever ran.
+// started waits until the machine runs, and learns its address. vx can wait too, but for ever: a machine that was stopped
+// before it ever ran looks like one that has not started yet.
 func (x *machine) started(ctx context.Context) error {
-	for end := time.Now().Add(time.Minute); ; time.Sleep(50 * time.Millisecond) {
+	for end := time.Now().Add(20 * time.Second); ; time.Sleep(50 * time.Millisecond) {
 		var raw json.RawMessage
 		if err := vx(ctx, &raw, "machine", "get", x.ID); err != nil {
 			return err
@@ -262,8 +262,8 @@ func (x *machine) started(ctx context.Context) error {
 		if x.Address = addressIn(raw); now.Phase == "running" && x.Address != "" {
 			return nil
 		}
-		if now.Phase == "stopped" || now.Phase == "failed" || time.Now().After(end) {
-			return fmt.Errorf("machine %s does not start: it is %s", x.ID, now.Phase)
+		if time.Now().After(end) {
+			return fmt.Errorf("machine %s did not start within 20 s: it is %s", x.ID, now.Phase)
 		}
 	}
 }

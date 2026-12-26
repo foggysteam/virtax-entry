@@ -38,6 +38,7 @@ type inspected struct {
 		StopSignal   string
 		ExposedPorts map[string]struct{}
 	}
+	Mounts          []mount
 	ResolvConfPath  string
 	NetworkSettings struct {
 		Networks map[string]struct {
@@ -52,6 +53,11 @@ type inspected struct {
 		RestartPolicy                                      restartPolicy
 		PortBindings                                       map[string][]struct{ HostIp string }
 	}
+}
+
+type mount struct {
+	Source, Destination string
+	RW                  bool
 }
 
 var errNotThere = errors.New("the Docker engine")

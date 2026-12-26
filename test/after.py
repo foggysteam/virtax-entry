@@ -44,6 +44,12 @@ if virtax:
     check(r.returncode == 0 and "running" in json.dumps(phase), f"a rehearsal under a name that is taken leaves the other machine alone {r.stderr[-300:] if r.returncode else ''}")
     drop(a, theirs)
 
+sh("docker volume create both; docker rm -f one two", check=False)
+sh("for n in one two; do docker run -d --name $n -v both:/both python:3.13-alpine sleep 9999; done")
+r = run("move", "one", "--rehearse", *a.flags)
+check(r.returncode == 1 and "shares /both with the container two" in r.stderr, f"a volume in use by two containers is not taken apart: {r.stderr.strip()}")
+sh("docker rm -f one two; docker volume rm both")
+
 r = run("move", "ledger", "--json", *a.flags)
 if r.returncode:
     raise SystemExit(r.stderr)

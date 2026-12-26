@@ -66,7 +66,7 @@ type spec struct {
 }
 
 // examine reads all there is to know about a running container, and refuses what a move would break.
-func examine(ctx context.Context, name string) (*container, error) {
+func examine(ctx context.Context, name string, copyShared bool) (*container, error) {
 	i, err := inspect(ctx, name)
 	if err != nil {
 		return nil, err
@@ -89,6 +89,11 @@ func examine(ctx context.Context, name string) (*container, error) {
 	} {
 		if no.is {
 			return nil, fmt.Errorf("%s cannot move: %s", name, no.why)
+		}
+	}
+	if !copyShared {
+		if err := sharesFiles(ctx, i); err != nil {
+			return nil, fmt.Errorf("%s: %w", name, err)
 		}
 	}
 	c := &container{ID: i.ID, Name: strings.TrimPrefix(i.Name, "/"), PID: i.State.Pid, Restart: h.RestartPolicy, OneTime: h.AutoRemove}
@@ -149,6 +154,29 @@ func tcpPort(name string) int {
 		return 0
 	}
 	return port
+}
+
+// sharesFiles finds a running container that sees the same files, when one of the two may change them. After the move each
+// would have a copy of its own, and neither would notice.
+func sharesFiles(ctx context.Context, i *inspected) error {
+	var others []struct {
+		ID     string `json:"Id"`
+		Names  []string
+		Mounts []mount
+	}
+	if err := engine(ctx, "GET", "/containers/json", nil, &others); err != nil {
+		return err
+	}
+	for _, o := range others {
+		for _, theirs := range o.Mounts {
+			for _, ours := range i.Mounts {
+				if o.ID != i.ID && ours.Source != "" && ours.Source == theirs.Source && (ours.RW || theirs.RW) {
+					return fmt.Errorf("it shares %s with the container %s, and after the move each would have its own copy. If that is right, say -copy-shared", ours.Destination, strings.TrimPrefix(strings.Join(o.Names, " "), "/"))
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // readNames notes the containers that this one finds by name. Docker offers that on the networks that users make, and says so
