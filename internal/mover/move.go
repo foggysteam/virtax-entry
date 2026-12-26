@@ -182,7 +182,7 @@ func (m *move) run(ctx context.Context) error {
 			return err
 		}
 		if len(host.Lacks) > 0 && !m.OtherCPU {
-			return fmt.Errorf("the machine's processor lacks what this one has: %s. Programs find out when they start, and one that uses it would crash there, perhaps much later. If it does not matter, say -other-cpu", strings.Join(host.Lacks, " "))
+			return fmt.Errorf("the machine's processor lacks what this one has: %s. Programs find out when they start, and one that uses it would crash there, perhaps much later. If it does not matter, say --other-cpu", strings.Join(host.Lacks, " "))
 		}
 		return nil
 	})
