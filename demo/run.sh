@@ -88,6 +88,7 @@ session "COMMIT; SELECT words FROM note;"
 check "and commits it: \"$REPLY\"" [ "$REPLY" = "written before the move" ]
 
 title "4. A fork: a second database with the same memory, while the first goes on"
+forked=$(date +%s)
 capture demo-live
 t=$(now); fork=$(start demo-fork)
 where="$(vx machine get "$fork" --json | jq -r '[.. | .address? | strings][0] | sub("/.*"; "")') 5432"
@@ -101,6 +102,7 @@ run ask $where "DROP TABLE pgbench_accounts, pgbench_history" 2>/dev/null
 check "all accounts are dropped in the fork, and the live database has its 500000" [ "$(ask $where "SELECT count(*) FROM pg_tables WHERE tablename = 'pgbench_accounts'") $(ask $here "SELECT count(*) FROM pgbench_accounts")" = "0 500000" ]
 gone "$fork"; fork=''
 
+asleep=$(date +%s)
 title "5. Sleep: the live database uses no processor and no memory for 3 seconds, with its connections open"
 shop
 t=$(now); run vx machine hibernate "$machine" --wait >/dev/null; down=$(since "$t"); sleep 3
@@ -118,7 +120,10 @@ check "the shop had $paid payments confirmed, and the database has exactly as ma
 check "the books balance" [ "$(ask $here "$sum")" = t ]
 docker cp -q transplant-demo-shop-1:/tmp - | tar -xC "$work"
 slowest() { cat "$work"/tmp/payments* | awk -v from="$1" -v to="$2" '$5 >= from && $5 < to && $3 > most { most = $3 } END { printf "%.2f s", most / 1e6 }'; }
-echo "      the slowest payment, from when it was due: $(slowest "$began" "$ended") while the database moved, $(slowest "$rehearsal" "$began") during the rehearsal"
+echo "      the slowest payment, from when it was due:"
+echo "        $(slowest "$rehearsal" "$began") during the rehearsal"
+echo "        $(slowest "$began" "$ended") while the database moved"
+echo "        $(slowest "$forked" "$asleep") while the fork ran beside it, on the same processors"
 echo "      the database stood still for $(jq '.held_ms / 1000 * 100 | round / 100' "$work/move.json") s"
 echo "      of that, in ms: $(jq -r '[.steps[] | select(.name | IN("pause", "close", "copy", "restore", "commit", "release")) | "\(.name) \(.ms | round)"] | join(", ")' "$work/move.json")"
 
