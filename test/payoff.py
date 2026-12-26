@@ -31,11 +31,13 @@ def timed(command):
 
 
 class Asker:
-    """One connection. Says how often this program was asked on it, how often in all, and which program it is."""
+    """One connection. Says how often this program was asked on it, how often in all, and which program it is. With probes,
+    it makes sure every second that the other side is there, as Docker's proxy does every 15 seconds."""
 
-    def __init__(self, address, outside=False):
+    def __init__(self, address, outside=False, probes=False):
         # From outside this host it is a process of its own, because the network namespace is another one.
-        code = ("import socket, sys\ns = socket.create_connection((sys.argv[1], 7000), 10); s.settimeout(10); f = s.makefile('r'); s.sendall(b'ask\\n'); print('open', flush=True)\n"
+        code = ("import socket, sys\ns = socket.create_connection((sys.argv[1], 7000), 10); s.settimeout(30); f = s.makefile('r'); s.sendall(b'ask\\n'); print('open', flush=True)\n"
+                f"for option in {[(1, 9, 1), (6, 4, 1), (6, 5, 1), (6, 6, 100)] if probes else []}: s.setsockopt(*option)\n"
                 "for line in sys.stdin:\n  try:\n    s.sendall(line.encode()); print(f.readline().strip() or 'closed', flush=True)\n  except OSError as e:\n    print('broken', e, flush=True)\n")
         self.p = subprocess.Popen([*(["ip", "netns", "exec", "outside"] if outside else []), "python3", "-u", "-c", code, address],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
@@ -77,7 +79,7 @@ INTERNET = 'for p in /proc/[0-9]*; do grep -qs "ledger[.]py" $p/cmdline && exec 
 world = World()
 before = Asker(OUTSIDE, outside=True)
 first = before.ask()
-quiet = Asker(OUTSIDE, outside=True)
+quiet = Asker(OUTSIDE, outside=True, probes=True)
 quiet.ask()
 r = subprocess.run([a.transplant, "move", "ledger", "--json"], capture_output=True, text=True)
 if r.returncode:
@@ -150,8 +152,10 @@ for _ in range(50):
 took = time.monotonic() - began
 check(got.get("secret") == first["secret"] and at_point is not None and got["total"] <= at_point + 5 < latest["total"],
       f"rolled back in {took:.1f} s: it had counted {latest.get('total')}, and through the same address it now says {got.get('total')} (the point: {at_point})")
+began = time.monotonic()
 now = quiet.ask(2)
-check(now.get("here") == 2 and now.get("secret") == first["secret"], f"a connection from before the move, not used since the point, goes on: {now}")
+took = time.monotonic() - began
+check(now.get("here") == 2 and now.get("secret") == first["secret"] and took < 2, f"a connection from before the move, not used since the point, goes on after {took:.1f} s: {now}")
 print("      one that was used since:", before.ask(4), "and one opened since:", late.ask(2), flush=True)
 state = json.loads(sh(f"{a.transplant} status"))
 check(state[0]["Owner"] == "moved" and not state[0].get("CopyError"), f"transplant status: {state[0]}")

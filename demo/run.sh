@@ -45,7 +45,7 @@ start() { # NAME [:ADDRESS]: a machine that goes on from the point
 }
 gone() { [ -z "$1" ] || { vx machine stop "$1" --force --wait; vx machine remove "$1" --disks all; } >/dev/null 2>&1; }
 clean() {
-  local code=$?; trap - EXIT; set +e; quiet
+  local code=$?; trap - EXIT; set +e; quiet; [ -z "${psql_PID:-}" ] || kill "$psql_PID" 2>/dev/null
   if [ -n "${KEEP:-}" ]; then
     printf '%s\n' "It goes on running. To end it:" "  vx machine stop $machine --force --wait; vx machine remove $machine --disks all; vx point remove ${points[*]}" \
       "  out/transplant forget $db; PGPASSWORD=x docker compose -f demo/compose.yaml down -v"
@@ -128,8 +128,8 @@ echo "db    all accounts together: $(ask $here "$total"), before it was $money"
 t=$(now); gone "$machine"; machine=$(start demo-back ":$address")
 until said=$(ask $here "$total" 2>/dev/null); do sleep 0.1; [ $(($(now) - t)) -lt 30000 ] || break; done
 check "rolled back in $(since "$t"): all accounts together: $said, at the same address and port" [ "$said" = "$money" ]
-session "SELECT format('server process %s', pg_backend_pid());"
-check "and the psql from before the move still talks to $REPLY" [ "$REPLY" = "${mine%, *}" ]
+t=$(now); session "SELECT format('server process %s', pg_backend_pid());"
+check "and the psql from before the move still talks to $REPLY, after $(since "$t")" [ "$REPLY" = "${mine%, *}" ]
 check "the shop can open again, and finds db by its name" eval '"${compose[@]}" run --rm --no-deps -T shop pgbench -n -c 8 -t 25 2>/dev/null | grep "processed: 200/200" >/dev/null'
 
 title "$([ $failed = 0 ] && echo "All as it should be" || echo "Something above is not as it should be")"

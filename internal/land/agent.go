@@ -76,7 +76,7 @@ func Agent() error {
 	if err != nil {
 		return err
 	}
-	go a.watchForFork()
+	go a.watch()
 	for {
 		conn, err := listener.Accept()
 		if err != nil {

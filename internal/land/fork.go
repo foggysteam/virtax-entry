@@ -15,17 +15,29 @@ import (
 	"transplant/internal/run"
 )
 
+// watch sees when the machine has come back from a point, as a fork or as itself.
+//
 // A fork wakes up in the middle of the original's life: same processes, same open connections, same tunnel. What it must
 // never do is answer the original's clients. Two walls stand in its way before this code runs at all: virtax drops what a
 // machine sends to a host that did not write to it first, and the old host takes tunnel packets from one machine only.
 // So this is not what keeps a fork quiet. It gives the fork a network of its own, so that it is of use.
-func (a *agent) watchForFork() {
+func (a *agent) watch() {
+	before := leap()
 	for range time.Tick(100 * time.Millisecond) {
 		a.mu.Lock()
+		now := leap()
+		by := now - before
+		before = now
 		if s := a.state; s != nil && s.Released && !s.Fork {
 			if own := ownAddress(); own != "" && own != s.Machine {
 				if err := a.becomeFork(context.Background(), own); err != nil {
 					fmt.Fprintln(os.Stderr, "transplant: this fork has no network:", err)
+				}
+			} else if by > 100*time.Millisecond && containerPID() > 0 {
+				if n, err := a.catchUp(by); err != nil {
+					fmt.Fprintln(os.Stderr, "transplant: connections may stand still for", by.Round(time.Second), "now:", err)
+				} else {
+					fmt.Fprintf(os.Stderr, "transplant: this machine was away for %v. The timestamps of %d connections are ahead by as much\n", by.Round(time.Millisecond), n)
 				}
 			}
 		}
