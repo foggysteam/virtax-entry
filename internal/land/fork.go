@@ -3,6 +3,7 @@ package land
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"transplant/internal/run"
+	"transplant/internal/wire"
 )
 
 // watch sees when the machine has come back from a point, as a fork or as itself.
@@ -22,26 +24,39 @@ import (
 // machine sends to a host that did not write to it first, and the old host takes tunnel packets from one machine only.
 // So this is not what keeps a fork quiet. It gives the fork a network of its own, so that it is of use.
 func (a *agent) watch() {
-	before := leap()
 	for range time.Tick(100 * time.Millisecond) {
 		a.mu.Lock()
-		now := leap()
-		by := now - before
-		before = now
-		if s := a.state; s != nil && s.Released && !s.Fork {
-			if own := ownAddress(); own != "" && own != s.Machine {
-				if err := a.becomeFork(context.Background(), own); err != nil {
-					fmt.Fprintln(os.Stderr, "transplant: this fork has no network:", err)
-				}
-			} else if by > 100*time.Millisecond && containerPID() > 0 {
-				if n, err := a.catchUp(by); err != nil {
-					fmt.Fprintln(os.Stderr, "transplant: connections may stand still for", by.Round(time.Second), "now:", err)
-				} else {
-					fmt.Fprintf(os.Stderr, "transplant: this machine was away for %v. The timestamps of %d connections are ahead by as much\n", by.Round(time.Millisecond), n)
-				}
+		a.lookAround()
+		a.mu.Unlock()
+	}
+}
+
+func (a *agent) lookAround() {
+	now := leap()
+	by := now - a.leapt
+	a.leapt = now
+	s, own := a.state, ownAddress()
+	if s == nil || !s.Released {
+		return
+	}
+	if s.Fork {
+		if own != "" && own != s.Machine { // a fork of a fork. Its network fits any address
+			if err := a.nowFork(own); err != nil {
+				fmt.Fprintln(os.Stderr, "transplant:", err)
 			}
 		}
-		a.mu.Unlock()
+		return
+	}
+	if own != "" && own != s.Machine {
+		if err := a.becomeFork(context.Background(), own); err != nil {
+			fmt.Fprintln(os.Stderr, "transplant: this fork has no network:", err)
+		}
+	} else if by > 100*time.Millisecond && containerPID() > 0 {
+		if n, err := a.catchUp(by); err != nil {
+			fmt.Fprintln(os.Stderr, "transplant: connections may stand still for", by.Round(time.Second), "now:", err)
+		} else {
+			fmt.Fprintf(os.Stderr, "transplant: this machine was away for %v. The timestamps of %d connections are ahead by as much\n", by.Round(time.Millisecond), n)
+		}
 	}
 }
 
@@ -66,6 +81,20 @@ func (a *agent) becomeFork(ctx context.Context, own string) error {
 		return err
 	}
 	return a.forkNetwork(ctx)
+}
+
+// startFork lets the copy go its own way from the start. The original does not end, and goes on where it is.
+func (a *agent) startFork(ctx context.Context, args wire.Which) error {
+	if a.state == nil || a.state.Move != args.Move || a.state.Released {
+		return errors.New("nothing to fork")
+	}
+	a.state.Released = true
+	if err := a.becomeFork(ctx, a.state.Machine); err != nil {
+		return err
+	}
+	a.settled(a.state.Prepare)
+	a.openPorts()
+	return nil
 }
 
 func (a *agent) nowFork(own string) error {

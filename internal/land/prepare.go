@@ -283,20 +283,24 @@ func (a *agent) release(ctx context.Context, args wire.Which) error {
 		return err
 	}
 	if first {
-		nets := a.state.Prepare
-		go func() {
-			time.Sleep(time.Second)
-			asks(context.Background(), nets, "3", "1000") // as it is everywhere
-			steadily(false)
-		}()
-		go func() {
-			// What the restore did not need after all is taken again, before the host fetches it all at once.
-			a.warmth.gather(128<<20, 32<<20, 0)
-			a.warmth.giveBack()
-		}()
+		a.settled(a.state.Prepare)
 	}
 	a.openPorts()
 	return nil
+}
+
+// settled ends what was only good for the move.
+func (a *agent) settled(p wire.Prepare) {
+	go func() {
+		time.Sleep(time.Second)
+		asks(context.Background(), p, "3", "1000") // as it is everywhere
+		steadily(false)
+	}()
+	go func() {
+		// What the restore did not need after all is taken again, before the host fetches it all at once.
+		a.warmth.gather(128<<20, 32<<20, 0)
+		a.warmth.giveBack()
+	}()
 }
 
 // speak tells the tunnels where their other end is, and the container's network the gateway's hardware address, for which its

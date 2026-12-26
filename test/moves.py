@@ -43,6 +43,33 @@ def patient(kernel=None, seconds=15):
     return f"nobody: {answer}"
 
 
+class Asker:
+    """One connection to test/ledger.py. Says how often that was asked on it, how often in all, and which program it is. With
+    probes, it makes sure every second that the other side is there, as Docker's proxy does every 15 seconds."""
+
+    def __init__(self, address="192.0.2.1", outside=False, probes=False):
+        # From outside this host it is a process of its own, because the network namespace is another one.
+        code = ("import socket, sys\nhost, _, port = sys.argv[1].partition(':'); s = socket.create_connection((host, int(port or 7000)), 10); s.settimeout(30); f = s.makefile('r'); s.sendall(b'ask\\n'); print('open', flush=True)\n"
+                f"for option in {[(1, 9, 1), (6, 4, 1), (6, 5, 1), (6, 6, 100)] if probes else []}: s.setsockopt(*option)\n"
+                "for line in sys.stdin:\n  try:\n    if line == 'hear\\n': s.settimeout(3)\n    else: s.sendall(line.encode())\n    print(f.readline().strip() or 'closed', flush=True)\n  except OSError as e:\n    print('broken', e, flush=True)\n")
+        self.p = subprocess.Popen([*(["ip", "netns", "exec", "outside"] if outside else []), "python3", "-u", "-c", code, address],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        self.open = self.p.stdout.readline().strip() == "open"
+
+    def ask(self, n=1):
+        try:
+            self.p.stdin.write(f"{n}\n")
+            self.p.stdin.flush()
+        except OSError:
+            return {"error": "not open"}
+        f = self.p.stdout.readline().split()
+        return {"here": int(f[1]), "total": int(f[2]), "secret": f[3], "kernel": f[4]} if len(f) == 6 else {"error": " ".join(f)}
+
+    def hear(self):
+        """What it hears within 3 seconds without having asked."""
+        return self.ask("hear")
+
+
 class World:
     """One container, and clients outside this host that reach it through its published port."""
 

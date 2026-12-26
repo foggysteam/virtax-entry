@@ -39,8 +39,9 @@ type container struct {
 	Trees    []wire.Tree
 	Sources  []string // where Trees are on this host
 	Links    []link
-	Ports    []int // published to the outside
-	Private  []int // exposed only, or published to this host alone
+	Ports    []int    // published to the outside
+	Private  []int    // exposed only, or published to this host alone
+	Opened   []opened // where this host's own ports lead to it
 	Masked   []string
 	Stdio    []string
 	Restart  restartPolicy
@@ -127,6 +128,14 @@ func examine(ctx context.Context, name string, copyShared bool) (*container, err
 			c.Ports = append(c.Ports, port)
 		} else if port > 0 {
 			c.Private = append(c.Private, port)
+		}
+	}
+	for port, bindings := range i.NetworkSettings.Ports {
+		number, protocol, _ := strings.Cut(port, "/")
+		for _, b := range bindings {
+			if ip := net.ParseIP(b.HostIp); ip == nil || ip.To4() != nil {
+				c.Opened = append(c.Opened, opened{Protocol: protocol, At: b.HostIp, HostPort: b.HostPort, Port: number})
+			}
 		}
 	}
 	slices.Sort(c.Ports)

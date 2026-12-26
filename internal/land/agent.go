@@ -23,6 +23,7 @@ import (
 	"transplant/internal/ckpt"
 	"transplant/internal/mirror"
 	"transplant/internal/run"
+	"transplant/internal/tcp"
 	"transplant/internal/wire"
 )
 
@@ -42,6 +43,7 @@ type agent struct {
 	ports map[int]net.Listener
 	names []io.Closer
 	left  *state // of a copy whose machine ended before it was released
+	leapt time.Duration
 	warmth
 }
 
@@ -76,6 +78,7 @@ func Agent() error {
 	if err != nil {
 		return err
 	}
+	a.leapt = leap()
 	go a.watch()
 	for {
 		conn, err := listener.Accept()
@@ -173,7 +176,7 @@ func (a *agent) do(conn *net.TCPConn, q wire.Request) (any, error) {
 	ready := func() error { return wire.Write(conn, wire.Reply{}) }
 	a.mu.Lock()
 	s := a.state
-	over := s != nil && s.Released && q.Op != "status" && q.Op != "release" && !(q.Op == "drop" && s.Keep && !s.Fork)
+	over := s != nil && s.Released && !slices.Contains([]string{"status", "release", "idle", "connections", "settle"}, q.Op) && !(q.Op == "drop" && s.Keep && !s.Fork)
 	a.mu.Unlock()
 	if over {
 		return nil, errors.New("the container lives here now, and this machine takes no more orders")
@@ -249,6 +252,14 @@ func (a *agent) do(conn *net.TCPConn, q wire.Request) (any, error) {
 			return nil, err
 		}
 		return nil, a.release(ctx, args)
+	case "fork":
+		args, err := decode[wire.Which](q.Args)
+		if err != nil {
+			return nil, err
+		}
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return nil, a.startFork(ctx, args)
 	case "drop":
 		args, err := decode[wire.Which](q.Args)
 		if err != nil {
@@ -257,6 +268,22 @@ func (a *agent) do(conn *net.TCPConn, q wire.Request) (any, error) {
 		return nil, a.drop(ctx, args)
 	case "status":
 		return a.status(ctx)
+	case "idle", "connections", "settle":
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if a.state == nil || containerPID() == 0 {
+			return nil, errors.New("no container runs here")
+		}
+		if q.Op == "idle" {
+			return a.idle(ctx)
+		} else if q.Op == "connections" {
+			return a.connections()
+		}
+		args, err := decode[[]tcp.Connection](q.Args)
+		if err != nil {
+			return nil, err
+		}
+		return a.settle(args)
 	}
 	return nil, fmt.Errorf("unknown request %q", q.Op)
 }

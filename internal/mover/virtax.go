@@ -11,7 +11,6 @@ import (
 	"io"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -40,6 +39,7 @@ type machine struct {
 	Agent   string // host:port where this host reaches its agent
 	Tunnel  string // host:port where the tunnels lead. Both ends use the same port
 	Host    string // this host's address, as the machine sees it
+	Range   string // of those public ports, if it needs some
 }
 
 func (x machine) client() wire.Client {
@@ -49,9 +49,9 @@ func (x machine) client() wire.Client {
 // near says that this host reaches the machine at its own address.
 func (x machine) near() bool { return strings.HasPrefix(x.Tunnel, x.Address+":") }
 
-// find learns how this host reaches the machine. A virtax worker has a route to it. Any other host goes through two public
+// reachable learns how this host reaches the machine. A virtax worker has a route to it. Any other host goes through two public
 // ports, for the agent and the tunnels, which let in nobody but this host. So a Docker host needs nothing of virtax but vx.
-func (m *move) find(ctx context.Context) error {
+func (m *move) reachable(ctx context.Context) error {
 	x := &m.j.Machine
 	x.Agent, x.Tunnel = fmt.Sprintf("%s:%d", x.Address, wire.Port), fmt.Sprintf("%s:%d", x.Address, wire.Tunnel)
 	self, device, err := pathTo(ctx, x.Address)
@@ -72,6 +72,7 @@ func (m *move) find(ctx context.Context) error {
 		if r.Use != "ports" || len(r.Blocks) == 0 || m.Range != "" && m.Range != r.Name {
 			continue
 		}
+		x.Range = r.Name
 		if x.Host = m.As; x.Host == "" {
 			outside, _, _ := strings.Cut(r.Blocks[0], "/")
 			if x.Host, _, err = pathTo(ctx, outside); err != nil {
@@ -93,19 +94,6 @@ func (m *move) find(ctx context.Context) error {
 		return vx(ctx, nil, "port", "route", tunnel.ID, "--to", fmt.Sprintf("%s:eth0:%d", x.ID, tunnel.Port))
 	}
 	return errors.New("this host is no virtax worker, so it can reach the machine only through public ports, and virtax has no range for them (vx range list)")
-}
-
-// closePorts gives back what find took.
-func (x machine) closePorts(ctx context.Context) error {
-	var all struct{ Ports []named }
-	if err := vx(ctx, &all, "port", "list", "--label", x.label()); err != nil {
-		return err
-	}
-	var errs []error
-	for _, p := range all.Ports {
-		errs = append(errs, vx(ctx, nil, "port", "release", p.ID))
-	}
-	return errors.Join(errs...)
 }
 
 func vx(ctx context.Context, into any, args ...string) error {
@@ -232,8 +220,12 @@ func (m *move) makeMachine(ctx context.Context) error {
 		memory = max(1<<30, m.c.Memory*2+m.c.Memory/16+768<<20)
 	}
 	const mib = 1 << 20
-	var disk, made named
-	if err := vx(ctx, &disk, "disk", "copy", landing, "--name", x.Name, "--label", x.label()); err != nil {
+	labels := []string{"--label", x.label(), "--label", of(m.c.ID)}
+	if m.Fork {
+		labels = append(labels, "--label", "transplant-fork="+x.Mark)
+	}
+	var disk named
+	if err := vx(ctx, &disk, append([]string{"disk", "copy", landing, "--name", x.Name}, labels...)...); err != nil {
 		return err
 	}
 	if err := vx(ctx, nil, "disk", "wait", disk.ID); err != nil {
@@ -245,25 +237,18 @@ func (m *move) makeMachine(ctx context.Context) error {
 			return err
 		}
 	}
-	for end := time.Now().Add(15 * time.Second); ; time.Sleep(500 * time.Millisecond) {
-		err := vx(ctx, &made, "machine", "create", disk.ID, "--name", x.Name, "--label", x.label(), "--cpus", fmt.Sprint(m.CPUs), "--memory", fmt.Sprintf("%dM", (memory+mib-1)/mib),
-			"--net", "eth0="+network, "--command", "/usr/local/bin/transplant", "--", "land")
-		if err == nil {
-			break
-		}
-		// No room. The memory of a machine that was just removed, such as a rehearsal's, comes back a little later.
-		var ended *exec.ExitError
-		if !errors.As(err, &ended) || ended.ExitCode() != 5 || time.Now().After(end) {
-			return err
-		}
+	id, err := create(ctx, append(append([]string{disk.ID, "--name", x.Name}, labels...), "--cpus", fmt.Sprint(m.CPUs), "--memory", fmt.Sprintf("%dM", (memory+mib-1)/mib),
+		"--net", "eth0="+network, "--command", "/usr/local/bin/transplant", "--", "land")...)
+	if err != nil {
+		return err
 	}
-	x.ID = made.ID
+	x.ID = id
 	if err := x.started(ctx); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	if err := m.find(ctx); err != nil {
+	if err := m.reachable(ctx); err != nil {
 		return err
 	}
 	if err := m.j.write(); err != nil {
@@ -347,21 +332,5 @@ func (x machine) giveUp(ctx context.Context) error {
 	if !x.Made {
 		return x.client().Call(ctx, "drop", wire.Which{Move: x.Mark}, nil)
 	}
-	var machines struct{ Machines []named }
-	if err := vx(ctx, &machines, "machine", "list", "--label", x.label()); err != nil {
-		return err
-	}
-	errs := []error{x.closePorts(ctx)}
-	for _, found := range machines.Machines {
-		vx(ctx, nil, "machine", "stop", found.ID, "--force", "--wait")
-		errs = append(errs, vx(ctx, nil, "machine", "remove", found.ID))
-	}
-	var disks struct{ Disks []named }
-	if err := vx(ctx, &disks, "disk", "list", "--label", x.label()); err != nil {
-		return err
-	}
-	for _, d := range disks.Disks {
-		errs = append(errs, vx(ctx, nil, "disk", "remove", d.ID))
-	}
-	return errors.Join(errs...)
+	return remove(ctx, x.label())
 }

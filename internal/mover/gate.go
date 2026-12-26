@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -29,7 +30,11 @@ const (
 	original owner = "original" // the gate exists, and only the new copy is shut out
 	nobody   owner = "nobody"
 	moved    owner = "moved"
+	quiet    owner = "quiet" // the copy has it, but sleeps, or goes back to a point. What arrives for it waits here
 )
+
+// left says that the original does not have the connection any more.
+func (o owner) left() bool { return o == moved || o == quiet }
 
 const innerMTU = 1400 // what fits into the tunnel on virtax's networks of 1450
 
@@ -59,7 +64,7 @@ func (c *container) holds(ctx context.Context) (owner, error) {
 	if err != nil {
 		return "", err
 	}
-	for _, o := range []owner{original, nobody, moved} {
+	for _, o := range []owner{original, nobody, moved, quiet} {
 		if strings.Contains(out, "chain "+string(o)+" {") {
 			return o, nil
 		}
@@ -214,6 +219,67 @@ func (c *container) commit(ctx context.Context) error {
 		script += fmt.Sprintf("add chain netdev %[1]s heard_%[2]d { type filter hook ingress device %[3]q priority 0; }\nadd rule netdev %[1]s heard_%[2]d counter\n", c.table(), i, l.Tunnel)
 	}
 	return nft(ctx, script)
+}
+
+// hush silences the copy, and lets what arrives for it wait in this host's queue, as closeGate does with the original. What is
+// new to it is also shown to whoever listens in the group.
+func (c *container) hush(ctx context.Context) error {
+	if who, err := c.holds(ctx); err != nil || who == quiet {
+		return err
+	}
+	// That it is quiet is written down with the first change, so that whoever finds it half done undoes it.
+	script, links := fmt.Sprintf("delete chain netdev %[1]s moved\nadd chain netdev %[1]s quiet\n", c.table()), strings.Builder{}
+	for i, l := range c.Links {
+		if err := os.WriteFile(solicit(l.Bridge), []byte("3600"), 0); err != nil {
+			return err
+		}
+		// From here on nobody learns the container's hardware address anew, and then this host forgets it.
+		script += fmt.Sprintf("add chain netdev %[1]s new_quiet_%[2]d { type filter hook ingress device %[3]q priority -1; }\nadd rule netdev %[1]s new_quiet_%[2]d meta protocol arp drop\n", c.table(), i, l.Tunnel)
+		fmt.Fprintf(&links, "neigh flush to %s dev %s\n", l.ip(), l.Bridge)
+	}
+	if err := nft(ctx, script); err != nil {
+		return err
+	}
+	c.takeUp(ctx, "")
+	if _, err := run.In(ctx, links.String(), "ip", "-batch", "-"); err != nil {
+		return err
+	}
+	script = fmt.Sprintf("add table inet %[1]s\nadd chain inet %[1]s knocks { type filter hook postrouting priority 300; }\nflush chain inet %[1]s knocks\n", c.table())
+	for i, l := range c.Links {
+		script += c.drop("new", l.Tunnel, i)
+		script += fmt.Sprintf("add rule inet %s knocks ip daddr %s log group %d snaplen 128\n", c.table(), l.ip(), c.group())
+	}
+	if err := nft(ctx, script); err == nil {
+		return nil
+	}
+	// A kernel that cannot show the packets to anybody. Then nothing wakes it by itself.
+	return nft(ctx, regexp.MustCompile("(?m)^add rule inet .* log .*$").ReplaceAllString(script, ""))
+}
+
+// group is where the kernel shows packets for the container while it is quiet.
+func (c *container) group() uint16 {
+	if len(c.Links) == 0 {
+		return 1
+	}
+	return uint16(1 + c.Links[0].VNI%65535)
+}
+
+// speakAgain undoes hush: the copy is heard again, and gets what waited.
+func (c *container) speakAgain(ctx context.Context) error {
+	if who, err := c.holds(ctx); err != nil || who != quiet {
+		return err
+	}
+	// Adding before deleting makes it the same command whether a chain is there or not.
+	script := fmt.Sprintf("delete chain netdev %[1]s quiet\nadd chain netdev %[1]s moved\nadd table inet %[1]s\nadd chain inet %[1]s knocks\ndelete chain inet %[1]s knocks\n", c.table())
+	for i := range c.Links {
+		for _, chain := range []string{"new_in", "new_out", "new_quiet"} {
+			script += fmt.Sprintf("add chain netdev %[1]s %[2]s_%[3]d\ndelete chain netdev %[1]s %[2]s_%[3]d\n", c.table(), chain, i)
+		}
+	}
+	if err := nft(ctx, script); err != nil {
+		return err
+	}
+	return c.lead(ctx)
 }
 
 // heard says whether anything came from the copy since the commit. If that cannot be told, it says yes.

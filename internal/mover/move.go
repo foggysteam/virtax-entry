@@ -38,6 +38,7 @@ type Options struct {
 	NoPrecopy  bool
 	FullSpeed  bool // copy files as fast as they go, however slow the container's disk gets
 	Rehearse   bool
+	Fork       bool // the original goes on here, and the copy by itself there
 	Say        func(format string, args ...any)
 }
 
@@ -48,6 +49,7 @@ type Result struct {
 	Address    string  `json:"address"`
 	Kernel     string  `json:"kernel"`
 	Rehearsal  bool    `json:"rehearsal,omitempty"`
+	Fork       *Fork   `json:"fork,omitempty"`
 	HeldMS     float64 `json:"held_ms"` // from the pause to the gate open and the queues let go
 	Processes  int     `json:"processes"`
 	Rounds     []Round `json:"rounds"`
@@ -67,6 +69,9 @@ type Result struct {
 		DiskMS      int64 `json:"disk_ms"`
 		JournalMS   int64 `json:"journal_ms"`
 	} `json:"restore"`
+
+	container *container
+	by        machine
 }
 
 type Round struct {
@@ -141,13 +146,17 @@ func Move(ctx context.Context, o Options) (*Result, error) {
 	}
 	m := &move{Options: o, c: c, files: mirror.NewSender(trees...), mapped: map[mirror.Place]bool{}}
 	m.j = &journal{Container: *c, Boot: bootID(), Mover: os.Getpid(), Since: started(os.Getpid())}
-	m.r = Result{Container: c.Name, Rehearsal: o.Rehearse}
+	m.r = Result{Container: c.Name, Rehearsal: o.Rehearse, container: c}
 	if err := os.RemoveAll(c.scratch()); err != nil {
 		return nil, err
 	}
 	err = m.run(ctx)
-	if err == nil && !o.Rehearse {
+	if err == nil && !o.Rehearse && !o.Fork {
 		return &m.r, nil
+	}
+	x := m.j.Machine
+	if err == nil && o.Fork {
+		m.j.Machine = machine{} // it is no part any more of what has to be undone here
 	}
 	// The gate, and not the error, says which way to go.
 	who, herr := c.holds(context.WithoutCancel(ctx))
@@ -166,6 +175,13 @@ func Move(ctx context.Context, o Options) (*Result, error) {
 	back := time.Now()
 	if uerr := m.j.undo(context.WithoutCancel(ctx), o.Say); uerr != nil {
 		return nil, errors.Join(err, fmt.Errorf("undo: %w. Run: transplant recover", uerr))
+	}
+	if err == nil && o.Fork {
+		m.r.by = x
+		if m.r.Fork, err = open(ctx, c, x, &x, x.Mark); err != nil {
+			return nil, errors.Join(err, remove(context.WithoutCancel(ctx), x.label()), remove(context.WithoutCancel(ctx), "transplant-fork="+x.Mark))
+		}
+		return &m.r, remove(ctx, x.label(), "port") // those were for the move
 	}
 	o.Say("the original runs on, %.0f ms after it was given up", ms(time.Since(back)))
 	return &m.r, err
@@ -353,6 +369,14 @@ func (m *move) run(ctx context.Context) error {
 		return nil
 	}
 
+	if m.Fork {
+		if err := m.agent.Call(limited, "fork", wire.Which{Move: m.j.Machine.Mark}, nil); err != nil {
+			return err
+		}
+		m.r.HeldMS = ms(time.Since(began))
+		return nil
+	}
+
 	// Nothing may interrupt what follows, not even the user.
 	ctx = context.WithoutCancel(ctx)
 	if err = m.step("commit", func() error { return c.commit(ctx) }); err != nil {
@@ -393,7 +417,7 @@ func (m *move) reachMachine(ctx context.Context) error {
 		}
 		token = strings.TrimSpace(string(raw))
 		m.j.Machine = machine{Name: m.To, Address: m.To, Token: token, Mark: newToken()[:16]}
-		if err := m.find(ctx); err != nil {
+		if err := m.reachable(ctx); err != nil {
 			return err
 		}
 		if err := m.j.write(); err != nil {

@@ -1,0 +1,686 @@
+package mover
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"slices"
+	"strings"
+	"time"
+
+	"transplant/internal/tcp"
+	"transplant/internal/wire"
+)
+
+// What virtax can do with a machine, done with a container that lives in one. All that is made here says by a label whose it
+// is, so nothing has to be kept on this host.
+
+// thing is a machine, a disk, a point or a port, as vx tells it.
+type thing struct {
+	ID, Name, Phase, Made, Address, Range, Protocol string
+	Ready                                           bool
+	Port                                            int
+	Labels                                          map[string]string
+	Disks                                           []struct{ Name, Disk string } // of a point
+	Shape                                           struct {
+		Devices []struct{ Kind, Name, Address, Disk, Network string }
+	}
+	To struct {
+		Net  string
+		Port int
+	}
+}
+
+func (t thing) network() string {
+	for _, d := range t.Shape.Devices {
+		if d.Kind == "net" {
+			return d.Network
+		}
+	}
+	return ""
+}
+
+func (t thing) address() string {
+	for _, d := range t.Shape.Devices {
+		if d.Kind == "net" {
+			return d.Address
+		}
+	}
+	return ""
+}
+
+// list asks for all things of a kind that have a label. The oldest comes first.
+func list(ctx context.Context, kind, label string) ([]thing, error) {
+	all := map[string]json.RawMessage{}
+	if err := vx(ctx, &all, kind, "list", "--label", label); err != nil {
+		return nil, err
+	}
+	var found []thing
+	if err := json.Unmarshal(all[kind+"s"], &found); err != nil {
+		return nil, fmt.Errorf("vx %s list: %w", kind, err)
+	}
+	slices.SortFunc(found, func(a, b thing) int { return strings.Compare(a.Made, b.Made) })
+	return found, nil
+}
+
+func of(id string) string { return "transplant-of=" + id[:12] }
+
+// find looks for a container that has moved, and keeps everybody else from working on it.
+func find(ctx context.Context, name string) (*journal, *os.File, error) {
+	for _, dir := range Journals() {
+		j, err := readJournal(dir)
+		if err != nil {
+			return nil, nil, err
+		}
+		if j.Container.Name != name {
+			continue
+		}
+		held, err := lock(dir, 10*time.Second)
+		if err != nil {
+			return nil, nil, err
+		}
+		if j, err = readJournal(dir); err != nil {
+			held.Close()
+			return nil, nil, err
+		}
+		if who, err := j.owner(ctx); err != nil || !who.left() || j.Step != "done" {
+			held.Close()
+			return nil, nil, errors.Join(err, fmt.Errorf("a move of %s did not end. Run: transplant recover", name))
+		}
+		if j.Back != nil {
+			held.Close()
+			return nil, nil, fmt.Errorf("%s was on its way back to a point. Run: transplant recover", name)
+		}
+		return j, held, nil
+	}
+	return nil, nil, fmt.Errorf("%s: %w", name, errNotMoved)
+}
+
+var errNotMoved = errors.New("it has not moved into a machine")
+
+type Point struct {
+	Name  string    `json:"name"`
+	Taken time.Time `json:"taken"`
+	ID    string    `json:"id"`
+}
+
+func pointsOf(ctx context.Context, id string) ([]Point, error) {
+	all, err := list(ctx, "point", of(id))
+	var points []Point
+	for _, p := range all {
+		taken, _ := time.Parse(time.RFC3339, p.Made)
+		points = append(points, Point{Name: p.Name, Taken: taken, ID: p.ID})
+	}
+	return points, err
+}
+
+// capture keeps the container as it is at this moment. It runs on meanwhile.
+func (j *journal) capture(ctx context.Context, name string) (*Point, error) {
+	all, err := pointsOf(ctx, j.Container.ID)
+	if err != nil {
+		return nil, err
+	}
+	taken := func(name string) bool {
+		return slices.ContainsFunc(all, func(p Point) bool { return p.Name == name })
+	}
+	if base, ok := strings.CutSuffix(name, "#"); ok {
+		for n := 1; ; n++ {
+			if name = fmt.Sprint(base, n); !taken(name) {
+				break
+			}
+		}
+	} else if taken(name) {
+		return nil, fmt.Errorf("%s has a point %s already", j.Container.Name, name)
+	}
+	var p thing
+	if err := vx(ctx, &p, "machine", "capture", j.Machine.ID, "--name", name, "--label", of(j.Container.ID)); err != nil {
+		return nil, err
+	}
+	at, _ := time.Parse(time.RFC3339, p.Made)
+	return &Point{Name: name, Taken: at, ID: p.ID}, vx(ctx, nil, "point", "wait", p.ID)
+}
+
+// Keep takes a point of a container that has moved.
+func Keep(ctx context.Context, container, name string) (*Point, error) {
+	j, held, err := find(ctx, container)
+	if err != nil {
+		return nil, err
+	}
+	defer held.Close()
+	if name == "" {
+		name = "point-#"
+	}
+	return j.capture(ctx, name)
+}
+
+// Points lists what a container can go back to.
+func Points(ctx context.Context, container string) ([]Point, error) {
+	id, err := identify(ctx, container)
+	if err != nil {
+		return nil, err
+	}
+	return pointsOf(ctx, id)
+}
+
+// identify finds the container's ID, whether it has moved or is still in Docker.
+func identify(ctx context.Context, name string) (string, error) {
+	for _, dir := range Journals() {
+		if j, err := readJournal(dir); err == nil && j.Container.Name == name {
+			return j.Container.ID, nil
+		}
+	}
+	i, err := inspect(ctx, name)
+	if err != nil {
+		return "", err
+	}
+	return i.ID, nil
+}
+
+func (j *journal) point(ctx context.Context, name string) (*thing, error) {
+	all, err := list(ctx, "point", of(j.Container.ID))
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, p := range all {
+		if p.Name == name || p.ID == name {
+			return &p, nil
+		}
+		names = append(names, p.Name)
+	}
+	if len(names) == 0 {
+		return nil, fmt.Errorf("%s has no points yet. Run: transplant point %s", j.Container.Name, j.Container.Name)
+	}
+	return nil, fmt.Errorf("%s has no point %s. It has %s", j.Container.Name, name, strings.Join(names, ", "))
+}
+
+// carryOn makes a machine that carries on from a point: a copy of its boot disk, and its memory.
+func carryOn(ctx context.Context, p *thing, name, address string, labels ...string) (*machine, error) {
+	i := slices.IndexFunc(p.Disks, func(d struct{ Name, Disk string }) bool { return d.Name == "boot" })
+	if i < 0 {
+		return nil, fmt.Errorf("the point %s has no boot disk", p.Name)
+	}
+	labelled := []string{"--name", name}
+	for _, l := range labels {
+		labelled = append(labelled, "--label", l)
+	}
+	var disk named
+	if err := vx(ctx, &disk, append([]string{"disk", "copy", p.Disks[i].Disk}, labelled...)...); err != nil {
+		return nil, err
+	}
+	if err := vx(ctx, nil, "disk", "wait", disk.ID); err != nil {
+		return nil, err
+	}
+	at := "eth0=" + p.network()
+	if address != "" {
+		at += ":" + address
+	}
+	x := &machine{Name: name, Made: true}
+	id, err := create(ctx, append([]string{disk.ID, "--point", p.ID, "--net", at}, labelled...)...)
+	if err != nil {
+		return nil, err
+	}
+	x.ID = id
+	return x, x.started(ctx)
+}
+
+// create makes a machine. If there is no room, it waits a little: the memory of one that was just removed comes back later.
+func create(ctx context.Context, args ...string) (string, error) {
+	for end := time.Now().Add(15 * time.Second); ; time.Sleep(500 * time.Millisecond) {
+		var made named
+		err := vx(ctx, &made, append([]string{"machine", "create"}, args...)...)
+		var ended *exec.ExitError
+		if err == nil || !errors.As(err, &ended) || ended.ExitCode() != 5 || time.Now().After(end) {
+			return made.ID, err
+		}
+	}
+}
+
+// remove ends everything that has a label, or only things of some kinds.
+func remove(ctx context.Context, label string, kinds ...string) error {
+	if len(kinds) == 0 {
+		kinds = []string{"port", "machine", "disk"}
+	}
+	var errs []error
+	for _, kind := range kinds {
+		all, err := list(ctx, kind, label)
+		errs = append(errs, err)
+		for _, x := range all {
+			switch kind {
+			case "port":
+				errs = append(errs, vx(ctx, nil, "port", "release", x.ID))
+			case "machine":
+				vx(ctx, nil, "machine", "stop", x.ID, "--force", "--wait")
+				errs = append(errs, vx(ctx, nil, "machine", "remove", x.ID))
+			case "disk":
+				errs = append(errs, vx(ctx, nil, "disk", "remove", x.ID))
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
+type Fork struct {
+	Name    string            `json:"name"`
+	Machine string            `json:"machine"`
+	Address string            `json:"address"`
+	Ports   map[string]string `json:"ports"` // of the container, and where this host reaches each
+	MS      float64           `json:"ms,omitempty"`
+}
+
+// Copies makes forks of a container: each a machine of its own, with the same processes and the same memory, that goes its
+// own way from then on. One that is still in Docker stays there, and stands still for as long as it would for a move.
+func Copies(ctx context.Context, o Options, from string, count int) ([]Fork, error) {
+	j, held, err := find(ctx, o.Container)
+	if errors.Is(err, errNotMoved) {
+		if from != "" {
+			return nil, fmt.Errorf("%s: %w, so it has no points", o.Container, errNotMoved)
+		}
+		return outOfDocker(ctx, o, count)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer held.Close()
+	if from == "" {
+		p, err := j.capture(ctx, "for-a-fork-#")
+		if err != nil {
+			return nil, err
+		}
+		from = p.ID
+		defer vx(context.WithoutCancel(ctx), nil, "point", "remove", p.ID)
+	}
+	p, err := j.point(ctx, from)
+	if err != nil {
+		return nil, err
+	}
+	names, err := forkNames(ctx, j.Container.ID, j.Container.Name, o.Machine, count)
+	if err != nil {
+		return nil, err
+	}
+	return copies(ctx, &j.Container, j.Machine, p, names, o.Say)
+}
+
+// outOfDocker copies the container into a machine, as a move does, and lets both go on. More forks come out of the first.
+func outOfDocker(ctx context.Context, o Options, count int) ([]Fork, error) {
+	i, err := inspect(ctx, o.Container)
+	if err != nil {
+		return nil, err
+	}
+	names, err := forkNames(ctx, i.ID, strings.TrimPrefix(i.Name, "/"), o.Machine, count)
+	if err != nil {
+		return nil, err
+	}
+	began, say := time.Now(), o.Say
+	o.Fork, o.Machine = true, names[0]
+	r, err := Move(ctx, o)
+	if err != nil {
+		return nil, err
+	}
+	r.Fork.MS = ms(time.Since(began))
+	forks := []Fork{*r.Fork}
+	say("%s: the same memory and processes, in machine %s, after %.1f s. %s", r.Fork.Name, r.Fork.Machine, r.Fork.MS/1000, r.Fork.reach())
+	say("%s goes on in Docker. It stood still for %.0f ms", o.Container, r.HeldMS)
+	if count == 1 {
+		return forks, nil
+	}
+	var p thing
+	if err := vx(ctx, &p, "machine", "capture", r.Fork.Machine, "--name", "for-a-fork"); err != nil {
+		return forks, err
+	}
+	defer vx(context.WithoutCancel(ctx), nil, "point", "remove", p.ID)
+	if err := vx(ctx, nil, "point", "wait", p.ID); err != nil {
+		return forks, err
+	}
+	more, err := copies(ctx, r.container, r.by, &p, names[1:], say)
+	return append(forks, more...), err
+}
+
+func copies(ctx context.Context, c *container, by machine, p *thing, names []string, say func(string, ...any)) ([]Fork, error) {
+	type result struct {
+		fork *Fork
+		err  error
+	}
+	results := make([]chan result, len(names))
+	for i, name := range names {
+		results[i] = make(chan result, 1)
+		go func() {
+			began, mark := time.Now(), newToken()[:16]
+			x, err := carryOn(ctx, p, name, "", of(c.ID), "transplant-fork="+mark)
+			var f *Fork
+			if err == nil {
+				f, err = open(ctx, c, by, x, mark)
+			}
+			if err != nil {
+				err = errors.Join(fmt.Errorf("%s: %w", name, err), remove(context.WithoutCancel(ctx), "transplant-fork="+mark))
+			} else {
+				f.MS = ms(time.Since(began))
+			}
+			results[i] <- result{f, err}
+		}()
+	}
+	var forks []Fork
+	var errs []error
+	for _, r := range results {
+		r := <-r
+		if errs = append(errs, r.err); r.err == nil {
+			forks = append(forks, *r.fork)
+			say("%s: the same memory and processes, in machine %s, after %.1f s. %s", r.fork.Name, r.fork.Machine, r.fork.MS/1000, r.fork.reach())
+		}
+	}
+	return forks, errors.Join(errs...)
+}
+
+func (f Fork) reach() string {
+	if len(f.Ports) == 0 {
+		return "It publishes no port"
+	}
+	var all []string
+	for port, at := range f.Ports {
+		all = append(all, fmt.Sprintf("Port %s: %s", port, at))
+	}
+	slices.Sort(all)
+	return strings.Join(all, ", ")
+}
+
+func forkNames(ctx context.Context, id, container, name string, count int) ([]string, error) {
+	all, err := list(ctx, "machine", of(id))
+	if err != nil {
+		return nil, err
+	}
+	taken := map[string]bool{}
+	for _, m := range all {
+		taken[m.Name] = true
+	}
+	if name != "" && count == 1 {
+		if taken[name] {
+			return nil, fmt.Errorf("there is a fork %s already", name)
+		}
+		return []string{name}, nil
+	}
+	if name == "" {
+		name = container + "-fork"
+	}
+	var names []string
+	for n := 1; len(names) < count; n++ {
+		if next := fmt.Sprintf("%s-%d", name, n); !taken[next] {
+			names = append(names, next)
+		}
+	}
+	return names, nil
+}
+
+// open finds out how this host reaches a fork's ports, and waits until the fork answers there. A virtax worker has a route
+// to it. Another host takes public ports, which let in nobody else, as it did for the machine by, that it reaches already.
+func open(ctx context.Context, c *container, by machine, x *machine, mark string) (*Fork, error) {
+	f := &Fork{Name: x.Name, Machine: x.ID, Address: x.Address, Ports: map[string]string{}}
+	for _, port := range c.Ports {
+		at := fmt.Sprintf("%s:%d", x.Address, port)
+		if !by.near() {
+			var p thing
+			if err := vx(ctx, &p, "port", "allocate", by.Range, "tcp", "--name", x.Name, "--label", "transplant-fork="+mark, "--label", of(c.ID),
+				"--from", by.Host+"/32", "--to", fmt.Sprintf("%s:eth0:%d", x.ID, port)); err != nil {
+				return nil, err
+			}
+			at = fmt.Sprintf("%s:%d", p.Address, p.Port)
+		}
+		f.Ports[fmt.Sprint(port)] = at
+	}
+	return f, f.answers(ctx)
+}
+
+// Drop removes forks and points of a container by their names.
+func Drop(ctx context.Context, container string, names []string, say func(string, ...any)) error {
+	id, err := identify(ctx, container)
+	if err != nil {
+		return err
+	}
+	machines, err := list(ctx, "machine", of(id))
+	if err != nil {
+		return err
+	}
+	points, err := list(ctx, "point", of(id))
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, name := range names {
+		found := false
+		for _, m := range machines {
+			if mark := m.Labels["transplant-fork"]; m.Name == name && mark != "" {
+				found = true
+				if err := remove(ctx, "transplant-fork="+mark); err != nil {
+					errs = append(errs, err)
+				} else {
+					say("the fork %s is gone", name)
+				}
+			}
+		}
+		for _, p := range points {
+			if p.Name == name {
+				found = true
+				if err := vx(ctx, nil, "point", "remove", p.ID); err != nil {
+					errs = append(errs, err)
+				} else {
+					say("the point %s is gone", name)
+				}
+			}
+		}
+		if !found {
+			errs = append(errs, fmt.Errorf("%s has no fork and no point %s", container, name))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// forksOf lists the forks of a container.
+func forksOf(ctx context.Context, id string) ([]Fork, error) {
+	machines, err := list(ctx, "machine", of(id))
+	if err != nil {
+		return nil, err
+	}
+	ports, err := list(ctx, "port", of(id))
+	var forks []Fork
+	for _, m := range machines {
+		mark := m.Labels["transplant-fork"]
+		if mark == "" {
+			continue
+		}
+		f := Fork{Name: m.Name, Machine: m.ID, Address: m.address(), Ports: map[string]string{}}
+		for _, p := range ports {
+			if p.Labels["transplant-fork"] == mark {
+				f.Ports[fmt.Sprint(p.To.Port)] = fmt.Sprintf("%s:%d", p.Address, p.Port)
+			}
+		}
+		forks = append(forks, f)
+	}
+	return forks, err
+}
+
+// back is what somebody else needs to end a way back to a point that was cut off.
+type back struct {
+	Point string           // where it goes
+	Left  string           // the machine that it goes on without
+	Safe  string           // a point of the moment before
+	Now   []tcp.Connection // how far its connections had come by then, if the machine could say
+}
+
+// Back takes a container that has moved back to a point, behind the address that its clients know. All that happened since is
+// taken back in the container, but not at the other end of its connections. So one on which something was said since then
+// cannot go on, and both ends are told so. The others go on. The moment before is kept as a point too.
+func Back(ctx context.Context, container, name string, say func(string, ...any)) error {
+	j, held, err := find(ctx, container)
+	if err != nil {
+		return err
+	}
+	defer held.Close()
+	p, err := j.point(ctx, name)
+	if err != nil {
+		return err
+	}
+	if j.Asleep != nil {
+		if err := j.wake(ctx); err != nil {
+			return err
+		}
+	}
+	b := &back{Point: p.ID, Left: j.Machine.ID}
+	if kept, err := j.capture(ctx, "before-back-#"); err != nil {
+		say("the moment before cannot be kept as a point, so there is only its disk: %v", err)
+	} else {
+		b.Safe = kept.ID
+		say("kept as %s, in case this was a mistake", kept.Name)
+	}
+	j.Back = b
+	if err := j.write(); err != nil {
+		return err
+	}
+	ctx = context.WithoutCancel(ctx) // from here on it has to end one way or the other
+	began := time.Now()
+	c := &j.Container
+	die("still", "before")
+	if err := c.hush(ctx); err != nil {
+		return err
+	}
+	if err := j.Machine.client().Call(ctx, "connections", struct{}{}, &b.Now); err != nil {
+		say("the machine cannot say how far its connections have come, so all of them end: %v", err)
+	}
+	if err := j.write(); err != nil {
+		return err
+	}
+	die("still", "after")
+	on, err := j.goBack(ctx, say)
+	if err != nil {
+		return fmt.Errorf("%s is quiet, on its way back: %w. Run: transplant recover", container, err)
+	}
+	say("back at %s, taken %s: %s, after %.1f s. Of %d connections, %d go on, and the clients of the others are told to connect again", p.Name, age(p.Made), c.Name, time.Since(began).Seconds(), len(b.Now), on)
+	return nil
+}
+
+func age(made string) string {
+	at, err := time.Parse(time.RFC3339, made)
+	if err != nil {
+		return "at " + made
+	}
+	return time.Since(at).Round(time.Second).String() + " ago"
+}
+
+// goBack does what a way back needs once the gate is closed. It may be repeated after it was cut off anywhere.
+func (j *journal) goBack(ctx context.Context, say func(string, ...any)) (int, error) {
+	x, b := &j.Machine, j.Back
+	ours, err := list(ctx, "machine", x.label())
+	if err != nil {
+		return 0, err
+	}
+	next := ""
+	for _, m := range ours {
+		if m.ID == b.Left {
+			vx(ctx, nil, "machine", "stop", m.ID, "--force", "--wait")
+			remove := []string{"machine", "remove", m.ID}
+			if b.Safe != "" { // else its disk is all that is left of what happened since
+				remove = append(remove, "--disks", "all")
+			}
+			if err := vx(ctx, nil, remove...); err != nil {
+				return 0, err
+			}
+		} else {
+			next = m.ID
+		}
+	}
+	die("removed", "after")
+	if next == "" {
+		var made *machine
+		for _, id := range []string{b.Point, b.Safe} {
+			if id == "" {
+				continue
+			}
+			var p thing
+			if err = vx(ctx, &p, "point", "get", id); err == nil {
+				if made, err = carryOn(ctx, &p, x.Name, x.Address, x.label(), of(j.Container.ID)); err == nil {
+					break
+				}
+			}
+			say("the machine cannot carry on from the point %s: %v", p.Name, err)
+		}
+		if err != nil {
+			return 0, err
+		}
+		next = made.ID
+	}
+	die("made", "after")
+	ports, err := list(ctx, "port", x.label())
+	if err != nil {
+		return 0, err
+	}
+	for _, p := range ports { // with the machine, virtax forgot where they lead. See reachable
+		to := p.Port
+		if p.Protocol == "tcp" {
+			to = wire.Port
+		}
+		if err := vx(ctx, nil, "port", "route", p.ID, "--to", fmt.Sprintf("%s:eth0:%d", next, to)); err != nil {
+			return 0, err
+		}
+	}
+	x.ID = next
+	var on []tcp.Connection
+	for end := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if err = x.client().Call(ctx, "settle", b.Now, &on); err == nil {
+			break
+		}
+		if time.Now().After(end) {
+			return 0, err
+		}
+	}
+	die("settled", "after")
+	// This host speaks for the container once more: whoever talked with it since the point is told that this is over.
+	var ends []tcp.Segment
+	for _, c := range b.Now {
+		if !slices.ContainsFunc(on, c.Same) {
+			ends = append(ends, c.Resets()...)
+		}
+	}
+	if err := tcp.Send(ends...); err != nil {
+		say("some clients were not told that their connection is over, and find out by themselves: %v", err)
+	}
+	if err := j.Container.speakAgain(ctx); err != nil {
+		return 0, err
+	}
+	j.Back, j.Asleep = nil, nil
+	return len(on), j.write()
+}
+
+// goOnBack ends a way back that was cut off. If the machine is still there, it has not gone back yet, and does not.
+func (j *journal) goOnBack(ctx context.Context, say func(string, ...any)) error {
+	var now struct{ Phase string }
+	if j.Machine.ID == j.Back.Left && vx(ctx, &now, "machine", "get", j.Back.Left) == nil && now.Phase == "running" {
+		say("%s: it had not gone back to the point yet, and goes on as it is", j.Container.Name)
+		j.Back = nil
+		if err := j.Container.speakAgain(ctx); err != nil {
+			return err
+		}
+		return j.write()
+	}
+	say("%s: it goes on back to the point", j.Container.Name)
+	_, err := j.goBack(ctx, say)
+	return err
+}
+
+// answers waits until every port of a fork takes a connection.
+func (f *Fork) answers(ctx context.Context) error {
+	for port, at := range f.Ports {
+		for end := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			conn, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "tcp4", at)
+			if err == nil {
+				conn.Close()
+				break
+			}
+			if ctx.Err() != nil || time.Now().After(end) {
+				return fmt.Errorf("its port %s does not answer at %s: %w", port, at, err)
+			}
+		}
+	}
+	return nil
+}

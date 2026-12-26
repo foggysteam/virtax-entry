@@ -27,6 +27,10 @@ type journal struct {
 	Machine   machine
 	Mover     int // the process that does the move, and when it started
 	Since     string
+
+	Back   *back         `json:",omitempty"` // it is on its way back to a point
+	Asleep *asleep       `json:",omitempty"` // its machine sleeps, or is about to
+	Rest   time.Duration `json:",omitempty"` // it is to sleep whenever it had nothing to do for so long
 }
 
 // started says when a process started, in the kernel's words, or nothing if there is none. With the number it makes sure
@@ -138,13 +142,40 @@ func lock(dir string, wait time.Duration) (*os.File, error) {
 	for end := time.Now().Add(wait); ; time.Sleep(20 * time.Millisecond) {
 		err = unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB)
 		if err == nil {
-			return os.NewFile(uintptr(fd), path), nil
+			// Whoever had it may have removed the directory at the end. Then this lock is of a file that nobody else will find.
+			var mine, now unix.Stat_t
+			if unix.Fstat(fd, &mine) == nil && unix.Stat(path, &now) == nil && mine.Ino == now.Ino && mine.Dev == now.Dev {
+				held := os.NewFile(uintptr(fd), path)
+				held.Truncate(0)
+				held.WriteAt(fmt.Appendf(nil, "%d %s", os.Getpid(), started(os.Getpid())), 0)
+				return held, nil
+			}
+			unix.Close(fd)
+			return lock(dir, time.Until(end))
 		}
 		if !errors.Is(err, unix.EWOULDBLOCK) || time.Now().After(end) {
 			unix.Close(fd)
 			return nil, fmt.Errorf("another transplant works on this container (%s): %w", path, err)
 		}
 	}
+}
+
+// remove takes away all that this host keeps in writing, and the lock, which is still held.
+func (c *container) remove() error {
+	for _, name := range []string{"journal.json", "journal.json.new", "lock"} {
+		if err := os.Remove(filepath.Join(c.dir(), name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return os.RemoveAll(c.dir())
+}
+
+// worked says whether the one who took the lock last is still there. What it had started may hold the lock for longer.
+func worked(dir string) bool {
+	raw, _ := os.ReadFile(filepath.Join(dir, "lock"))
+	pid, since, _ := strings.Cut(string(raw), " ")
+	n, _ := strconv.Atoi(pid)
+	return n > 0 && since != "" && started(n) == since
 }
 
 // holders are the processes that have the lock file open.

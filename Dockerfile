@@ -1,7 +1,7 @@
 # Builds both programs into out/:  docker build -o out .
 FROM golang:1-alpine AS transplant
 WORKDIR /src
-COPY go.mod go.sum main.go ./
+COPY *.go go.mod go.sum ./
 COPY internal internal
 RUN CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /transplant .
 

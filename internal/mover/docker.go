@@ -42,6 +42,7 @@ type inspected struct {
 	Mounts          []mount
 	ResolvConfPath  string
 	NetworkSettings struct {
+		Ports    map[string][]struct{ HostIp, HostPort string }
 		Networks map[string]struct {
 			NetworkID, IPAddress string
 			Aliases, DNSNames    []string

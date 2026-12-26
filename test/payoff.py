@@ -1,9 +1,10 @@
-# What a container gets from having moved into a machine: it is moved under load, then forked, hibernated and rolled back.
-# The program under test keeps everything in memory, so only the memory itself can give the answers that are checked here.
-# Runs as root on the old host, be it a virtax worker or not.   payoff.py [--forks 2] [--asleep 5] [--transplant PATH]
-import argparse, json, os, socket, subprocess, sys, time
+# What a container gets from a machine: it is forked under load while it is still in Docker, then moved, forked again, put to
+# sleep and taken back to a point, all by transplant's own commands. The program under test keeps everything in memory, so only the memory itself can
+# give the answers that are checked here. Runs as root on the old host, be it a virtax worker or not.
+#   payoff.py [--forks 2] [--asleep 5] [--transplant PATH]
+import argparse, json, os, subprocess, sys, time
 
-from moves import World, drop, sh
+from moves import Asker, World, sh
 
 here = os.path.dirname(os.path.abspath(__file__))
 p = argparse.ArgumentParser()
@@ -11,7 +12,7 @@ p.add_argument("--transplant", default=os.path.join(here, "..", "out", "transpla
 p.add_argument("--forks", type=int, default=2)
 p.add_argument("--asleep", type=float, default=5)
 a = p.parse_args()
-a.flags, wrong = [], []
+wrong = []
 
 
 def check(good, text):
@@ -20,164 +21,149 @@ def check(good, text):
         wrong.append(text)
 
 
-def vx(command):
-    out = sh(f"vx {command} --json")
-    return json.loads(out) if out else None
-
-
-def timed(command):
+def transplant(words):
     began = time.monotonic()
-    return vx(command), time.monotonic() - began
+    r = subprocess.run([a.transplant, *words.split()], capture_output=True, text=True)
+    transplant.took, transplant.said = time.monotonic() - began, r.stderr.strip()
+    if r.returncode:
+        raise SystemExit(f"transplant {words}: {r.stderr}")
+    return json.loads(r.stdout) if r.stdout.startswith(("{", "[")) else r.stdout
 
 
-class Asker:
-    """One connection. Says how often this program was asked on it, how often in all, and which program it is. With probes,
-    it makes sure every second that the other side is there, as Docker's proxy does every 15 seconds."""
-
-    def __init__(self, address, outside=False, probes=False):
-        # From outside this host it is a process of its own, because the network namespace is another one.
-        code = ("import socket, sys\nhost, _, port = sys.argv[1].partition(':'); s = socket.create_connection((host, int(port or 7000)), 10); s.settimeout(30); f = s.makefile('r'); s.sendall(b'ask\\n'); print('open', flush=True)\n"
-                f"for option in {[(1, 9, 1), (6, 4, 1), (6, 5, 1), (6, 6, 100)] if probes else []}: s.setsockopt(*option)\n"
-                "for line in sys.stdin:\n  try:\n    s.sendall(line.encode()); print(f.readline().strip() or 'closed', flush=True)\n  except OSError as e:\n    print('broken', e, flush=True)\n")
-        self.p = subprocess.Popen([*(["ip", "netns", "exec", "outside"] if outside else []), "python3", "-u", "-c", code, address],
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        self.open = self.p.stdout.readline().strip() == "open"
-
-    def ask(self, n=1):
-        try:
-            self.p.stdin.write(f"{n}\n")
-            self.p.stdin.flush()
-        except OSError:
-            return {"error": "not open"}
-        f = self.p.stdout.readline().split()
-        return {"here": int(f[1]), "total": int(f[2]), "secret": f[3], "kernel": f[4]} if len(f) == 6 else {"error": " ".join(f)}
+def phase():
+    return json.loads(sh(f"vx machine get {transplant('status')[0]['MachineID']} --json"))["phase"]
 
 
-def make(point, name, address=""):
-    """A machine from a point: a copy of its boot disk, and its memory."""
-    began = time.monotonic()
-    boot = next(d["disk"] for d in vx(f"point get {point}")["disks"] if d["name"] == "boot")
-    disk = vx(f"disk copy {boot} --name {name}")["id"]
-    sh(f"vx disk wait {disk}")
-    m = vx(f"machine create {disk} --point {point} --name {name} --net eth0={network}{address} --wait")["id"]
-    return m, time.monotonic() - began
+def answered(host="192.0.2.1", outside=True, seconds=5):
+    """Asks on a new connection until there is an answer."""
+    for end in [time.monotonic() + seconds]:
+        while True:
+            asker = Asker(host, outside)
+            got = asker.ask() if asker.open else {"error": "no connection"}
+            if "total" in got or time.monotonic() > end:
+                return asker, got
+            time.sleep(0.1)
 
 
-def address_of(machine):
-    def find(v):
-        if isinstance(v, dict):
-            if isinstance(v.get("address"), str) and v["address"].count(".") == 3:
-                return v["address"].split("/")[0]
-            v = list(v.values())
-        return next((x for x in map(find, v) if x), None) if isinstance(v, list) else None
-    return find(vx(f"machine get {machine}"))
-
-
-def ways(machine):
-    """The public ports that lead to it."""
-    return vx(f"port list --machine {machine}")["ports"]
-
-
-def reach(m):
-    """Where this host reaches the program in a fork. Only a virtax worker has a route to machines. Others take a public port, as transplant did."""
-    address = address_of(m)
-    if " dev virtax" in sh(f"ip route get {address}"):
-        return address
-    taken = ways(machine)[0]
-    port = vx(f"port allocate {taken['range']} tcp --to {m}:eth0:7000 --from {taken['from'][0]}")
-    return f"{port['address']}:{port['port']}"
-
-
-OUTSIDE = "192.0.2.1"
-# From within the container's own network, found by its program.
-INTERNET = 'for p in /proc/[0-9]*; do grep -qs "ledger[.]py" $p/cmdline && exec nsenter --net=$p/ns/net timeout 5 bash -c "exec 3<>/dev/tcp/1.1.1.1/443 && echo reached"; done; echo no such program here'
 world = World()
-before = Asker(OUTSIDE, outside=True)
+before = Asker(outside=True)
 first = before.ask()
-quiet = Asker(OUTSIDE, outside=True, probes=True)
-quiet.ask()
-r = subprocess.run([a.transplant, "move", "ledger", "--json"], capture_output=True, text=True)
-if r.returncode:
-    raise SystemExit(r.stderr)
-moved = json.loads(r.stdout)
-machine, home = moved["machine"], moved["address"]
-network = next(n["id"] for n in vx("network list")["networks"] if n["name"] == "transplant")
-now = before.ask(2)
-check(now.get("secret") == first["secret"] and now["here"] == 2 and now["kernel"] != first["kernel"], f"moved in {moved['held_ms']:.0f} ms held still: the same program, on kernel {now.get('kernel')}")
+quiet = [Asker(outside=True, probes=True) for _ in range(5)]
+for q in quiet:
+    q.ask()
 
-# Fork.
-world.say("mark")
-point, capture = timed(f"machine capture {machine} --name ledger-point")
-point = point["id"]
-sh(f"vx point wait {point}")
+
+def fork(words, kernel):
+    """Forks it, and checks that each fork has its memory, goes on by itself and reaches the internet. Returns where the memory was."""
+    forks, at = transplant(f"fork ledger {words} --copies {a.forks} --json"), None
+    check(len(forks) == a.forks, f"{len(forks)} forks run {transplant.took:.1f} s after they were asked for")
+    for f in forks:
+        asker, got = answered(f["ports"]["7000"], outside=False)
+        again = asker.ask(2)
+        good = got.get("secret") == first["secret"] and got["here"] == 1 and again.get("total") == got["total"] + 1 and got["kernel"] != kernel
+        check(good, f"{f['name']} at {f['ports']['7000']}: the same program, {got.get('total')} requests in its memory, and it counts on by itself: {again.get('total')}")
+        at = at or got.get("total")
+        # From within the container's own network, found by its program.
+        inside = 'for p in /proc/[0-9]*; do grep -qs "ledger[.]py" $p/cmdline && exec nsenter --net=$p/ns/net timeout 5 bash -c "exec 3<>/dev/tcp/1.1.1.1/443 && echo reached"; done; echo no such program here'
+        out = sh(f"vx machine exec {f['machine']} --no-terminal -- bash -c '{inside}' 2>&1", check=False)
+        check("reached" in out, f"{f['name']} opens a connection to the internet by itself: {out[-120:]}")
+    transplant.state = transplant("status")
+    transplant("drop ledger " + " ".join(f["name"] for f in forks))
+    return at
+
+
+# Out of Docker, while it stays there.
+fork("", first["kernel"])
+check([(s["Owner"], len(s["Forks"])) for s in transplant.state] == [("original", a.forks)], "transplant status names the forks of a container that has not moved")
 time.sleep(1)
 seen = world.say("look")
-check(not seen["wrong"], f"captured a point in {1000 * capture:.0f} ms, and the longest that a client waited was {seen['longest_ms']} ms")
-forks, at_point = [], None
-for i in range(a.forks):
-    m, took = make(point, f"ledger-fork-{i + 1}")
-    where = reach(m)
-    asker, got = None, {}
-    for _ in range(50):
-        asker = Asker(where)
-        got = asker.ask() if asker.open else {}
-        if "total" in got:
-            break
-        time.sleep(0.1)
-    again = asker.ask(2)
-    good = got.get("secret") == first["secret"] and got["here"] == 1 and again.get("total") == got["total"] + 1
-    check(good, f"fork {i + 1} at {where} runs {took:.1f} s after it was asked for: the same program, {got.get('total')} requests in its memory, and it counts on by itself: {again.get('total')}")
-    at_point = at_point or got.get("total")
-    out = sh(f"vx machine exec {m} --no-terminal -- bash -c '{INTERNET}' 2>&1", check=False)
-    check("reached" in out, f"fork {i + 1} opens a connection to the internet by itself: {out[-120:]}")
-    forks.append(m)
+now = before.ask()
+check(not seen["wrong"] and now.get("kernel") == first["kernel"] and now["here"] == 2, f"the original goes on in Docker, and its clients waited {seen['longest_ms']} ms at most. {seen['wrong'] or ''}")
+left = {kind: n for kind in ("machine", "point", "port") if (n := len(json.loads(sh(f"vx {kind} list --json"))[kind + "s"]))}
+check(not left and "transplant_" not in sh("nft list tables"), f"with the forks gone, nothing is left: {left}")
+
+world.say("mark")
+moved = transplant("move ledger --json")
+now = before.ask(3)
+check(now.get("secret") == first["secret"] and now["here"] == 3 and now["kernel"] != first["kernel"], f"moved in {moved['held_ms']:.0f} ms held still: the same program, on kernel {now.get('kernel')}")
+
+# A point, and forks of it.
+world.say("mark")
+transplant("point ledger noon")
+time.sleep(1)
+seen = world.say("look")
+check(not seen["wrong"], f"took a point in {1000 * transplant.took:.0f} ms, and the longest that a client waited was {seen['longest_ms']} ms")
+world.say("mark")
+fork("--point noon", first["kernel"])
 time.sleep(1)
 seen = world.say("look")
 check(not seen["wrong"] and seen["waiting_ms"] < 1000, f"the clients never noticed the forks: longest wait {seen['longest_ms']} ms")
-for m in forks:
-    drop(a, m)
 
-# Hibernate.
+# Put to sleep in the middle of all the load, it has to wake at once.
 world.say("mark")
-_, down = timed(f"machine hibernate {machine} --wait")
-time.sleep(a.asleep)
-asleep = vx(f"machine get {machine}")
-_, up = timed(f"machine wake {machine} --wait")
-time.sleep(2)
+transplant("sleep ledger --now")
+time.sleep(4)
 seen = world.say("slept")
-check(seen["waiting_ms"] < 1000 and not seen["wrong"], f"hibernated ({down:.1f} s) for {a.asleep:.0f} s and woken ({up:.1f} s): every connection goes on, longest wait {seen['longest_ms']} ms. {seen['wrong'] or ''}")
-now = before.ask(3)
-check(now.get("here") == 3 and now.get("secret") == first["secret"], f"a connection from before the move, through both: {now}")
-last = world.end(others=4)  # three times on one connection and once on the other
-check(not last["wrong"], f"after the fork and the hibernation: {last['answered']} requests answered, none lost or repeated, {last['opened']} new connections, none refused. {last['wrong'] or ''}")
+check(seen["waiting_ms"] < 1000 and not seen["wrong"], f"put to sleep under load: every connection goes on, longest wait {seen['longest_ms']} ms. {seen['wrong'] or ''}")
+last = world.end(others=3 + len(quiet))
+check(not last["wrong"], f"after the forks and the sleep: {last['answered']} requests answered, none lost or repeated, {last['opened']} new connections, none refused. {last['wrong'] or ''}")
 
-# Roll back.
-late = Asker(OUTSIDE, outside=True)
-latest = late.ask()
-lead = ways(machine)
+# Without load it sleeps on, though five clients ask every second whether it is still there.
+time.sleep(1)
+transplant("sleep ledger")
+said = transplant.said
+time.sleep(a.asleep)
+check(phase() == "hibernated", f"asleep for {a.asleep:.0f} s, while {len(quiet)} clients probed their connections every second: {said}")
 began = time.monotonic()
-sh(f"vx machine stop {machine} --force --wait; vx machine remove {machine} --disks all")
-machine, took = make(point, "ledger-back", f":{home}")
-for port in lead:
-    vx(f"port route {port['id']} --to {machine}:eth0:{port['to']['port']}")
-got = {}
-for _ in range(50):
-    fresh = Asker(OUTSIDE, outside=True)
-    got = fresh.ask() if fresh.open else {}
-    if "total" in got:
+now = quiet[0].ask(2)
+took = time.monotonic() - began
+check(now.get("here") == 2 and now.get("secret") == first["secret"] and took < 2, f"the next request woke it, on a connection from before the move, and was answered after {1000 * took:.0f} ms: {now}")
+check(all(q.ask(2).get("here") == 2 for q in quiet[1:]), "the other connections go on too")
+
+# By itself, when nobody needs it.
+transplant("sleep ledger --after 3s")
+for _ in range(60):
+    time.sleep(0.5)
+    if phase() == "hibernated":
         break
-    time.sleep(0.1)
-took = time.monotonic() - began
-check(got.get("secret") == first["secret"] and at_point is not None and got["total"] <= at_point + 5 < latest["total"],
-      f"rolled back in {took:.1f} s: it had counted {latest.get('total')}, and through the same address it now says {got.get('total')} (the point: {at_point})")
+check(phase() == "hibernated", "after 3 s with nothing to do it sleeps by itself")
 began = time.monotonic()
-now = quiet.ask(2)
+fresh, got = answered()
+check(got.get("secret") == first["secret"], f"a new client woke it, and was answered after {1000 * (time.monotonic() - began):.0f} ms")
+transplant("wake ledger")
+
+# Back to a point. One connection is used after it, one is opened after it, and the others say nothing.
+transplant("point ledger evening")
+at_point = fresh.ask(2)["total"]
+before.ask(3)
+late = Asker(outside=True)
+latest = late.ask()
+began = time.monotonic()
+transplant("back ledger evening")
 took = time.monotonic() - began
-check(now.get("here") == 2 and now.get("secret") == first["secret"] and took < 2, f"a connection from before the move, not used since the point, goes on after {took:.1f} s: {now}")
-print("      one that was used since:", before.ask(4), "and one opened since:", late.ask(2), flush=True)
-state = json.loads(sh(f"{a.transplant} status"))
-check(state[0]["Owner"] == "moved" and not state[0].get("CopyError"), f"transplant status: {state[0]}")
-drop(a, machine)
-sh(f"vx point remove {point}; {a.transplant} forget ledger; docker rm -f ledger", check=False)
+new, got = answered()
+check(got.get("total") == at_point, f"back in {took:.1f} s: it had counted {latest.get('total')}, and through the same address it now says {got.get('total')}. The point was at {at_point - 1}. {transplant.said}")
+for name, asker in {"used since the point": before, "opened since the point": late, "used once more": fresh}.items():
+    began = time.monotonic()
+    heard = asker.hear()
+    check("reset" in heard["error"], f"a connection {name} is told that it is over: {heard['error']}")
+began = time.monotonic()
+now = quiet[1].ask(3)
+took = time.monotonic() - began
+check(now.get("here") == 3 and now.get("secret") == first["secret"] and took < 1, f"a connection from before the move, not used since the point, goes on after {1000 * took:.0f} ms: {now}")
+# And back again, for it was a mistake.
+transplant("back ledger before-back-1")
+new, got = answered()
+check(got.get("total") == latest["total"] + 1, f"and back to the moment before that: it had counted {latest['total']}, and now says {got.get('total')}")
+
+state = transplant("status")
+check(state[0]["Owner"] == "moved" and not state[0].get("CopyError") and not state[0].get("Forks"), f"transplant status: {state[0]}")
+transplant("drop ledger " + " ".join(p["name"] for p in transplant("points ledger --json")))
+mark = f"--label transplant-of={sh('docker inspect -f {{.Id}} ledger')[:12]} --json"
+machine = state[0]["MachineID"]
+transplant("forget ledger")
+sh(f"vx machine stop {machine} --force --wait; vx machine remove {machine} --disks all")
+left = {kind: n for kind in ("machine", "disk", "point", "port") if (n := len(json.loads(sh(f"vx {kind} list {mark}"))[kind + "s"]))}
+check(not left and "transplant_" not in sh("nft list tables") and not os.path.exists("/var/lib/transplant/" + mark[len("--label transplant-of="):][:12]), f"nothing is left of it: {left}")
 print(json.dumps({"failed": len(wrong)}))
 sys.exit(1 if wrong else 0)

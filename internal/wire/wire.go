@@ -161,6 +161,15 @@ type Status struct {
 	PID      int
 }
 
+// Idle is what a container that moved has been doing. Its processes may wait for a clock, so none of this says that it
+// would miss nothing if it slept.
+type Idle struct {
+	Quiet  time.Duration // since something was said on any connection
+	Asked  int           // connections on which the other side spoke last, and may wait for an answer
+	Events uint64        // connections and datagrams, since ever
+	CPU    time.Duration // that it used, since ever
+}
+
 // Client reaches the agent of one machine.
 type Client struct {
 	Address string // host:port
