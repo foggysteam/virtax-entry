@@ -131,7 +131,7 @@ seen = world.say("slept")
 check(seen["waiting_ms"] < 1000 and not seen["wrong"], f"hibernated ({down:.1f} s) for {a.asleep:.0f} s and woken ({up:.1f} s): every connection goes on, longest wait {seen['longest_ms']} ms. {seen['wrong'] or ''}")
 now = before.ask(3)
 check(now.get("here") == 3 and now.get("secret") == first["secret"], f"a connection from before the move, through both: {now}")
-last = world.end()
+last = world.end(others=4)  # three times on one connection and once on the other
 check(not last["wrong"], f"after the fork and the hibernation: {last['answered']} requests answered, none lost or repeated, {last['opened']} new connections, none refused. {last['wrong'] or ''}")
 
 # Roll back.

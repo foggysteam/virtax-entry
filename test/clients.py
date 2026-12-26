@@ -1,6 +1,6 @@
 # Load on test/ledger.py, and the judge of it. Connections are opened once and never again, so one that breaks is seen.
 # Prints a line of JSON for each line it reads from its standard input. "mark" starts the measurement of the longest wait anew.
-# "slept" says that the machine has just woken up.
+# "slept" says that the machine has just woken up. "end 4" ends it, and says that somebody else asked 4 times.
 import json, socket, sys, threading, time
 
 host, workers = sys.argv[1], int(sys.argv[2])
@@ -127,7 +127,7 @@ for command in sys.stdin:
         with lock:
             clock.clear()
             wrong[:] = [w for w in wrong if "clock jumped by -" not in w]
-    if command.strip() == "end":
+    if command.startswith("end"):
         # With nothing under way, the program's total has to be exactly what was asked here.
         stop = True
         for t in knockers:
@@ -140,8 +140,9 @@ for command in sys.stdin:
         s = socket.create_connection((host, 7000), 10)
         s.sendall(b"ask\n1\n")
         total = int(s.makefile("r").readline().split()[2])
-        if total != asked + 1 or answered != asked:
-            bad(f"asked {asked}, answered {answered}, and the program counted {total - 1}")
+        total -= 1 + int((command.split() + ["0"])[1])
+        if total != asked or answered != asked:
+            bad(f"asked {asked}, answered {answered}, and the program counted {total}")
     now = time.monotonic()
     with lock:
         waiting = max([now - t for t in busy.values()], default=0)

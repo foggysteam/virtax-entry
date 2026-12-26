@@ -52,7 +52,7 @@ class World:
         self.clients.stdin.flush()
         return json.loads(self.clients.stdout.readline())
 
-    def end(self):
-        last = self.say("end")
+    def end(self, others=0):
+        last = self.say(f"end {others}")
         self.clients.kill()
         return last
