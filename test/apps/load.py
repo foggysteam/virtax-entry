@@ -1,6 +1,6 @@
 # Load on real programs, each through its own protocol and without a client library, so that nothing reconnects behind the
 # test's back. Every connection is opened once. Starts on its own, reads "mark" and "end" like test/clients.py, and judges.
-#   load.py postgres|redis|chat|echo|shared HOST
+#   load.py postgres|redis|chat|echo|shared|maps HOST
 import base64, json, os, random, socket, struct, sys, threading, time
 
 kind, host = sys.argv[1], sys.argv[2]
@@ -325,7 +325,7 @@ def echo():
     final.append(check)
 
 
-def shared():
+def shared(places="24576 shared pages", asked="writes by processes that ended"):
     s, f = connect(5400)
     before, secrets = [0], set()
 
@@ -337,27 +337,28 @@ def shared():
         if int(writes) <= before[0]:
             bad(f"{writes} writes, after {before[0]}")
         before[0] = int(writes)
-        did("looks at 24576 shared pages", time.monotonic() - began)
+        did("looks at " + places, time.monotonic() - began)
         return int(pages)
 
     def look():
         while not stop:
             if pages := ask(b"look"):
-                bad(f"{pages} pages are not as they were written")
+                bad(f"{pages} of {places} are not as they were written")
             time.sleep(1)
     looking = thread("looking", look)
 
     def check():
         looking.join(60)
-        done["writes by processes that ended"] = before[0]
+        done[asked] = before[0]
         if len(secrets) != 1:
             bad(f"{len(secrets)} programs answered")
         if (pages := ask(b"spoil")) != 1:
-            bad(f"one page was spoiled on purpose, and {pages} were found")
+            bad(f"one was spoiled on purpose, and {pages} were found")
     final.append(check)
 
 
-{"postgres": postgres, "redis": redis, "chat": chat, "echo": echo, "shared": shared}[kind]()
+{"postgres": postgres, "redis": redis, "chat": chat, "echo": echo, "shared": shared,
+ "maps": lambda: shared("128 files", "answers")}[kind]()
 for word in sys.stdin:
     if word.strip() == "mark":
         with lock:

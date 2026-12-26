@@ -18,6 +18,7 @@ APPS = {
     "chat": ("node:24-alpine", 8080, f"-v {here}/apps/chat.js:/chat.js:ro", "node /chat.js", "wget -qO- http://127.0.0.1:8080"),
     "echo": ("python:3.13-alpine", "5300/udp", f"-v {here}/apps/echo.py:/echo.py:ro", "python -u /echo.py", "grep -q :14B4 /proc/net/udp"),
     "shared": ("python:3.13-alpine", 5400, f"-v {here}/apps/shared.py:/shared.py:ro", "python -u /shared.py", "grep -q :1518 /proc/net/tcp"),
+    "maps": ("python:3.13-alpine", 5400, f"-v {here}/apps/maps.py:/maps.py:ro", "python -u /maps.py", "grep -q :1518 /proc/net/tcp"),
 }
 
 failed = 0
