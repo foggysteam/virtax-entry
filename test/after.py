@@ -91,6 +91,13 @@ if virtax:
     check("under way" in r.stderr and other.returncode == 0, f"recover leaves a move alone that is under way: {r.stderr.strip()} {said[-200:] if other.returncode else ''}")
     sh("docker rm -f other")
 else:
+    # A move into a machine that is taken is refused, and its clean-up must not touch who lives there.
+    sh("docker rm -f other", check=False)
+    sh("docker run -d --name other python:3.13-alpine sleep 9999")
+    r = run("move", "other", *a.flags)
+    check(r.returncode == 1 and sh("docker inspect -f '{{.State.Running}} {{.State.Paused}}' other") == "true false", f"a machine that is taken refuses a second container: {r.stderr.strip().splitlines()[-1]}")
+    well("after that refusal")
+    sh("docker rm -f other")
     body = json.dumps({"Token": key, "Op": "files", "Args": {}}).encode()
     with socket.create_connection((address, 4787), 10) as s:
         s.sendall(struct.pack(">I", len(body)) + body)

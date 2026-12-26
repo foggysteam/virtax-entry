@@ -22,10 +22,12 @@ def drop(options, machine):
     """Removes a copy: with its machine, or out of a machine that --to names and that stays."""
     if "--to" in options.flags:
         flag = lambda name: options.flags[options.flags.index(name) + 1]
-        body = json.dumps({"Token": open(flag("--token-file")).read().strip(), "Op": "drop", "Args": {}}).encode()
-        with socket.create_connection((flag("--to"), 4787), 10) as s:
-            s.sendall(struct.pack(">I", len(body)) + body)
-            s.recv(1 << 16)
+        def order(op, args):
+            body = json.dumps({"Token": open(flag("--token-file")).read().strip(), "Op": op, "Args": args}).encode()
+            with socket.create_connection((flag("--to"), 4787), 10) as s:
+                s.sendall(struct.pack(">I", len(body)) + body)
+                return json.loads(s.makefile("rb").read()[4:])
+        order("drop", {"Move": order("status", {})["Result"]["Move"]})
     elif machine:
         sh(f"vx machine stop {machine} --force --wait; vx machine remove {machine} --disks all")
         time.sleep(2)  # virtax gives the memory back a moment later, and a small host has no room for the next machine before

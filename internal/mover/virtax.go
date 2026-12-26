@@ -36,7 +36,7 @@ type machine struct {
 	Address string
 	Token   string
 	Made    bool   // by this move, so it goes with it
-	Mark    string // the label on what the move made. Names need not be unique in virtax
+	Mark    string // the move's own mark on what it brings. It is a label in virtax, where names need not be unique
 }
 
 func (x machine) client() wire.Client {
@@ -276,7 +276,7 @@ func (x machine) giveUp(ctx context.Context) error {
 		return nil
 	}
 	if !x.Made {
-		return x.client().Call(ctx, "drop", struct{}{}, nil)
+		return x.client().Call(ctx, "drop", wire.Which{Move: x.Mark}, nil)
 	}
 	var machines struct{ Machines []named }
 	if err := vx(ctx, &machines, "machine", "list", "--label", x.label()); err != nil {

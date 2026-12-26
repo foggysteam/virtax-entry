@@ -222,10 +222,10 @@ func addresses(p wire.Prepare) string {
 
 // release lets the copy speak. The mover calls it only after it opened the gate on the old host, so a packet sent before
 // that would have been dropped there anyway.
-func (a *agent) release(ctx context.Context) error {
+func (a *agent) release(ctx context.Context, args wire.Which) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.state == nil {
+	if a.state == nil || a.state.Move != args.Move {
 		return errors.New("nothing to release")
 	}
 	if err := a.speak(ctx); err != nil {

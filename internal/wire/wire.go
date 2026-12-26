@@ -92,6 +92,7 @@ type Net struct {
 
 // Prepare is everything about the container that does not change while it is copied.
 type Prepare struct {
+	Move       string // which move this is: only it may release or drop what it brought
 	Name       string
 	Spec       json.RawMessage // the runtime's config.json
 	Cgroup     string
@@ -134,7 +135,11 @@ type Restored struct {
 	RestoreMS int64
 }
 
+// Which names the move that a release or a drop is about.
+type Which struct{ Move string }
+
 type Status struct {
+	Move     string
 	Name     string
 	Running  bool
 	Released bool

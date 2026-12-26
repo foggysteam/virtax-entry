@@ -23,7 +23,7 @@ func (j *journal) forward(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	for {
-		err := j.Machine.client().Call(ctx, "release", struct{}{}, nil)
+		err := j.Machine.client().Call(ctx, "release", wire.Which{Move: j.Machine.Mark}, nil)
 		if err == nil || ctx.Err() != nil {
 			return err
 		}

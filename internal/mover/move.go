@@ -156,7 +156,7 @@ func (m *move) run(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		p := wire.Prepare{Name: c.Name, Spec: c.Spec, Cgroup: c.Cgroup, Trees: c.Trees, Ports: c.Ports, Private: c.Private, Names: c.Names, Restart: c.Restart.Name, Retries: c.Restart.MaximumRetryCount, StopSignal: c.Stop, OldHost: self, Machine: m.j.Machine.Address, Keep: !m.j.Machine.Made}
+		p := wire.Prepare{Move: m.j.Machine.Mark, Name: c.Name, Spec: c.Spec, Cgroup: c.Cgroup, Trees: c.Trees, Ports: c.Ports, Private: c.Private, Names: c.Names, Restart: c.Restart.Name, Retries: c.Restart.MaximumRetryCount, StopSignal: c.Stop, OldHost: self, Machine: m.j.Machine.Address, Keep: !m.j.Machine.Made}
 		for _, l := range c.Links {
 			p.Nets = append(p.Nets, l.Net)
 		}
@@ -334,7 +334,7 @@ func (m *move) reachMachine(ctx context.Context) error {
 			return err
 		}
 		token = strings.TrimSpace(string(raw))
-		m.j.Machine = machine{Name: m.To, Address: m.To, Token: token}
+		m.j.Machine = machine{Name: m.To, Address: m.To, Token: token, Mark: newToken()[:16]}
 		if err := m.j.write(); err != nil {
 			return err
 		}

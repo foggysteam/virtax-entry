@@ -234,9 +234,17 @@ func (a *agent) do(conn *net.TCPConn, q wire.Request) (any, error) {
 		}
 		return a.restore(ctx, args)
 	case "release":
-		return nil, a.release(ctx)
+		args, err := decode[wire.Which](q.Args)
+		if err != nil {
+			return nil, err
+		}
+		return nil, a.release(ctx, args)
 	case "drop":
-		return nil, a.drop(ctx)
+		args, err := decode[wire.Which](q.Args)
+		if err != nil {
+			return nil, err
+		}
+		return nil, a.drop(ctx, args)
 	case "status":
 		return a.status(ctx)
 	}
@@ -424,18 +432,18 @@ func (a *agent) status(ctx context.Context) (*wire.Status, error) {
 	defer a.mu.Unlock()
 	s := &wire.Status{}
 	if a.state != nil {
-		s.Name, s.Released, s.Fork, s.PID = a.state.Name, a.state.Released, a.state.Fork, containerPID()
+		s.Move, s.Name, s.Released, s.Fork, s.PID = a.state.Move, a.state.Name, a.state.Released, a.state.Fork, containerPID()
 		s.Running = s.PID > 0 && unix.Kill(s.PID, 0) == nil
 	}
 	return s, nil
 }
 
 // drop removes the copy. The mover asks for it when it gives a move up in a machine it did not make itself.
-func (a *agent) drop(ctx context.Context) error {
+func (a *agent) drop(ctx context.Context, args wire.Which) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.state == nil {
-		return nil
+	if a.state == nil || a.state.Move != args.Move {
+		return nil // nothing of that move is here. What another one brought stays
 	}
 	os.Remove(pidFile) // first: the machine must not end with the copy
 	run.Out(ctx, "runc", "delete", "--force", a.state.Name)

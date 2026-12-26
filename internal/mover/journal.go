@@ -54,7 +54,7 @@ func (j *journal) owner(ctx context.Context) (owner, error) {
 		if err := j.Machine.client().Call(ctx, "status", struct{}{}, &s); err != nil {
 			return "", fmt.Errorf("the gate on this host is gone, and only the machine %s at %s can say whether %s has moved, but it does not answer: %w", j.Machine.Name, j.Machine.Address, j.Container.Name, err)
 		}
-		if s.Released {
+		if s.Released && s.Move == j.Machine.Mark {
 			return moved, nil
 		}
 	}
