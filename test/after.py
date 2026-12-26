@@ -50,6 +50,17 @@ r = run("move", "one", "--rehearse", *a.flags)
 check(r.returncode == 1 and "shares /both with the container two" in r.stderr, f"a volume in use by two containers is not taken apart: {r.stderr.strip()}")
 sh("docker rm -f one two; docker volume rm both")
 
+# What cannot move is refused before anything is touched, with the reason.
+for options, why in [("--privileged", "privileged"), ("--device /dev/null", "devices"), ("-t", "terminal"), ("--network host", "network with host"), ("--network container:ledger", "network with container"),
+                     ("--pid host", "processes with host"), ("--ipc host", "memory segments with host"), ("--uts host", "host's name"), ("--cap-add NET_ADMIN", "CAP_NET_ADMIN")]:
+    sh(f"docker rm -f odd; docker run -d --name odd {options} python:3.13-alpine sleep 9999")
+    r = run("move", "odd", *a.flags)
+    check(r.returncode == 1 and why in r.stderr and sh("docker inspect -f '{{.State.Status}}' odd") == "running", f"refused with {options}: {r.stderr.strip()[-150:]}")
+sh("docker rm -f odd; docker network create --ipv6 six && docker run -d --name odd --network six python:3.13-alpine sleep 9999")
+r = run("move", "odd", *a.flags)
+check(r.returncode == 1 and "IPv6" in r.stderr, f"refused with IPv6: {r.stderr.strip()[-150:]}")
+sh("docker rm -f odd; docker network rm six")
+
 # A helper that has done its work and ends as soon as it runs in the machine is no reason to give up. One that crashes there is.
 HELPER = "import os, signal, time\nkernel = os.uname().release\nif os.fork() == 0:\n  while os.uname().release == kernel: time.sleep(0.001)\n  %s\nwhile True: time.sleep(9)"
 for end, good in ("os._exit(0)", True), ("os.kill(os.getpid(), signal.SIGSEGV)", False):
