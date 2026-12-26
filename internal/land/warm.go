@@ -57,6 +57,28 @@ func (w *warmth) spend(bytes int64) bool {
 	return any
 }
 
+// feed frees the warmed memory while a restore uses it up, until stop is called: there is always a little more than there was at
+// the start, and never much. Every two seconds the host takes back whatever is free. If all of it were free, and the host
+// looked just then, the restore would have to fetch everything again and take three times as long.
+func (w *warmth) feed(free func() int64) (stop func()) {
+	const more = 64 << 20
+	start, end, ended := free(), make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(ended)
+		for {
+			if short := start + more - free(); short > 0 && w.spend(short) {
+				continue
+			}
+			select {
+			case <-end:
+				return
+			case <-time.After(3 * time.Millisecond):
+			}
+		}
+	}()
+	return func() { close(end); <-ended }
+}
+
 // giveBack frees what the move needed and the container does not: what is left of the warmed memory, and the checkpoint. It
 // takes its time. The host takes back everything that was freed in the last two seconds at once, and while it does both have
 // no processor left for the container: on a small server that is 0.2 seconds for each 30 MiB.

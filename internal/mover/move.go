@@ -307,7 +307,7 @@ func (m *move) run(ctx context.Context) error {
 		if err != nil {
 			say("  what its UDP sockets have not read is lost: %v", err)
 		}
-		return errors.Join(m.agent.Call(limited, "restore", wire.Restore{Round: last, Memory: m.needs(), Stdio: c.Stdio, Unread: unread}, &back), <-written)
+		return errors.Join(m.agent.Call(limited, "restore", wire.Restore{Round: last, Stdio: c.Stdio, Unread: unread}, &back), <-written)
 	})
 	if err != nil {
 		return err

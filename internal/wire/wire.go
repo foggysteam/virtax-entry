@@ -125,7 +125,6 @@ type Warm struct {
 
 type Restore struct {
 	Round  int
-	Memory int64    // about how much of it the processes will need
 	Stdio  []string // what the container's first three descriptors were
 	Unread []Datagram
 }

@@ -387,7 +387,7 @@ func (a *agent) restore(ctx context.Context, args wire.Restore) (*wire.Restored,
 	if err != nil {
 		return nil, err
 	}
-	a.warmth.spend(args.Memory)
+	defer a.warmth.feed(func() int64 { return meminfo("MemFree") })()
 	victim("0") // CRIU does not set a score of 0, which most containers have: they would inherit the agent's
 	r := &wire.Restored{Changed: changed, FitMS: time.Since(began).Milliseconds()}
 	began = time.Now()

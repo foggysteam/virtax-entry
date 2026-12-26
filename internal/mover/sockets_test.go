@@ -3,15 +3,31 @@ package mover
 import (
 	"net"
 	"os"
+	"os/exec"
+	"runtime"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
+
+// The first thread stands for the whole process in /proc. It stays with the main goroutine, so that no test takes it to another
+// network and leaves it there.
+func init() { runtime.LockOSThread() }
 
 func TestConnections(t *testing.T) {
 	if os.Getuid() != 0 {
 		t.Skip("needs root")
 	}
-	c := &container{PID: os.Getpid()}
+	// A network of its own, or the sockets of whatever else runs here would be counted too. It belongs to this thread only.
+	runtime.LockOSThread()
+	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
+		t.Skip(err)
+	}
+	if out, err := exec.Command("ip", "link", "set", "lo", "up").CombinedOutput(); err != nil {
+		t.Skipf("%v: %s", err, out)
+	}
+	c := &container{PID: unix.Gettid()}
 	count := func() [3]int {
 		t.Helper()
 		half, unaccepted, unacknowledged, err := c.connections()
