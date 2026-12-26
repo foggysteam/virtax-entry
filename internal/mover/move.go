@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strings"
 	"time"
@@ -87,6 +88,9 @@ func (m *move) step(name string, do func() error) error {
 }
 
 func die(name, when string) {
+	if os.Getenv("TRANSPLANT_HALT") == name+":"+when {
+		unix.Kill(os.Getpid(), unix.SIGSTOP) // a test does something now, and lets it go on
+	}
 	if os.Getenv("TRANSPLANT_DIE") == name+":"+when {
 		unix.Kill(os.Getpid(), unix.SIGKILL)
 		select {}
@@ -124,6 +128,12 @@ func Move(ctx context.Context, o Options) (*Result, error) {
 	who, herr := c.holds(context.WithoutCancel(ctx))
 	if herr != nil {
 		return nil, errors.Join(err, herr)
+	}
+	if who == moved && errors.Is(err, errNeverSpoke) {
+		if herr := c.takeBack(context.WithoutCancel(ctx)); herr != nil {
+			return nil, errors.Join(err, herr)
+		}
+		who = nobody
 	}
 	if who == moved {
 		return &m.r, fmt.Errorf("the container has moved, but: %w. Run: transplant recover", err)
@@ -407,7 +417,7 @@ const (
 // sendMemory copies the memory while the container runs, then again what it wrote meanwhile, until a round is small or does
 // not get smaller. It returns the number of the round that is left for the pause.
 func (m *move) sendMemory(ctx context.Context) (int, error) {
-	before := ckpt.Dumped{}
+	before, topped := ckpt.Dumped{}, false
 	for round := 0; ; round++ {
 		d, err := m.dump(ctx, round, false)
 		if err != nil {
@@ -415,8 +425,16 @@ func (m *move) sendMemory(ctx context.Context) (int, error) {
 		}
 		m.r.Rounds = append(m.r.Rounds, Round{d.Pages, float64(d.FrozenUS) / 1000})
 		m.Say("memory, round %d: %s, with a stop of %.0f ms", round+1, size(int64(d.Pages)*page), float64(d.FrozenUS)/1000)
-		if d.Pages <= fewPages || round+1 == mostRounds || round > 0 && d.Pages > before.Pages*3/4 {
-			return round + 1, nil
+		if d.Pages <= fewPages || round+1 >= mostRounds || round > 0 && d.Pages > before.Pages*3/4 {
+			if topped {
+				return round + 1, nil
+			}
+			// What the rounds have freed went back to the machine's host. So all its free memory is fetched once more, or the
+			// restore would get some that is not there. That takes a while, and a last round makes up for it.
+			topped = true
+			if err := m.agent.Call(ctx, "warm", wire.Warm{Bytes: math.MaxInt64, Leave: 96 << 20}, nil); err != nil {
+				return 0, err
+			}
 		}
 		before = d
 	}

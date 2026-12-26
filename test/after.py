@@ -1,7 +1,7 @@
 # What must hold after a move, when nobody thinks of it any more: a firewall that is loaded anew, an original that somebody
 # starts again, a recover while something else moves, and machines that this tool did not make.
 #   after.py [--transplant PATH] -- FLAGS FOR transplant move
-import argparse, json, os, socket, struct, subprocess, sys, time
+import argparse, json, os, signal, socket, struct, subprocess, sys, time
 
 from moves import World, drop, sh
 
@@ -109,8 +109,7 @@ check(not last["wrong"], f"{last['answered']} requests answered, none lost or re
 
 # Somebody restarts the original, which has not forgotten its address. New clients must get the copy, every time.
 sh("docker unpause ledger; docker restart -t 1 ledger")
-answers = sh("for i in $(seq 30); do ip netns exec outside python3 -c 'import socket; s = socket.create_connection((\"192.0.2.1\", 7000), 5); s.sendall(b\"ask\\n1\\n\"); print(s.makefile().readline())' "
-             "| grep . || echo none; sleep 0.05; done").splitlines()
+answers = sh(f"for i in $(seq 30); do ip netns exec outside python3 {here}/ask.py 192.0.2.1; sleep 0.05; done").splitlines()
 good = [x for x in answers if len(x.split()) == 6 and x.split()[4] == last["last"]]
 runs = sh("docker inspect -f '{{.State.Running}}' ledger")
 check(runs == "true" and len(good) == 30, f"with the original restarted by hand, {len(good)} of {len(answers)} new clients reach the copy {'' if len(good) == 30 else answers[:5]}")
@@ -120,5 +119,36 @@ r = run("forget", "ledger")
 left = sh("nft list tables | grep transplant_; ip -o link | grep ' tp[0-9a-f]'; ip rule | grep fwmark; docker ps -aq --filter name=ledger", check=False)
 check(r.returncode == 0 and not left, f"forget leaves nothing behind {r.stderr} {left}")
 drop(a, machine)
+
+if virtax:
+    # The machine ends exactly between the commit and the release. The copy never spoke, so the original goes on by itself.
+    world = World()
+    halted = subprocess.Popen([a.transplant, "move", "ledger"], env=dict(os.environ, TRANSPLANT_WORKER="1", TRANSPLANT_HALT="commit:before"), stderr=subprocess.PIPE, text=True)
+    while open(f"/proc/{halted.pid}/stat").read().rsplit(")", 1)[1].split()[0] != "T":
+        time.sleep(0.02)
+    sh(f"vx machine stop {json.loads(run('status').stdout)[0]['MachineID']} --force --wait")
+    os.kill(halted.pid, signal.SIGCONT)
+    said = halted.communicate()[1].strip().splitlines()
+    time.sleep(1)
+    last = world.end()
+    left = sh("nft list tables | grep transplant_; ip -o link | grep ' tp[0-9a-f]'; ls /var/lib/transplant/*/journal.json 2>/dev/null; vx machine list --json | jq -r '.machines[].name'", check=False)
+    check(halted.returncode == 1 and not last["wrong"] and last["last"] == os.uname().release and last["secrets"] == 1 and not left,
+          f"the machine ended between commit and release: the original goes on, {last['answered']} requests, none lost, longest wait {last['longest_ms']} ms {said[-2:] if last['wrong'] or left else ''} {last['wrong'] or ''} {left}")
+
+    # The same after the copy has spoken. Now the original must stay silent, and the machine brings the copy back.
+    world = World()
+    subprocess.run([a.transplant, "move", "ledger"], env=dict(os.environ, TRANSPLANT_WORKER="1", TRANSPLANT_DIE="release:after"), capture_output=True)
+    m = json.loads(run("status").stdout)[0]["MachineID"]
+    sh(f"vx machine stop {m} --force --wait")
+    r = run("recover")
+    world.clients.kill()
+    silent = sh(f"ip netns exec outside python3 {here}/ask.py 192.0.2.1")
+    sh(f"vx machine start {m} --wait")
+    again = run("recover")
+    answer = sh(f"ip netns exec outside python3 {here}/ask.py 192.0.2.1")
+    check(r.returncode == 1 and "cannot go on" in r.stderr and silent.startswith("nobody") and again.returncode == 0 and len(answer.split()) == 6 and answer.split()[4] != os.uname().release,
+          f"the machine ended after the copy spoke: the original keeps silent ({silent}), and the machine started again answers ({answer}) {again.stderr if again.returncode else ''}")
+    run("forget", "ledger")
+    drop(a, m)
 print(json.dumps({"failed": len(wrong)}))
 sys.exit(1 if wrong else 0)

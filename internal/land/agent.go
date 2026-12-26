@@ -40,6 +40,7 @@ type agent struct {
 	pages map[int]chan error
 	ports map[int]net.Listener
 	names []io.Closer
+	left  *state // of a copy whose machine ended before it was released
 	warmth
 }
 
@@ -52,7 +53,9 @@ func Agent() error {
 	if raw, err := os.ReadFile(at("state.json")); err == nil {
 		var s state
 		runs := containerPID() > 0
-		if json.Unmarshal(raw, &s) == nil && (runs || s.Released) {
+		if json.Unmarshal(raw, &s) == nil && !runs && !s.Released {
+			a.left = &s
+		} else if s.Name != "" {
 			a.state = &s
 			if runs {
 				err = a.answerNames()

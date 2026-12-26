@@ -22,6 +22,7 @@ type warmth struct {
 const part = 4 << 20
 
 func (w *warmth) gather(bytes, leave int64) {
+	victim("1000")
 	count := min(bytes, meminfo("MemFree")-leave) / part
 	var next atomic.Int64
 	var all sync.WaitGroup
@@ -57,10 +58,12 @@ func (w *warmth) spend(bytes int64) bool {
 // takes its time. The host takes back everything that was freed in the last two seconds at once, and while it does the
 // container waits, which can be longer than it waited for the whole move.
 func (w *warmth) giveBack() {
-	const each = 500 * time.Millisecond
 	pause := func() {
-		if meminfo("MemAvailable") > meminfo("MemTotal")/8 { // or else somebody needs it now
-			time.Sleep(each)
+		for range 10 {
+			if meminfo("MemAvailable") < meminfo("MemTotal")/8 {
+				return // somebody needs it now
+			}
+			time.Sleep(50 * time.Millisecond)
 		}
 	}
 	for w.spend(part) {
@@ -87,4 +90,11 @@ func (w *warmth) giveBack() {
 		f.Close()
 	}
 	unix.Unmount(at("images"), unix.MNT_DETACH)
+	victim("0")
+}
+
+// victim says how much rather than others the kernel should end this process when memory runs out. While it holds memory
+// that is good for nothing but speed, that must never cost the container its life. The agent starts again, and holds none.
+func victim(score string) {
+	os.WriteFile("/proc/self/oom_score_adj", []byte(score), 0)
 }

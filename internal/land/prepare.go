@@ -225,6 +225,19 @@ func addresses(p wire.Prepare) string {
 func (a *agent) release(ctx context.Context, args wire.Which) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.state == nil && a.left != nil && a.left.Move == args.Move {
+		// The machine ended in the middle, after the copy may have spoken. Its memory is lost, its files are not.
+		a.state, a.left = a.left, nil
+		a.state.Released = true
+		if err := a.save(); err != nil {
+			return err
+		}
+		if err := a.startAgain(ctx); err != nil {
+			return err
+		}
+		a.openPorts()
+		return nil
+	}
 	if a.state == nil || a.state.Move != args.Move {
 		return errors.New("nothing to release")
 	}
@@ -232,7 +245,11 @@ func (a *agent) release(ctx context.Context, args wire.Which) error {
 		return err
 	}
 	if !a.state.Released { // the mover asks again when it is not sure
-		go a.warmth.giveBack()
+		go func() {
+			// What the restore did not need after all is taken again, before the host fetches it all at once.
+			a.warmth.gather(128<<20, meminfo("MemTotal")/16)
+			a.warmth.giveBack()
+		}()
 	}
 	a.state.Released = true
 	a.openPorts()

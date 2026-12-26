@@ -69,6 +69,29 @@ def leftovers():
     return found
 
 
+def gone(world, s):
+    """The machine ended after the container had moved into it, so its memory is lost, as with any computer. What still has to
+    hold: the original keeps silent, and the machine, started again, brings the container back from its files."""
+    trial.held = trial.new = 0
+    before = world.say("look")
+    time.sleep(1)
+    after = world.say("look")
+    world.clients.kill()
+    if after["answered"] != before["answered"]:
+        return [f"somebody answers although the machine is gone: {after}"]
+    sh(f"vx machine start {s['MachineID']} --wait")
+    began, answer = time.time(), ""
+    while time.time() - began < 30:
+        recovered = subprocess.run([a.transplant, "recover"], capture_output=True, text=True)
+        answer = sh(f"ip netns exec outside python3 {here}/ask.py 192.0.2.1", check=False)
+        if len(answer.split()) == 6:
+            break
+        time.sleep(0.2)
+    if recovered.returncode or len(answer.split()) != 6 or answer.split()[4] == os.uname().release:
+        return [f"started again, the machine does not bring it back: {answer} {recovered.stderr}"]
+    return []
+
+
 def trial(world, how, when, guard=True):
     """One move that is killed. Returns who has the connection afterwards, and what is wrong."""
     env = dict(os.environ, PYTHONUNBUFFERED="1")
@@ -117,6 +140,9 @@ def trial(world, how, when, guard=True):
     wrong = [f"recover: {recovered.stderr}"] if recovered.returncode else []
     s = status()
     owner = s["Owner"] if s else "original"
+    trial.gone = how == "the machine" and owner == "moved"
+    if trial.gone:
+        return owner, gone(world, s)
     # A test that kills nothing passes always. So the kill has to have landed, and where it landed says who must have won.
     if how == "step":
         if move.returncode != (3 if guard else -signal.SIGKILL):
@@ -168,7 +194,7 @@ if a.random:
         how = hows[i % len(hows)]
         plan.append((how, rng.uniform(0, took["copy"] * 0.8 if how == "mid-dump" else 0.03 if how == "mid-round" else span * 1.02), True))
 rng.shuffle(plan)
-tally, hits, failed, waits, requests = collections.Counter(), collections.Counter(), 0, [], 0
+tally, hits, failed, lost, waits, requests = collections.Counter(), collections.Counter(), 0, 0, [], 0
 for i, (how, when, guard) in enumerate(plan):
     if a.seconds and time.time() - began > a.seconds:
         print(f"stopped by the clock after {i} of {len(plan)}")
@@ -177,15 +203,18 @@ for i, (how, when, guard) in enumerate(plan):
     tally[owner] += 1
     waits.append(getattr(trial, "held", 0))
     label = when if how == "step" else f"{how} at {when:.3f} s"
-    print(f"{'FAIL' if wrong else 'ok  '} {i + 1:3} {label:28} {'' if guard else 'no guard':9} -> {owner}, longest wait {waits[-1]} ms, new connections {trial.new} ms{'' if trial.hit else ', the kill hit nothing'}{', sockets mended' if trial.mended else ''}", flush=True)
+    print(f"{'FAIL' if wrong else 'gone' if trial.gone else 'ok  '} {i + 1:3} {label:28} {'' if guard else 'no guard':9} -> {owner}, longest wait {waits[-1]} ms, new connections {trial.new} ms{'' if trial.hit else ', the kill hit nothing'}{', sockets mended' if trial.mended else ''}", flush=True)
     hits["missed" if not trial.hit else "mended" if trial.mended else "hit"] += 1
     for w in wrong:
         print("       ", w)
     if wrong:
         failed += 1
         print("        " + open("/tmp/chaos.log").read().replace("\n", "\n        "))
+    if trial.gone:
+        lost += 1
+        print("         its machine was ended after the move: the memory is gone, the original kept silent, and the machine started again brings it back from its files")
     if owner != "original" or wrong or i + 1 == len(plan):
-        last = world.end()
+        last = {"answered": 0, "wrong": []} if trial.gone else world.end()
         requests += last["answered"]
         if new := [w for w in last["wrong"] if w not in wrong]:
             failed += 1
@@ -197,5 +226,5 @@ for i, (how, when, guard) in enumerate(plan):
             drop(a, s.get("MachineID") if owner == "moved" else None)
         if i + 1 < len(plan):
             world = World(workers=a.workers)
-print(json.dumps({"kills": sum(tally.values()), "failed": failed, "ended": dict(tally), "landed": dict(hits), "requests_answered": requests, "longest_wait_ms": max(waits, default=0), "seed": a.seed, "seconds": round(time.time() - began)}))
+print(json.dumps({"kills": sum(tally.values()), "failed": failed, "gone_with_their_machine": lost, "ended": dict(tally), "landed": dict(hits), "requests_answered": requests, "longest_wait_ms": max(waits, default=0), "seed": a.seed, "seconds": round(time.time() - began)}))
 sys.exit(1 if failed else 0)

@@ -167,10 +167,28 @@ func (c *container) closeGate(ctx context.Context) error {
 // commit is the point of no return.
 func (c *container) commit(ctx context.Context) error {
 	script := fmt.Sprintf("delete chain netdev %[1]s nobody\nadd chain netdev %[1]s moved\n", c.table())
-	for i := range c.Links {
+	for i, l := range c.Links {
 		script += fmt.Sprintf("delete chain netdev %[1]s new_in_%[2]d\ndelete chain netdev %[1]s new_out_%[2]d\n", c.table(), i)
+		// From here on the copy may speak. Whether it ever did can matter: see neverSpoke.
+		script += fmt.Sprintf("add chain netdev %[1]s heard_%[2]d { type filter hook ingress device %[3]q priority 0; }\nadd rule netdev %[1]s heard_%[2]d counter\n", c.table(), i, l.Tunnel)
 	}
 	return nft(ctx, script)
+}
+
+// heard says whether anything came from the copy since the commit. If that cannot be told, it says yes.
+func (c *container) heard(ctx context.Context) bool {
+	for i := range c.Links {
+		out, err := run.Out(ctx, "nft", "list", "chain", "netdev", c.table(), fmt.Sprintf("heard_%d", i))
+		if err != nil || !strings.Contains(out, "counter packets 0 ") {
+			return true
+		}
+	}
+	return false
+}
+
+// takeBack ends the copy's ownership, but does not give it to the original yet: undo does.
+func (c *container) takeBack(ctx context.Context) error {
+	return nft(ctx, fmt.Sprintf("delete chain netdev %[1]s moved\nadd chain netdev %[1]s nobody\n", c.table()))
 }
 
 // rebuild makes the gate and the tunnels of a finished move again, after something on this host wiped them.

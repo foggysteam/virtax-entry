@@ -24,12 +24,20 @@ func (j *journal) forward(ctx context.Context) error {
 	defer cancel()
 	for {
 		err := j.Machine.client().Call(ctx, "release", wire.Which{Move: j.Machine.Mark}, nil)
-		if err == nil || ctx.Err() != nil {
-			return err
+		if err == nil {
+			return nil
+		}
+		if j.neverSpoke(ctx) {
+			return fmt.Errorf("%w: %w", errNeverSpoke, err)
+		}
+		if ctx.Err() != nil {
+			return fmt.Errorf("the copy was heard, or may have been, so the original cannot go on for it. If machine %s is stopped, start it: %w", j.Machine.Name, err)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
 }
+
+var errNeverSpoke = errors.New("the machine ended right after the commit, and nothing was ever heard from the copy")
 
 // undo gives the connection back to the original and removes every trace of the move. It may be repeated, and it does not
 // matter how far the move had come, as long as it was not committed.
@@ -161,7 +169,13 @@ func Recover(ctx context.Context, dir string, say func(string, ...any)) error {
 		return c.rebuild(ctx, j.Machine.Address)
 	}
 	say("%s: stopped after the commit. The copy goes on", c.Name)
-	if err := j.forward(ctx); err != nil {
+	if err := j.forward(ctx); errors.Is(err, errNeverSpoke) {
+		say("%s: %v. The original goes on", c.Name, err)
+		if err := c.takeBack(ctx); err != nil {
+			return err
+		}
+		return j.undo(ctx, say)
+	} else if err != nil {
 		return err
 	}
 	c.endOriginal(ctx)

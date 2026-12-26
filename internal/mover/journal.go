@@ -148,6 +148,24 @@ func holders(dir string) []int {
 	return pids
 }
 
+// neverSpoke says that the copy is gone and that nothing of it was ever heard, although the move was committed. Then, and
+// only then, the original may still go on: every packet of the copy would have come through this host. The machine has to be
+// down, or to say itself that the copy does not run, so that it cannot begin to speak now.
+func (j *journal) neverSpoke(ctx context.Context) bool {
+	var s wire.Status
+	if err := j.Machine.client().Call(ctx, "status", struct{}{}, &s); err == nil {
+		if s.Running {
+			return false
+		}
+	} else {
+		var now struct{ Phase string }
+		if !j.Machine.Made || j.Machine.ID == "" || vx(ctx, &now, "machine", "get", j.Machine.ID) != nil || now.Phase != "stopped" {
+			return false
+		}
+	}
+	return !j.Container.heard(ctx)
+}
+
 // flush writes out what this host still holds back for the disk. Later, while the container stands still, Docker and this
 // program both have to wait for the disk, and it should not be busy with old work then.
 func flush(limit time.Duration) {
