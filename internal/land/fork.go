@@ -50,12 +50,25 @@ func ownAddress() string {
 // becomeFork swaps each tunnel for a pair of interfaces that ends in this machine. The container keeps its addresses, new
 // connections leave under the fork's own address, and the original's connections are reset when the fork tries to use them.
 func (a *agent) becomeFork(ctx context.Context, own string) error {
-	s := a.state
-	s.Fork, s.Machine = true, own
-	// It must not be able to speak to the original's agent, or to other forks.
-	os.WriteFile(at("token"), []byte(rand.Text()+rand.Text()), 0o600)
-	if err := a.save(); err != nil {
+	if err := a.nowFork(own); err != nil {
 		return err
+	}
+	return a.forkNetwork(ctx)
+}
+
+func (a *agent) nowFork(own string) error {
+	a.state.Fork, a.state.Machine = true, own
+	// It must not be able to speak to the original's agent, or to other forks.
+	if err := os.WriteFile(at("token"), []byte(rand.Text()+rand.Text()), 0o600); err != nil {
+		return err
+	}
+	return a.save()
+}
+
+func (a *agent) forkNetwork(ctx context.Context) error {
+	s := a.state
+	for i := range s.Nets {
+		run.Out(ctx, "ip", "link", "del", fmt.Sprintf("fk%d", i)) // left from before the container started again
 	}
 	var outside, inside, rules strings.Builder
 	for i, n := range s.Nets {
@@ -132,13 +145,18 @@ func (a *agent) openPorts() {
 	}
 }
 
-// dialInside connects from within the container's network namespace. The thread that entered it is thrown away afterwards.
-func dialInside(address string) (net.Conn, error) {
-	type result struct {
-		conn net.Conn
-		err  error
-	}
-	got := make(chan result, 1)
+// dialInside connects from within the container's network namespace.
+func dialInside(address string) (conn net.Conn, err error) {
+	err = inside(func() (err error) {
+		conn, err = net.DialTimeout("tcp4", address, 3*time.Second)
+		return err
+	})
+	return conn, err
+}
+
+// inside does something within the container's network namespace. The thread that entered it is thrown away afterwards.
+func inside(do func() error) error {
+	done := make(chan error, 1)
 	go func() {
 		runtime.LockOSThread()
 		ns, err := os.Open("/run/netns/" + netns)
@@ -146,13 +164,10 @@ func dialInside(address string) (net.Conn, error) {
 			err = unix.Setns(int(ns.Fd()), unix.CLONE_NEWNET)
 			ns.Close()
 		}
-		if err != nil {
-			got <- result{err: err}
-			return
+		if err == nil {
+			err = do()
 		}
-		conn, err := net.DialTimeout("tcp4", address, 3*time.Second)
-		got <- result{conn, err}
+		done <- err
 	}()
-	r := <-got
-	return r.conn, r.err
+	return <-done
 }

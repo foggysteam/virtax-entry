@@ -92,16 +92,20 @@ type Net struct {
 
 // Prepare is everything about the container that does not change while it is copied.
 type Prepare struct {
-	Name    string
-	Spec    json.RawMessage // the runtime's config.json
-	Cgroup  string
-	Trees   []Tree
-	Nets    []Net
-	Ports   []int
-	OldHost string // where the tunnels lead
-	Machine string // this machine's own address: when it changes, this is a fork
-	Private []int  // ports that only this machine itself may reach: those that were not published to the outside
-	Keep    bool   // the machine was here before the move, and may be told to drop the container again
+	Name       string
+	Spec       json.RawMessage // the runtime's config.json
+	Cgroup     string
+	Trees      []Tree
+	Nets       []Net
+	Ports      []int
+	OldHost    string              // where the tunnels lead
+	Machine    string              // this machine's own address: when it changes, this is a fork
+	Private    []int               // ports that only this machine itself may reach: those that were not published to the outside
+	Names      map[string][]string // addresses of the containers that Docker let this one find by name, if it did
+	Restart    string              // Docker's restart policy
+	Retries    int
+	StopSignal int
+	Keep       bool // the machine was here before the move, and may be told to drop the container again
 }
 
 type Files struct {

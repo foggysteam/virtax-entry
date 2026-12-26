@@ -43,8 +43,10 @@ type container struct {
 	Masked   []string
 	Stdio    []string
 	Restart  restartPolicy
-	OneTime  bool  // docker run --rm
-	Memory   int64 // what its processes hold, without the files the kernel keeps for them
+	Stop     int                 // the signal that ends it
+	Names    map[string][]string // who it finds by name through Docker, if it does
+	OneTime  bool                // docker run --rm
+	Memory   int64               // what its processes hold, without the files the kernel keeps for them
 }
 
 func (c *container) short() string { return c.ID[:12] }
@@ -93,6 +95,14 @@ func examine(ctx context.Context, name string) (*container, error) {
 	if err := c.readLinks(ctx); err != nil {
 		return nil, fmt.Errorf("%s: %w", name, err)
 	}
+	if err := c.readNames(ctx, i); err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	if n, err := strconv.Atoi(i.Config.StopSignal); err == nil {
+		c.Stop = n
+	} else {
+		c.Stop = int(unix.SignalNum("SIG" + strings.TrimPrefix(strings.ToUpper(i.Config.StopSignal), "SIG")))
+	}
 	public := map[int]bool{}
 	for port := range i.Config.ExposedPorts {
 		public[tcpPort(port)] = false
@@ -136,6 +146,42 @@ func tcpPort(name string) int {
 		return 0
 	}
 	return port
+}
+
+// readNames notes the containers that this one finds by name. Docker offers that on the networks that users make, and says so
+// by naming itself as the name server.
+func (c *container) readNames(ctx context.Context, i *inspected) error {
+	raw, err := os.ReadFile(i.ResolvConfPath)
+	if err != nil || !strings.Contains(string(raw), "127.0.0.11") {
+		return nil
+	}
+	c.Names = map[string][]string{}
+	for _, on := range i.NetworkSettings.Networks {
+		var network struct{ Containers map[string]struct{} }
+		if err := engine(ctx, "GET", "/networks/"+on.NetworkID, nil, &network); err != nil {
+			return err
+		}
+		for id := range network.Containers {
+			peer, err := inspect(ctx, id)
+			if errors.Is(err, errNotThere) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			for _, e := range peer.NetworkSettings.Networks {
+				if e.NetworkID != on.NetworkID || e.IPAddress == "" {
+					continue
+				}
+				for _, name := range slices.Concat([]string{strings.TrimPrefix(peer.Name, "/"), peer.ID[:12]}, e.Aliases, e.DNSNames) {
+					if name = strings.ToLower(name); !slices.Contains(c.Names[name], e.IPAddress) {
+						c.Names[name] = append(c.Names[name], e.IPAddress)
+					}
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func (c *container) readBundle() error {

@@ -40,6 +40,7 @@ type agent struct {
 	state *state
 	pages map[int]chan error
 	ports map[int]net.Listener
+	names []io.Closer
 }
 
 func at(parts ...string) string { return filepath.Join(append([]string{base}, parts...)...) }
@@ -48,11 +49,22 @@ func images(round int) string   { return at("images", strconv.Itoa(round)) }
 // Agent serves the mover until it is killed.
 func Agent() error {
 	a := &agent{pages: map[int]chan error{}, ports: map[int]net.Listener{}}
-	if raw, err := os.ReadFile(at("state.json")); err == nil && containerPID() > 0 {
+	if raw, err := os.ReadFile(at("state.json")); err == nil {
 		var s state
-		if json.Unmarshal(raw, &s) == nil {
+		runs := containerPID() > 0
+		if json.Unmarshal(raw, &s) == nil && (runs || s.Released) {
 			a.state = &s
-			a.openPorts()
+			if runs {
+				err = a.answerNames()
+			} else {
+				err = a.startAgain(context.Background())
+			}
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "transplant:", err)
+			}
+			if s.Released {
+				a.openPorts()
+			}
 		}
 	}
 	listener, err := net.Listen("tcp4", fmt.Sprintf(":%d", wire.Port))
@@ -74,10 +86,28 @@ func (a *agent) save() error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(at("state.json.new"), raw, 0o600); err != nil {
+	f, err := os.OpenFile(at("state.json.new"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
 		return err
 	}
-	return os.Rename(at("state.json.new"), at("state.json"))
+	if _, err = f.Write(raw); err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	if err := os.Rename(at("state.json.new"), at("state.json")); err != nil {
+		return err
+	}
+	dir, err := os.Open(base)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
 }
 
 func (a *agent) serve(conn *net.TCPConn) {
@@ -428,21 +458,27 @@ func (a *agent) drop(ctx context.Context) error {
 	}
 	os.Remove(pidFile) // first: the machine must not end with the copy
 	run.Out(ctx, "runc", "delete", "--force", a.state.Name)
-	for _, n := range a.state.Nets {
-		// By name: a namespace goes away in its own time, and until then the tunnel's number is taken.
-		run.Out(ctx, "ip", "-n", netns, "link", "del", n.Name)
-	}
-	run.Out(ctx, "ip", "netns", "del", netns)
+	a.stopNames()
+	a.disconnect(ctx)
 	for port, l := range a.ports {
 		l.Close()
 		delete(a.ports, port)
 	}
 	a.state = nil
 	os.Remove(at("state.json"))
-	return clean(ctx)
+	return clean()
 }
 
-func clean(ctx context.Context) error {
+// disconnect takes the container's network away.
+func (a *agent) disconnect(ctx context.Context) {
+	for _, n := range a.state.Nets {
+		// By name: a namespace goes away in its own time, and until then the tunnel's number is taken.
+		run.Out(ctx, "ip", "-n", netns, "link", "del", n.Name)
+	}
+	run.Out(ctx, "ip", "netns", "del", netns)
+}
+
+func unmount() {
 	for i := 1; i < 256; i++ {
 		if unix.Unmount(tree(i), unix.MNT_DETACH) != nil {
 			if _, err := os.Lstat(tree(i)); err != nil {
@@ -452,6 +488,10 @@ func clean(ctx context.Context) error {
 	}
 	unix.Unmount(at("binds"), unix.MNT_DETACH)
 	unix.Unmount(at("images"), unix.MNT_DETACH)
+}
+
+func clean() error {
+	unmount()
 	for _, dir := range []string{"rootfs", "binds", "images", "bundle", "work"} {
 		if err := os.RemoveAll(at(dir)); err != nil {
 			return err

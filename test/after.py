@@ -1,0 +1,103 @@
+# What must hold after a move, when nobody thinks of it any more: a firewall that is loaded anew, an original that somebody
+# starts again, a recover while something else moves, and machines that this tool did not make.
+#   after.py [--transplant PATH] -- FLAGS FOR transplant move
+import argparse, json, os, socket, struct, subprocess, sys, time
+
+from moves import World, drop, sh
+
+here = os.path.dirname(os.path.abspath(__file__))
+p = argparse.ArgumentParser()
+p.add_argument("--transplant", default=os.path.join(here, "..", "out", "transplant"))
+p.add_argument("flags", nargs="*")
+a = p.parse_args()
+virtax, wrong = "--to" not in a.flags, []
+
+
+def check(good, text):
+    print(f"{'ok   ' if good else 'FAIL '} {text}", flush=True)
+    if not good:
+        wrong.append(text)
+
+
+def run(*args):
+    return subprocess.run([a.transplant, *args], capture_output=True, text=True)
+
+
+def well(what):
+    """The clients are answered, by the copy, and nothing was lost."""
+    before = world.say("mark")
+    time.sleep(1.5)
+    now = world.say("look")
+    good = not now["wrong"] and now["answered"] > before["answered"] + 50 and now["secrets"] == 1 and list(now["kernels"]) == [now["last"]] and now["last"] != os.uname().release
+    check(good, f"{what}: {now['answered'] - before['answered']} answers in 1.5 s, longest wait {now['longest_ms']} ms {'' if good else now}")
+
+
+world = World()
+if virtax:
+    # Somebody else's machine, with the very name that the move is asked to use.
+    network = sh("vx network list --json | jq -r '.networks[]|select(.name==\"transplant\").id'") or json.loads(sh("vx network create --name transplant --json"))["id"]
+    disk = json.loads(sh("vx disk from-image docker.io/library/busybox:1.37 --name theirs --json"))["id"]
+    sh(f"vx disk wait {disk}")
+    theirs = json.loads(sh(f"vx machine create {disk} --name theirs --cpus 1 --memory 512M --net eth0={network} --wait --json -- sleep 99999"))["id"]
+    r = run("move", "ledger", "--name", "theirs", "--rehearse")
+    phase = json.loads(sh(f"vx machine get {theirs} --json"))
+    check(r.returncode == 0 and "running" in json.dumps(phase), f"a rehearsal under a name that is taken leaves the other machine alone {r.stderr[-300:] if r.returncode else ''}")
+    drop(a, theirs)
+
+r = run("move", "ledger", "--json", *a.flags)
+if r.returncode:
+    raise SystemExit(r.stderr)
+machine, address = json.loads(r.stdout)["machine"], json.loads(r.stdout)["address"]
+well("after the move")
+
+r = run("recover")
+check(r.returncode == 0 and not r.stderr, f"recover has nothing to do {r.stderr}")
+
+table = next(t for t in sh("nft list tables netdev").split() if t.startswith("transplant_"))
+sh(f"nft delete table netdev {table}; nft delete table inet {table}; nft delete table bridge {table}", check=False)
+state = json.loads(run("status").stdout)[0]
+check(state["Owner"] == "moved", f"with its firewall rules gone, the host still knows who has the connection: {state['Owner']}")
+r = run("recover")
+check(r.returncode == 0 and "made again" in r.stderr and "chain moved" in sh(f"nft list table netdev {table}"), f"recover makes them again: {r.stderr.strip()}")
+well("after the firewall was wiped")
+
+sh("ip link del $(ip -o link show type vxlan | grep -o 'tp[0-9a-f]*' | head -1)")
+sh(f"nft delete table netdev {table}")
+r = run("recover")
+check(r.returncode == 0, f"the tunnel gone too: {r.stderr.strip()}")
+well("after the tunnel was lost")
+
+# The old copy, started again beside the new one.
+sh("docker unpause ledger")
+time.sleep(1)
+well("with the original unpaused by hand")
+sh("docker pause ledger")
+
+# A second container moves while somebody runs recover for the first.
+key = open(a.flags[a.flags.index("--token-file") + 1]).read().strip() if not virtax else ""
+if virtax:
+    sh("docker rm -f other", check=False)
+    sh("docker run -d --name other python:3.13-alpine python -c 'import time; time.sleep(9999)'")
+    other = subprocess.Popen([a.transplant, "move", "other", "--rehearse"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    time.sleep(3)
+    r = run("recover")
+    said = other.communicate()[1]
+    check("under way" in r.stderr and other.returncode == 0, f"recover leaves a move alone that is under way: {r.stderr.strip()} {said[-200:] if other.returncode else ''}")
+    sh("docker rm -f other")
+else:
+    body = json.dumps({"Token": key, "Op": "files", "Args": {}}).encode()
+    with socket.create_connection((address, 4787), 10) as s:
+        s.sendall(struct.pack(">I", len(body)) + body)
+        answer = s.recv(4096).decode(errors="replace")
+    check("no more orders" in answer, f"the machine takes no more files, even with the token: {answer[4:]}")
+
+last = world.end()
+check(not last["wrong"], f"{last['answered']} requests answered, none lost or repeated {last['wrong'] or ''}")
+
+# Forget: nothing of the move is left on this host.
+r = run("forget", "ledger")
+left = sh("nft list tables | grep transplant_; ip -o link | grep ' tp[0-9a-f]'; ip rule | grep fwmark; docker ps -aq --filter name=ledger", check=False)
+check(r.returncode == 0 and not left, f"forget leaves nothing behind {r.stderr} {left}")
+drop(a, machine)
+print(json.dumps({"failed": len(wrong)}))
+sys.exit(1 if wrong else 0)

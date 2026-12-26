@@ -35,7 +35,15 @@ type inspected struct {
 	}
 	Config struct {
 		Tty          bool
+		StopSignal   string
 		ExposedPorts map[string]struct{}
+	}
+	ResolvConfPath  string
+	NetworkSettings struct {
+		Networks map[string]struct {
+			NetworkID, IPAddress string
+			Aliases, DNSNames    []string
+		}
 	}
 	HostConfig struct {
 		NetworkMode, PidMode, IpcMode, UTSMode, UsernsMode string

@@ -25,7 +25,7 @@ func (a *agent) prepare(ctx context.Context, p wire.Prepare) error {
 	if a.state != nil {
 		return errors.New("this machine already holds a container")
 	}
-	if err := clean(ctx); err != nil {
+	if err := clean(); err != nil {
 		return err
 	}
 	for _, dir := range []string{"rootfs", "binds", "images", "bundle"} {
@@ -37,22 +37,8 @@ func (a *agent) prepare(ctx context.Context, p wire.Prepare) error {
 	if err := unix.Mount("images", at("images"), "tmpfs", unix.MS_NOSUID|unix.MS_NODEV, "size=100%,mode=700"); err != nil {
 		return err
 	}
-	// The runtime mounts volumes as slaves, and a slave needs a shared mount to belong to.
-	if err := unix.Mount(at("binds"), at("binds"), "", unix.MS_BIND, ""); err != nil {
+	if err := mounts(p); err != nil {
 		return err
-	}
-	if err := unix.Mount("", at("binds"), "", unix.MS_SHARED, ""); err != nil {
-		return err
-	}
-	for i, t := range p.Trees {
-		if t.Memory > 0 {
-			if err := os.MkdirAll(tree(i), 0o755); err != nil {
-				return err
-			}
-			if err := unix.Mount("shm", tree(i), "tmpfs", unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, fmt.Sprintf("size=%d", t.Memory)); err != nil {
-				return err
-			}
-		}
 	}
 	s := &state{Prepare: p}
 	spec, masked, sysctls, err := bundle(p)
@@ -74,7 +60,32 @@ func (a *agent) prepare(ctx context.Context, p wire.Prepare) error {
 		return err
 	}
 	a.state = s
+	if err := a.answerNames(); err != nil {
+		return err
+	}
 	return a.save()
+}
+
+// mounts makes the places that the container's volumes come from.
+func mounts(p wire.Prepare) error {
+	// The runtime mounts volumes as slaves, and a slave needs a shared mount to belong to.
+	if err := unix.Mount(at("binds"), at("binds"), "", unix.MS_BIND, ""); err != nil {
+		return err
+	}
+	if err := unix.Mount("", at("binds"), "", unix.MS_SHARED, ""); err != nil {
+		return err
+	}
+	for i, t := range p.Trees {
+		if t.Memory > 0 {
+			if err := os.MkdirAll(tree(i), 0o755); err != nil {
+				return err
+			}
+			if err := unix.Mount("shm", tree(i), "tmpfs", unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, fmt.Sprintf("size=%d", t.Memory)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // bundle fits the runtime's own description of the container to this machine.
@@ -217,17 +228,23 @@ func (a *agent) release(ctx context.Context) error {
 	if a.state == nil {
 		return errors.New("nothing to release")
 	}
-	var lines strings.Builder
-	for _, n := range a.state.Nets {
-		if n.Gateway != "" {
-			fmt.Fprintf(&lines, "neigh replace %s lladdr %s dev %s nud reachable\n", n.Gateway, n.GatewayMAC, n.Name)
-		}
-	}
-	if _, err := run.In(ctx, lines.String(), "ip", "-n", netns, "-batch", "-"); err != nil {
+	if err := a.speak(ctx); err != nil {
 		return err
 	}
 	a.state.Released = true
 	a.openPorts()
 	go unix.Unmount(at("images"), unix.MNT_DETACH)
 	return a.save()
+}
+
+// speak tells the container's network the gateway's hardware address, for which its first packets wait.
+func (a *agent) speak(ctx context.Context) error {
+	var lines strings.Builder
+	for _, n := range a.state.Nets {
+		if n.Gateway != "" {
+			fmt.Fprintf(&lines, "neigh replace %s lladdr %s dev %s nud reachable\n", n.Gateway, n.GatewayMAC, n.Name)
+		}
+	}
+	_, err := run.In(ctx, lines.String(), "ip", "-n", netns, "-batch", "-")
+	return err
 }

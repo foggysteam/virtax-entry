@@ -1,0 +1,136 @@
+# A stack on a network of its own, as docker compose makes one: visitors -> web -> store, each found by name. Only web moves.
+# Then web ends, its machine stops and starts, and its machine loses its power: each time it has to come back by itself.
+#   stack.py [--transplant PATH] -- FLAGS FOR transplant move
+import argparse, http.client, json, os, subprocess, sys, time, urllib.request
+
+from moves import drop, here, sh
+
+p = argparse.ArgumentParser()
+p.add_argument("--transplant", default=os.path.join(here, "..", "out", "transplant"))
+p.add_argument("flags", nargs="*")
+a = p.parse_args()
+virtax, wrong = "--to" not in a.flags, []
+
+# In a container of the same stack: asks web by name, a new connection each time, and prints what it saw when told to.
+VISITOR = r'''
+import http.client, json, sys, threading, time
+seen, lock = {"answers": 0, "errors": [], "longest_ms": 0, "last": 0, "backwards": 0}, threading.Lock()
+def visit():
+    while True:
+        began = time.monotonic()
+        try:
+            c = http.client.HTTPConnection("web", 80, timeout=5)
+            c.request("GET", "/count")
+            n = json.loads(c.getresponse().read())["count"]
+            with lock:
+                seen["answers"] += 1
+                seen["backwards"] += n <= seen["last"]
+                seen["last"] = n
+        except Exception as e:
+            with lock:
+                seen["errors"].append(f"{type(e).__name__}: {e}"[:80])
+            time.sleep(0.05)
+        seen["longest_ms"] = max(seen["longest_ms"], round((time.monotonic() - began) * 1000))
+threading.Thread(target=visit, daemon=True).start()
+for line in sys.stdin:
+    with lock:
+        print(json.dumps(seen), flush=True)
+        seen.update(answers=0, errors=[], longest_ms=0)
+'''
+
+
+def check(good, text):
+    print(f"{'ok   ' if good else 'FAIL '} {text}", flush=True)
+    if not good:
+        wrong.append(text)
+
+
+def visits(seconds=0):
+    if seconds:
+        look()
+        time.sleep(seconds)
+    return look()
+
+
+def look():
+    visitor.stdin.write("\n")
+    visitor.stdin.flush()
+    return json.loads(visitor.stdout.readline())
+
+
+def get(path):
+    """From this host, through the published port."""
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:8080/{path}", timeout=5 if virtax else 15) as r:
+            return json.loads(r.read())
+    except (OSError, http.client.HTTPException):
+        return {}
+
+
+def back(old, what, limit=60):
+    """Waits until web answers in a new life, with its files, its name and its store."""
+    began = time.monotonic()
+    while time.monotonic() - began < limit:
+        now = get("kept")
+        if now and now["life"] != old:
+            took = time.monotonic() - began
+            seen = visits(1.5)
+            good = now["kept"] == notes and seen["answers"] > 20 and not seen["errors"] and now["kernel"] == there
+            check(good, f"{what}: back after {took:.1f} s with its files, {seen['answers']} answers by name in 1.5 s {'' if good else (now, notes, seen)}")
+            return now["life"]
+        time.sleep(0.1)
+    check(False, f"{what}: not back after {limit} s")
+    raise SystemExit(1)
+
+
+sh("docker rm -f web store visitor; docker network rm shop", check=False)
+sh("docker network create shop")
+sh("docker run -d --name store --network shop redis:8-alpine --save '' --appendonly no")
+sh(f"docker run -d --name web --network shop --restart always -p 8080:80 -v {here}/apps/web.py:/web.py:ro python:3.13-alpine python -u /web.py")
+visitor = subprocess.Popen(["docker", "run", "-i", "--rm", "--name", "visitor", "--network", "shop", "python:3.13-alpine", "python", "-u", "-c", VISITOR],
+                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+for _ in range(100):
+    if get("count"):
+        break
+    time.sleep(0.1)
+notes, first = ["before"], get("keep/before")
+time.sleep(1)
+look()
+
+r = subprocess.run([a.transplant, "move", "web", "--json", *a.flags], capture_output=True, text=True)
+if r.returncode:
+    raise SystemExit(r.stderr)
+result = json.loads(r.stdout)
+seen, now = visits(), get("keep/after")
+notes.append("after")
+there = now["kernel"]
+check(now["life"] == first["life"] and there != os.uname().release, f"web moved and is still the same process: held {result.get('held_ms')} ms")
+check(not seen["errors"] and not seen["backwards"], f"its visitor was answered {seen['answers']} times during the move, longest wait {seen['longest_ms']} ms, {seen['errors'][:3]}")
+seen = visits(1.5)
+check(seen["answers"] > 20 and not seen["errors"], f"after it: {seen['answers']} answers in 1.5 s, web finds the store and the visitor finds web {seen['errors'][:3]}")
+found = {n: get(f"find/{n}").get("found") for n in ("store", "STORE", "web", "nobody.invalid", "example.com")}
+check(found["store"] and found["store"] == found["STORE"] == sh("docker inspect -f '{{.NetworkSettings.Networks.shop.IPAddress}}' store") and
+      str(found["nobody.invalid"]).startswith("error") and (not virtax or found["example.com"][0].isdigit()), f"names within the machine: {found}")
+
+life = now["life"]
+get("end/3")
+life = back(life, "web ended by itself")
+if virtax:
+    m = result["machine"]
+    get("keep/stop")
+    notes.append("stop")
+    sh(f"vx machine stop {m} --wait && vx machine start {m} --wait")
+    life = back(life, "its machine stopped and started")
+    get("keep/power")
+    notes.append("power")
+    sh(f"vx machine stop {m} --force --wait && vx machine start {m} --wait")
+    life = back(life, "its machine lost its power and started")
+
+visitor.kill()
+sh("docker rm -f visitor", check=False)
+r = subprocess.run([a.transplant, "forget", "web"], capture_output=True, text=True)
+check(r.returncode == 0, f"forget {r.stderr}")
+drop(a, result["machine"])
+sh("docker rm -f web store; docker network rm shop", check=False)
+print(json.dumps({"failed": len(wrong)}))
+sys.exit(1 if wrong else 0)

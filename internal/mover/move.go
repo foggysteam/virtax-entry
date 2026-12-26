@@ -152,7 +152,7 @@ func (m *move) run(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		p := wire.Prepare{Name: c.Name, Spec: c.Spec, Cgroup: c.Cgroup, Trees: c.Trees, Ports: c.Ports, Private: c.Private, OldHost: self, Machine: m.j.Machine.Address, Keep: !m.j.Machine.Made}
+		p := wire.Prepare{Name: c.Name, Spec: c.Spec, Cgroup: c.Cgroup, Trees: c.Trees, Ports: c.Ports, Private: c.Private, Names: c.Names, Restart: c.Restart.Name, Retries: c.Restart.MaximumRetryCount, StopSignal: c.Stop, OldHost: self, Machine: m.j.Machine.Address, Keep: !m.j.Machine.Made}
 		for _, l := range c.Links {
 			p.Nets = append(p.Nets, l.Net)
 		}

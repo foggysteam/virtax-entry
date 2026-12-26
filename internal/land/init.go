@@ -8,6 +8,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -23,12 +24,16 @@ const (
 func Init() int {
 	unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
 	os.Remove(pidFile)
+	var stopping atomic.Bool
+	var restart policy
+	since := time.Now()
 	signals := make(chan os.Signal, 8)
 	signal.Notify(signals, unix.SIGTERM, unix.SIGINT)
 	go func() {
 		for s := range signals {
+			stopping.Store(true)
 			if pid := containerPID(); pid > 0 {
-				unix.Kill(pid, s.(unix.Signal))
+				unix.Kill(pid, stopSignal(s.(unix.Signal)))
 			} else {
 				os.Exit(0)
 			}
@@ -56,10 +61,22 @@ func Init() int {
 			time.Sleep(200 * time.Millisecond)
 			agent = startAgent()
 		case containerPID():
+			code := status.ExitStatus()
 			if status.Signaled() {
-				return 128 + int(status.Signal())
+				code = 128 + int(status.Signal())
 			}
-			return status.ExitStatus()
+			wait, again := restart.again(code, time.Since(since))
+			if stopping.Load() || !again {
+				return code
+			}
+			fmt.Fprintf(os.Stderr, "transplant: the container ended with code %d, and starts again in %s\n", code, wait)
+			os.Remove(pidFile)
+			time.Sleep(wait)
+			if stopping.Load() {
+				return code
+			}
+			since = time.Now()
+			unix.Kill(agent, unix.SIGKILL) // a new agent finds a container that should run and does not
 		}
 	}
 }
