@@ -5,8 +5,8 @@ import json, socket, sys, threading, time
 host, workers = sys.argv[1], int(sys.argv[2])
 lock = threading.Lock()
 wrong, kernels, secrets, clock = [], {}, set(), []
-asked = answered = pushed = opened = refused = 0
-longest = 0.0
+asked = answered = pushed = opened = 0
+longest = slowest = 0.0
 busy = {}
 stop = False
 
@@ -88,9 +88,10 @@ def listen():
 
 
 def knock():
-    # New connections while a move goes on. One that is refused is counted, not judged: a client may try again.
-    global opened, refused, asked, answered
+    # New connections, one after the other, all the time that a move goes on. None may be refused or reset.
+    global opened, slowest, asked, answered
     while not stop:
+        began = time.monotonic()
         try:
             s = socket.create_connection((host, 7000), 20)
             with lock:
@@ -102,26 +103,29 @@ def knock():
             with lock:
                 opened += 1
                 answered += 1
+                slowest = max(slowest, time.monotonic() - began)
             s.close()
-        except OSError:
-            refused += 1
-        time.sleep(0.05)
+        except OSError as e:
+            bad(f"a new connection broke after {time.monotonic() - began:.3f} s: {e}")
+        time.sleep(0.005)
 
 
 for i in range(workers):
     threading.Thread(target=ask, args=(i,), daemon=True).start()
 threading.Thread(target=listen, daemon=True).start()
-knocker = threading.Thread(target=knock, daemon=True)
-knocker.start()
+knockers = [threading.Thread(target=knock, daemon=True) for _ in range(3)]
+for t in knockers:
+    t.start()
 for command in sys.stdin:
     if command.strip() == "mark":
         with lock:
-            longest = 0.0
+            longest = slowest = 0.0
             kernels.clear()
     if command.strip() == "end":
         # With nothing under way, the program's total has to be exactly what was asked here.
         stop = True
-        knocker.join(25)
+        for t in knockers:
+            t.join(25)
         for _ in range(200):
             with lock:
                 if not busy:
@@ -135,5 +139,5 @@ for command in sys.stdin:
     now = time.monotonic()
     with lock:
         waiting = max([now - t for t in busy.values()], default=0)
-        print(json.dumps({"asked": asked, "answered": answered, "pushed": pushed, "opened": opened, "refused": refused, "longest_ms": round(1000 * max(longest, waiting)),
+        print(json.dumps({"asked": asked, "answered": answered, "pushed": pushed, "opened": opened, "longest_new_ms": round(1000 * slowest), "longest_ms": round(1000 * max(longest, waiting)),
                           "waiting_ms": round(1000 * waiting), "last": getattr(saw, "last", None), "kernels": kernels, "secrets": len(secrets), "wrong": wrong}), flush=True)

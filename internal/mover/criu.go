@@ -142,4 +142,6 @@ func (c *container) mend() (int, error) {
 	return mended, nil
 }
 
+var errUnaccepted = errors.New("clients have connected that the container does not accept, and such a connection cannot be carried over")
+
 var errStrangers = errors.New("processes that did not come from the container's first one, such as a docker exec or a health check, keep running in it")

@@ -1,0 +1,23 @@
+page-xfer: push the final message out of the corked socket
+
+The socket to the page server is corked from the start, and the message that
+ends the transfer is the last thing written to it. The kernel then keeps it for
+200 ms, during which a dump holds its processes frozen.
+
+diff --git a/criu/page-xfer.c b/criu/page-xfer.c
+index ec32d68..a5fe6f8 100644
+--- a/criu/page-xfer.c
++++ b/criu/page-xfer.c
+@@ -2380,6 +2380,12 @@ int disconnect_from_page_server(void)
+ 	if (send_psi(page_server_sk, &pi))
+ 		goto out;
+ 
++	/*
++	 * The socket is corked, and nothing follows this message. Without
++	 * a push the kernel holds it back for 200 ms.
++	 */
++	tcp_nodelay(page_server_sk, true);
++
+ 	if (recv_full(page_server_sk, &status, sizeof(status), "page-server final status")) {
+ 		goto out;
+ 	}

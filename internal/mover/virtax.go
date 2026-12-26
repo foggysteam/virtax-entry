@@ -12,6 +12,8 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 
 	"golang.org/x/sys/unix"
 
@@ -50,6 +52,7 @@ type named struct {
 	ID    string
 	Name  string
 	Ready bool
+	Size  json.RawMessage // of a disk, in bytes
 }
 
 func newToken() string {
@@ -166,8 +169,11 @@ func (m *move) makeMachine(ctx context.Context) error {
 	if err := vx(ctx, nil, "disk", "wait", disk.ID); err != nil {
 		return err
 	}
-	if err := vx(ctx, nil, "disk", "grow", disk.ID, fmt.Sprintf("%dG", 6+(used*3/2+m.c.Memory*3)>>30)); err != nil {
-		m.Say("the disk keeps its size: %v", err)
+	has, _ := strconv.ParseInt(strings.Trim(string(disk.Size), `"`), 10, 64)
+	if needs := 6 + (used*3/2+m.c.Memory*3)>>30; has < needs<<30 {
+		if err := vx(ctx, nil, "disk", "grow", disk.ID, fmt.Sprintf("%dG", needs)); err != nil {
+			return err
+		}
 	}
 	var raw json.RawMessage
 	if err := vx(ctx, &raw, "machine", "create", disk.ID, "--name", x.Name, "--cpus", fmt.Sprint(m.CPUs), "--memory", fmt.Sprintf("%dM", (memory+mib-1)/mib),

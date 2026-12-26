@@ -1,7 +1,9 @@
 # Kills a move again and again, at every step and at random moments, and checks after each that exactly one copy of the
 # container answers, that it is the right one, and that no request was lost or done twice. Runs as root on the old host.
 #   chaos.py [--steps] [--random N] [--seed S] [--transplant PATH] -- FLAGS FOR transplant move
-import argparse, collections, json, os, random, re, signal, socket, struct, subprocess, sys, time
+import argparse, collections, json, os, random, re, signal, subprocess, sys, time
+
+from moves import World, drop, sh
 
 here = os.path.dirname(os.path.abspath(__file__))
 p = argparse.ArgumentParser()
@@ -14,49 +16,13 @@ p.add_argument("--seconds", type=int, default=0, help="stop after this long")
 p.add_argument("flags", nargs="*")
 a = p.parse_args()
 NAME, rng, began = "ledger", random.Random(a.seed), time.time()
-STEPS = ["machine", "prepare", "files", "memory", "close", "pause", "copy", "restore", "commit", "release"]
+STEPS = ["machine", "prepare", "files", "memory", "hold", "pause", "close", "copy", "restore", "commit", "release"]
 virtax = "--to" not in a.flags
-
-
-def sh(command, check=True):
-    r = subprocess.run(command, shell=True, capture_output=True, text=True)
-    if check and r.returncode:
-        raise SystemExit(f"{command}: {r.stdout}{r.stderr}")
-    return r.stdout.strip()
 
 
 def status():
     out = json.loads(sh(f"{a.transplant} status") or "null") or []
     return next((s for s in out if s["Container"] == NAME), None)
-
-
-class World:
-    """One container, and clients outside this host that reach it through its published port."""
-
-    def __init__(self):
-        sh(f"docker rm -f {NAME}", check=False)
-        sh("ip netns del outside; ip link del out0", check=False)
-        sh("ip netns add outside; ip link add out0 type veth peer name eth0 netns outside; ip addr add 192.0.2.1/24 dev out0; ip link set out0 up;"
-           "ip -n outside addr add 192.0.2.2/24 dev eth0; ip -n outside link set eth0 up; ip -n outside link set lo up; ip -n outside route add default via 192.0.2.1")
-        sh(f"docker run -d --name {NAME} --restart unless-stopped -p 7000:7000 -v {here}/ledger.py:/ledger.py:ro python:3.13-alpine python -u /ledger.py")
-        for _ in range(100):
-            if "7000" in sh(f"nsenter -t $(docker inspect -f '{{{{.State.Pid}}}}' {NAME}) -n ss -ltn"):
-                break
-            time.sleep(0.1)
-        self.clients = subprocess.Popen(["ip", "netns", "exec", "outside", "python3", "-u", f"{here}/clients.py", "192.0.2.1", str(a.workers)],
-                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-        time.sleep(0.5)
-        self.say("mark")
-
-    def say(self, word):
-        self.clients.stdin.write(word + "\n")
-        self.clients.stdin.flush()
-        return json.loads(self.clients.stdout.readline())
-
-    def end(self):
-        last = self.say("end")
-        self.clients.kill()
-        return last
 
 
 def kill(pattern):
@@ -65,15 +31,6 @@ def kill(pattern):
             os.kill(int(pid), signal.SIGKILL)
         except ProcessLookupError:
             pass
-
-
-def agent(op):
-    """Asks the agent of a machine that was there before, as --to names it."""
-    flag = lambda name: a.flags[a.flags.index(name) + 1]
-    body = json.dumps({"Token": open(flag("--token-file")).read().strip(), "Op": op, "Args": {}}).encode()
-    with socket.create_connection((flag("--to"), 4787), 10) as s:
-        s.sendall(struct.pack(">I", len(body)) + body)
-        return s.recv(1 << 16)
 
 
 def leftovers():
@@ -86,6 +43,8 @@ def leftovers():
         found.append(f"restart policy and pause: {now}")
     if open("/proc/sys/net/ipv4/neigh/docker0/mcast_solicit").read().strip() != "3":
         found.append("a changed mcast_solicit")
+    if "fwmark" in sh("ip rule"):
+        found.append("a routing rule")
     if virtax and (left := [m["name"] for m in json.loads(sh("vx machine list --json")).get("machines", []) if m["name"].startswith(NAME)]):
         found.append(f"machines {left}")
     return found
@@ -156,7 +115,7 @@ def trial(world, how, when, guard=True):
     if after["secrets"] != 1:
         wrong.append("more than one program answered")
     wrong += after["wrong"]
-    trial.held = after["longest_ms"]
+    trial.held, trial.new = after["longest_ms"], after["longest_new_ms"]
     return owner, wrong
 
 
@@ -164,7 +123,7 @@ plan = []
 if a.steps:
     plan += [("step", f"{s}:{w}", g) for s in STEPS for w in ("before", "after") for g in (True, False)]
 hows = ["worker", "mover and guard", "criu", "all of it"] + (["the machine", "the agent"] if virtax else [])
-world = World()
+world = World(workers=a.workers)
 t = time.time()
 if a.random:
     # One move that nobody disturbs says how long a move takes, so that the kills fall all over it.
@@ -183,7 +142,7 @@ for i, (how, when, guard) in enumerate(plan):
     tally[owner] += 1
     waits.append(getattr(trial, "held", 0))
     label = when if how == "step" else f"{how} at {when:.2f} s"
-    print(f"{'FAIL' if wrong else 'ok  '} {i + 1:3} {label:28} {'' if guard else 'no guard':9} -> {owner}, longest wait {waits[-1]} ms", flush=True)
+    print(f"{'FAIL' if wrong else 'ok  '} {i + 1:3} {label:28} {'' if guard else 'no guard':9} -> {owner}, longest wait {waits[-1]} ms, new connections {trial.new} ms", flush=True)
     for w in wrong:
         print("       ", w)
     if wrong:
@@ -196,13 +155,11 @@ for i, (how, when, guard) in enumerate(plan):
             failed += 1
             print("FAIL at the end:", new)
         if owner == "moved":
-            s = status() or {"Machine": ""}
+            s = status()
             sh(f"{a.transplant} forget {NAME}")
-            if virtax:
-                sh(f"vx machine stop --force --wait {s['Machine']}; vx machine remove --disks all {s['Machine']}", check=False)
-        if not virtax:
-            agent("drop")
+        if owner == "moved" or not virtax:
+            drop(a, s.get("MachineID") if owner == "moved" else None)
         if i + 1 < len(plan):
-            world = World()
+            world = World(workers=a.workers)
 print(json.dumps({"kills": sum(tally.values()), "failed": failed, "ended": dict(tally), "requests_answered": requests, "longest_wait_ms": max(waits, default=0), "seed": a.seed, "seconds": round(time.time() - began)}))
 sys.exit(1 if failed else 0)

@@ -39,7 +39,7 @@ type Result struct {
 	Address    string  `json:"address"`
 	Kernel     string  `json:"kernel"`
 	Rehearsal  bool    `json:"rehearsal,omitempty"`
-	HeldMS     float64 `json:"held_ms"` // from the gate closing to the gate open and the queues let go
+	HeldMS     float64 `json:"held_ms"` // from the pause to the gate open and the queues let go
 	Processes  int     `json:"processes"`
 	Rounds     []Round `json:"rounds"`
 	FilesBytes []int64 `json:"files_bytes"` // each pass, the last one while the container stood still
@@ -194,24 +194,39 @@ func (m *move) run(ctx context.Context) error {
 
 	limited, cancel := context.WithTimeoutCause(ctx, m.HeldAtMost, fmt.Errorf("it stood still for %s, the most that was allowed", m.HeldAtMost))
 	defer cancel()
+	if err = m.step("hold", func() error { return c.holdNew(limited) }); err != nil {
+		return err
+	}
 	began := time.Now()
 	for try := 1; ; try++ {
 		began = time.Now()
-		if err = m.step("close", func() error { return c.closeGate(limited) }); err != nil {
-			return err
-		}
 		if err = m.step("pause", func() error { return m.pause(limited) }); err == nil {
 			break
 		}
-		if !errors.Is(err, errStrangers) || try == 5 {
+		// A health check was at work, or the program was slow to accept a connection. Let it finish.
+		wait := 700 * time.Millisecond
+		if errors.Is(err, errUnaccepted) {
+			wait = 50 * time.Millisecond
+		} else if !errors.Is(err, errStrangers) {
 			return err
 		}
-		// A health check was at work. Let it finish.
+		if try == 5 {
+			return err
+		}
 		m.r.Retries++
-		if err := m.yield(limited); err != nil {
+		if err := unpause(limited, c.ID); err != nil {
 			return err
 		}
-		time.Sleep(700 * time.Millisecond)
+		time.Sleep(wait)
+	}
+	// The gate closes after the container has stopped, not before. What it had already written still gets out and is
+	// acknowledged. Lost here, it would be sent again only a full second after the restore: a restored connection does not
+	// know yet how fast the other side answers.
+	if err = m.step("close", func() error {
+		c.settle(15 * time.Millisecond)
+		return c.closeGate(limited)
+	}); err != nil {
+		return err
 	}
 	if err = m.step("copy", func() error { return m.copyLast(limited, last) }); err != nil {
 		return err
@@ -379,19 +394,10 @@ func (m *move) pause(ctx context.Context) error {
 	if len(others) > 0 {
 		return fmt.Errorf("%w: %s", errStrangers, strings.Join(others, ", "))
 	}
+	if _, unaccepted, _ := m.c.connections(); unaccepted > 0 {
+		return errUnaccepted
+	}
 	return nil
-}
-
-// yield lets the original go on for a moment, with the tunnels still in place.
-func (m *move) yield(ctx context.Context) error {
-	if err := unpause(ctx, m.c.ID); err != nil {
-		return err
-	}
-	script := fmt.Sprintf("delete chain netdev %[1]s nobody\nadd chain netdev %[1]s original\n", m.c.table())
-	for i := range m.c.Links {
-		script += fmt.Sprintf("delete chain netdev %[1]s old_in_%[2]d\ndelete chain netdev %[1]s old_out_%[2]d\n", m.c.table(), i)
-	}
-	return nft(ctx, script)
 }
 
 // copyLast sends what is left, memory and files side by side, while nothing in the container moves.

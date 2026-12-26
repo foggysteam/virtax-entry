@@ -128,7 +128,7 @@ func Recover(ctx context.Context, dir string, say func(string, ...any)) error {
 		return err
 	}
 	if who != moved {
-		say("%s: stopped at %q, before the commit. The original goes on", c.Name, j.Step)
+		say("%s: it had not moved yet. The original goes on", c.Name)
 		return j.undo(ctx, say)
 	}
 	if j.Step == "done" {
@@ -179,6 +179,7 @@ type Report struct {
 	Owner     string
 	Step      string
 	Machine   string
+	MachineID string `json:",omitempty"` // what vx calls it by
 	Address   string
 	Copy      wire.Status
 	CopyError string `json:",omitempty"`
@@ -199,7 +200,7 @@ func Look(ctx context.Context) ([]Report, error) {
 		if who == "" {
 			who = original
 		}
-		r := Report{Container: j.Container.Name, Owner: string(who), Step: j.Step, Machine: j.Machine.Name, Address: j.Machine.Address}
+		r := Report{Container: j.Container.Name, Owner: string(who), Step: j.Step, Machine: j.Machine.Name, MachineID: j.Machine.ID, Address: j.Machine.Address}
 		if err := j.Machine.client().Call(ctx, "status", struct{}{}, &r.Copy); err != nil {
 			r.CopyError = err.Error()
 		}

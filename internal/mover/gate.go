@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"transplant/internal/run"
 )
@@ -95,6 +96,55 @@ func (c *container) buildGate(ctx context.Context, machine, self, device string)
 	return err
 }
 
+// waitingRoom is an address on the container's bridge that nobody has. What is sent by way of it stays in this host's queue.
+func (l link) waitingRoom() string { return fmt.Sprintf("169.254.%d.%d", 1+l.VNI>>8%254, 1+l.VNI%254) }
+
+// holdNew makes new connections wait outside while the existing ones go on. A connection that is only half open, or that
+// the container has not accepted yet, cannot be carried over, and its client would find it reset. So those that have begun
+// get the time to finish, and the first packet of any other waits in this host's queue, from where it goes to whoever has
+// the container's address in the end.
+func (c *container) holdNew(ctx context.Context) error {
+	var links strings.Builder
+	script := fmt.Sprintf("add chain inet %[1]s new { type filter hook prerouting priority -99; }\nadd chain inet %[1]s new_here { type route hook output priority -99; }\n", c.table())
+	for i, l := range c.Links {
+		if err := os.WriteFile(solicit(l.Bridge), []byte("3600"), 0); err != nil {
+			return err
+		}
+		fmt.Fprintf(&links, "route add %s/32 via %s dev %s onlink table %d\nrule add fwmark %d to %s/32 lookup %d priority 100\n", l.ip(), l.waitingRoom(), l.Bridge, l.VNI, l.VNI, l.ip(), l.VNI)
+		for _, chain := range []string{"new", "new_here"} {
+			script += fmt.Sprintf("add rule inet %s %s ip daddr %s tcp flags & (syn | ack) == syn meta mark set %d\n", c.table(), chain, l.ip(), l.VNI)
+		}
+		// Containers on the same bridge do not pass through this host's routes. Theirs is dropped, and sent again by TCP.
+		script += fmt.Sprintf(`add chain netdev %[1]s old_new_%[2]d { type filter hook egress device "%[3]s" priority -1; }
+add rule netdev %[1]s old_new_%[2]d tcp flags & (syn | ack) == syn drop
+`, c.table(), i, l.Veth)
+	}
+	if _, err := run.In(ctx, links.String(), "ip", "-batch", "-"); err != nil {
+		return err
+	}
+	if err := nft(ctx, script); err != nil {
+		return err
+	}
+	for end := time.Now().Add(300 * time.Millisecond); time.Now().Before(end); time.Sleep(500 * time.Microsecond) {
+		if half, unaccepted, _ := c.connections(); half+unaccepted == 0 {
+			break
+		}
+	}
+	return nil
+}
+
+// letNewIn sends the new connections that waited to the container's hardware address, wherever that is by now. None may
+// have waited, and it may be repeated.
+func (c *container) letNewIn(ctx context.Context) {
+	run.In(ctx, fmt.Sprintf("flush chain inet %[1]s new\nflush chain inet %[1]s new_here\n", c.table()), "nft", "-f", "-")
+	for _, l := range c.Links {
+		run.Out(ctx, "ip", "neigh", "replace", l.waitingRoom(), "lladdr", l.MAC, "dev", l.Bridge, "nud", "reachable")
+		run.Out(ctx, "ip", "rule", "del", "priority", "100", "fwmark", fmt.Sprint(l.VNI), "lookup", fmt.Sprint(l.VNI))
+		run.Out(ctx, "ip", "route", "flush", "table", fmt.Sprint(l.VNI))
+		run.Out(ctx, "ip", "neigh", "del", l.waitingRoom(), "dev", l.Bridge)
+	}
+}
+
 func solicit(bridge string) string { return "/proc/sys/net/ipv4/neigh/" + bridge + "/mcast_solicit" }
 
 // closeGate silences the container. What arrives for it from now on waits in this host's queue for its hardware address,
@@ -102,9 +152,6 @@ func solicit(bridge string) string { return "/proc/sys/net/ipv4/neigh/" + bridge
 func (c *container) closeGate(ctx context.Context) error {
 	script, links := "", strings.Builder{}
 	for i, l := range c.Links {
-		if err := os.WriteFile(solicit(l.Bridge), []byte("3600"), 0); err != nil {
-			return err
-		}
 		script += c.drop("old", l.Veth, i)
 		fmt.Fprintf(&links, "neigh flush to %s dev %s\n", l.ip(), l.Bridge)
 	}
@@ -142,6 +189,7 @@ func (c *container) lead(ctx context.Context) error {
 	if _, err := run.In(ctx, links.String(), "ip", "-batch", "-"); err != nil {
 		return err
 	}
+	c.letNewIn(ctx)
 	return c.stopWaiting()
 }
 
@@ -169,5 +217,6 @@ func (c *container) reopen(ctx context.Context) error {
 		// The container is there and answers for its address itself. This only saves the first packets the question.
 		run.Out(ctx, "ip", "neigh", "replace", l.ip(), "lladdr", l.MAC, "dev", l.Bridge, "nud", "reachable")
 	}
+	c.letNewIn(ctx)
 	return c.stopWaiting()
 }

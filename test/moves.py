@@ -1,0 +1,57 @@
+# What the tests share: a client's network outside this host, the program under test with its load, and removing a copy.
+import json, os, socket, struct, subprocess, time
+
+here = os.path.dirname(os.path.abspath(__file__))
+
+
+def sh(command, check=True):
+    r = subprocess.run(command, shell=True, capture_output=True, text=True)
+    if check and r.returncode:
+        raise SystemExit(f"{command}: {r.stdout}{r.stderr}")
+    return r.stdout.strip()
+
+
+def outside():
+    """A network namespace that reaches this host as any other computer does, so that it uses the published port."""
+    sh("ip netns del outside; ip link del out0", check=False)
+    sh("ip netns add outside; ip link add out0 type veth peer name eth0 netns outside; ip addr add 192.0.2.1/24 dev out0; ip link set out0 up;"
+       "ip -n outside addr add 192.0.2.2/24 dev eth0; ip -n outside link set eth0 up; ip -n outside link set lo up; ip -n outside route add default via 192.0.2.1")
+
+
+def drop(options, machine):
+    """Removes a copy: with its machine, or out of a machine that --to names and that stays."""
+    if "--to" in options.flags:
+        flag = lambda name: options.flags[options.flags.index(name) + 1]
+        body = json.dumps({"Token": open(flag("--token-file")).read().strip(), "Op": "drop", "Args": {}}).encode()
+        with socket.create_connection((flag("--to"), 4787), 10) as s:
+            s.sendall(struct.pack(">I", len(body)) + body)
+            s.recv(1 << 16)
+    elif machine:
+        sh(f"vx machine stop {machine} --force --wait; vx machine remove {machine} --disks all")
+
+
+class World:
+    """One container, and clients outside this host that reach it through its published port."""
+
+    def __init__(self, options="", workers=6):
+        sh(f"docker rm -f ledger", check=False)
+        outside()
+        sh(f"docker run -d --name ledger --restart unless-stopped -p 7000:7000 {options} -v {here}/ledger.py:/ledger.py:ro python:3.13-alpine python -u /ledger.py")
+        for _ in range(100):
+            if "7000" in sh(f"nsenter -t $(docker inspect -f '{{{{.State.Pid}}}}' ledger) -n ss -ltn"):
+                break
+            time.sleep(0.1)
+        self.clients = subprocess.Popen(["ip", "netns", "exec", "outside", "python3", "-u", f"{here}/clients.py", "192.0.2.1", str(workers)],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        time.sleep(0.5)
+        self.say("mark")
+
+    def say(self, word):
+        self.clients.stdin.write(word + "\n")
+        self.clients.stdin.flush()
+        return json.loads(self.clients.stdout.readline())
+
+    def end(self):
+        last = self.say("end")
+        self.clients.kill()
+        return last
