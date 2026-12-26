@@ -178,6 +178,9 @@ func (m *move) run(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
+			if err := m.agent.Call(ctx, "warm", wire.Warm{Bytes: int64(m.r.Rounds[0].Pages) * page}, nil); err != nil {
+				return err
+			}
 			return m.sendFiles(ctx)
 		})
 		if err != nil {

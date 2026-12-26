@@ -171,6 +171,12 @@ func (a *agent) do(conn *net.TCPConn, q wire.Request) (any, error) {
 		case <-time.After(20 * time.Second):
 			return nil, errors.New("the page server does not finish")
 		}
+	case "warm":
+		args, err := decode[wire.Warm](q.Args)
+		if err != nil {
+			return nil, err
+		}
+		return nil, warm(args.Bytes)
 	case "restore":
 		args, err := decode[wire.Restore](q.Args)
 		if err != nil {
@@ -205,14 +211,33 @@ func hello(args wire.Hello) (*wire.Host, error) {
 		return nil, err
 	}
 	h.Disk = int64(fs.Bavail) * fs.Bsize
+	h.Memory = meminfo("MemAvailable")
+	return h, nil
+}
+
+func meminfo(name string) int64 {
 	info, _ := os.ReadFile("/proc/meminfo")
 	for _, line := range strings.Split(string(info), "\n") {
-		if f := strings.Fields(line); len(f) > 1 && f[0] == "MemAvailable:" {
+		if f := strings.Fields(line); len(f) > 1 && f[0] == name+":" {
 			kib, _ := strconv.ParseInt(f[1], 10, 64)
-			h.Memory = kib << 10
+			return kib << 10
 		}
 	}
-	return h, nil
+	return 0
+}
+
+// warm touches free memory and gives it back. A new machine has to fetch each page from its host the first time it uses
+// it, and that is better done now than during the restore, while the container stands still.
+func warm(bytes int64) error {
+	bytes = min(bytes, meminfo("MemFree")-128<<20) &^ (1<<20 - 1)
+	if bytes <= 0 {
+		return nil
+	}
+	b, err := unix.Mmap(-1, 0, int(bytes), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS|unix.MAP_POPULATE)
+	if err != nil {
+		return err
+	}
+	return unix.Munmap(b)
 }
 
 func (a *agent) roots(args wire.Files) ([]string, error) {

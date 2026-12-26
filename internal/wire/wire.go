@@ -109,6 +109,9 @@ type Files struct {
 
 type Pages struct{ Round int }
 
+// Warm asks for this much free memory to be touched once.
+type Warm struct{ Bytes int64 }
+
 type Restore struct {
 	Round int
 	Stdio []string // what the container's first three descriptors were
