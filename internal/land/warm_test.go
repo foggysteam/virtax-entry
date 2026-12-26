@@ -32,8 +32,8 @@ func TestFeed(t *testing.T) {
 	for range 60 {
 		used.Add(part)
 		time.Sleep(5 * time.Millisecond)
-		if now := free(); now < before+32<<20 || now > before+80<<20 {
-			t.Fatalf("with %d MiB used, %d MiB are free, after %d at the start", used.Load()>>20, now>>20, int64(before)>>20)
+		if now := free(); now < 32<<20 || now > 80<<20 {
+			t.Fatalf("with %d MiB used, %d MiB are free", used.Load()>>20, now>>20)
 		}
 	}
 	stop()
