@@ -1,6 +1,6 @@
 # The program under test: it counts what it was asked, in memory only. A request that is lost, or done twice, or done by
 # another copy, shows as a wrong count. Its timers run on the monotonic clock, which differs between two hosts.
-import asyncio, os, secrets, sys, time
+import asyncio, json, os, secrets, sys, time
 
 secret, total, ballast = secrets.token_hex(4), 0, []
 
@@ -8,6 +8,14 @@ secret, total, ballast = secrets.token_hex(4), 0, []
 def kernel():
     with open("/proc/sys/kernel/osrelease") as f:
         return f.read().strip()
+
+
+def about():
+    # What a program gets from whoever starts it, and may not notice that it has changed.
+    found = {name: open(f"/proc/self/{name}").read().split("\n") for name in ("oom_score_adj", "limits", "timerslack_ns", "cgroup")}
+    found["status"] = [line for line in open("/proc/self/status") if line.startswith(("Umask", "Uid", "Gid", "Groups", "SigBlk", "SigIgn", "SigCgt", "Cap", "NoNewPrivs", "Seccomp"))]
+    stat = open("/proc/self/stat").read().rsplit(")", 1)[1].split()
+    return found | {"nice, priority and policy": [stat[16], stat[37], stat[38]], "directory": os.getcwd(), "environment": dict(os.environ), "group and session": [os.getpgid(0), os.getsid(0)]}
 
 
 async def serve(reader, writer):
@@ -20,6 +28,9 @@ async def serve(reader, writer):
                 writer.write(f"{count} {secret} {kernel()} {time.monotonic():.3f}\n".encode())
                 await writer.drain()
                 await asyncio.sleep(0.02)
+        if kind == "about":
+            writer.write(json.dumps(about()).encode() + b"\n")
+            return writer.close()
         while line := await reader.readline():
             count += 1
             total += 1

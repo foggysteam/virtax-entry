@@ -51,6 +51,9 @@ func (w *warmth) spend(bytes int64) bool {
 		unix.Munmap(w.parts[len(w.parts)-1])
 		w.parts = w.parts[:len(w.parts)-1]
 	}
+	if len(w.parts) == 0 {
+		victim("0")
+	}
 	return any
 }
 
@@ -90,7 +93,6 @@ func (w *warmth) giveBack() {
 		f.Close()
 	}
 	unix.Unmount(at("images"), unix.MNT_DETACH)
-	victim("0")
 }
 
 // victim says how much rather than others the kernel should end this process when memory runs out. While it holds memory

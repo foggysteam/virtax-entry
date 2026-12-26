@@ -50,11 +50,16 @@ r = run("move", "one", "--rehearse", *a.flags)
 check(r.returncode == 1 and "shares /both with the container two" in r.stderr, f"a volume in use by two containers is not taken apart: {r.stderr.strip()}")
 sh("docker rm -f one two; docker volume rm both")
 
+ask = f"ip netns exec outside python3 {here}/ask.py 192.0.2.1 about"
+was = json.loads(sh(ask))
 r = run("move", "ledger", "--json", *a.flags)
 if r.returncode:
     raise SystemExit(r.stderr)
 machine, address = json.loads(r.stdout)["machine"], json.loads(r.stdout)["address"]
 well("after the move")
+now = json.loads(sh(ask))
+differ = {k: (was[k], now[k]) for k in was if was[k] != now[k]}
+check(not differ, f"its limits, rights, signals, priority and score for the kernel's memory killer are what they were {differ or ''}")
 
 r = run("recover")
 check(r.returncode == 0 and not r.stderr, f"recover has nothing to do {r.stderr}")
