@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -393,6 +394,7 @@ func (a *agent) restore(ctx context.Context, args wire.Restore) (*wire.Restored,
 	synced := make(chan error, 1)
 	go func() { synced <- toDisk() }()
 	os.RemoveAll(at("work"))
+	crashed := crashes()
 	cmd := exec.CommandContext(ctx, "runc", "--log", at("runc.log"), "restore", "--detach", "--bundle", at("bundle"),
 		"--image-path", dir, "--work-path", at("work"), "--pid-file", pidFile, "--tcp-established", "--ext-unix-sk", "--file-locks",
 		"--manage-cgroups-mode", "soft", a.state.Name)
@@ -411,11 +413,47 @@ func (a *agent) restore(ctx context.Context, args wire.Restore) (*wire.Restored,
 	if err != nil {
 		return nil, err
 	}
-	// Threads and short-lived helpers come and go, but nothing has run long enough here to end by itself.
+	// All of them were restored, or CRIU would have failed. A helper may have done its work and ended since. But the first process
+	// has to be there, and none may have crashed, as one does that cannot bear this kernel or processor.
+	if first, _ := os.ReadFile(pidFile); !slices.Contains(pids, strings.TrimSpace(string(first))) {
+		return nil, errors.New("the container's first process ended as soon as it ran here")
+	}
+	if what := crashed(); what != "" {
+		return nil, fmt.Errorf("a process crashed as soon as it ran here: %s", what)
+	}
 	if r.Processes = len(pids); r.Processes < want {
-		return nil, fmt.Errorf("the checkpoint holds %d processes, and %d run here", want, r.Processes)
+		r.Changed = append(r.Changed, fmt.Sprintf("%d of its %d processes had finished and ended", want-r.Processes, want))
 	}
 	return r, nil
+}
+
+// crashes watches the kernel's log. What it returns says which process was ended by a signal such as SIGSEGV since then.
+func crashes() func() string {
+	log, err := unix.Open("/dev/kmsg", unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return func() string { return "" }
+	}
+	unix.Seek(log, 0, unix.SEEK_END)
+	const setting = "/proc/sys/kernel/print-fatal-signals"
+	os.WriteFile(setting, []byte("1"), 0)
+	return func() (what string) {
+		defer unix.Close(log)
+		os.WriteFile(setting, []byte("0"), 0)
+		for line := make([]byte, 8192); ; {
+			n, err := unix.Read(log, line)
+			if err == unix.EPIPE || err == unix.EINTR { // lines were lost, and the next one is there
+				continue
+			}
+			if err != nil || n <= 0 {
+				return what
+			}
+			_, text, _ := strings.Cut(string(line[:n]), ";")
+			text, _, _ = strings.Cut(text, "\n")
+			if strings.Contains(text, "fatal signal") || what != "" && strings.Contains(text, "Comm:") {
+				what = strings.TrimSpace(what + " " + text)
+			}
+		}
+	}
 }
 
 func processes(cgroup string) ([]string, error) {

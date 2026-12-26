@@ -50,6 +50,18 @@ r = run("move", "one", "--rehearse", *a.flags)
 check(r.returncode == 1 and "shares /both with the container two" in r.stderr, f"a volume in use by two containers is not taken apart: {r.stderr.strip()}")
 sh("docker rm -f one two; docker volume rm both")
 
+# A helper that has done its work and ends as soon as it runs in the machine is no reason to give up. One that crashes there is.
+HELPER = "import os, signal, time\nkernel = os.uname().release\nif os.fork() == 0:\n  while os.uname().release == kernel: time.sleep(0.001)\n  %s\nwhile True: time.sleep(9)"
+for end, good in ("os._exit(0)", True), ("os.kill(os.getpid(), signal.SIGSEGV)", False):
+    sh("docker rm -f helper", check=False)
+    subprocess.run(["docker", "run", "-d", "--name", "helper", "python:3.13-alpine", "python", "-c", HELPER % end], check=True, capture_output=True)
+    time.sleep(1)
+    r = run("move", "helper", "--rehearse", *a.flags)
+    said = [line for line in r.stderr.splitlines() if "ended" in line or "crashed" in line]
+    check(len(said) == 1 and (r.returncode == 0 and "had finished" in said[0] if good else r.returncode == 1 and "crashed" in said[0]) and
+          len(sh("docker top helper").splitlines()) == 3, f"a helper that {'ends' if good else 'crashes'} there: {said or r.stderr[-300:]}")
+sh("docker rm -f helper")
+
 ask = f"ip netns exec outside python3 {here}/ask.py 192.0.2.1 about"
 was = json.loads(sh(ask))
 r = run("move", "ledger", "--json", *a.flags)
