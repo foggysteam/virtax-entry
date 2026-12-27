@@ -30,7 +30,7 @@ func (j *journal) forward(ctx context.Context) error {
 	for {
 		now := j.Machine.client().Call(ctx, "release", wire.Which{Move: j.Machine.Mark}, nil)
 		if now == nil {
-			return nil
+			return c.letAsk(context.WithoutCancel(ctx))
 		}
 		if err == nil || ctx.Err() == nil { // the last one may only say that the time is over
 			err = now

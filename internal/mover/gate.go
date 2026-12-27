@@ -273,8 +273,25 @@ func (c *container) commit(ctx context.Context) error {
 	script := fmt.Sprintf("delete chain netdev %[1]s nobody\nadd chain netdev %[1]s moved\n", c.table())
 	for i, l := range c.Links {
 		script += fmt.Sprintf("delete chain netdev %[1]s new_in_%[2]d\ndelete chain netdev %[1]s new_out_%[2]d\n", c.table(), i)
+		script += c.noQuestions(l.Tunnel, i)
 		// From here on the copy may speak. Whether it ever did can matter: see neverSpoke.
 		script += fmt.Sprintf("add chain netdev %[1]s heard_%[2]d { type filter hook ingress device %[3]q priority 0; }\nadd rule netdev %[1]s heard_%[2]d counter\n", c.table(), i, l.Tunnel)
+	}
+	return nft(ctx, script)
+}
+
+// noQuestions keeps back whoever asks for the copy's hardware address, until it has been told that it may speak. It would
+// learn from the question where to send the answers that wait in it, and send them all at once into a tunnel that leads
+// nowhere yet. They would be lost, and TCP sends them again only a second later.
+func (c *container) noQuestions(device string, i int) string {
+	return fmt.Sprintf("add chain netdev %[1]s new_arp_%[2]d { type filter hook egress device %[3]q priority 0; }\nadd rule netdev %[1]s new_arp_%[2]d meta protocol arp drop\n", c.table(), i, device)
+}
+
+// letAsk ends noQuestions. It may be repeated: adding before deleting makes it the same command whether a chain is there or not.
+func (c *container) letAsk(ctx context.Context) error {
+	script := fmt.Sprintf("add table netdev %s\n", c.table())
+	for i := range c.Links {
+		script += fmt.Sprintf("add chain netdev %[1]s new_arp_%[2]d\ndelete chain netdev %[1]s new_arp_%[2]d\n", c.table(), i)
 	}
 	return nft(ctx, script)
 }
