@@ -1,0 +1,91 @@
+inet: a listening MPTCP socket arrives as a TCP one
+
+Servers written in Go listen with MPTCP since version 1.24, wherever the kernel
+has it. Whoever connects without it, as nearly everybody does, is accepted as an
+ordinary TCP connection, and that can be restored. The listening socket itself
+only has to go on listening, and the kernel shows it among the TCP sockets with
+the same inode. So it is dumped as one of them. Connections that do use MPTCP
+are refused as before.
+
+diff --git a/criu/include/sockets.h b/criu/include/sockets.h
+index 764cb93..1154264 100644
+--- a/criu/include/sockets.h
++++ b/criu/include/sockets.h
+@@ -66,6 +66,11 @@ extern int unix_prepare_root_shared(void);
+ 
+ extern void init_sk_info_hash(void);
+ 
++/* Definition for older kernels without MPTCP support (e.g. Ubuntu 20.04) */
++#ifndef IPPROTO_MPTCP
++#define IPPROTO_MPTCP 262
++#endif
++
+ extern int do_dump_opt(int sk, int level, int name, void *val, int len);
+ #define dump_opt(s, l, n, f) do_dump_opt(s, l, n, f, sizeof(*f))
+ extern int do_restore_opt(int sk, int level, int name, void *val, int len);
+diff --git a/criu/sk-inet.c b/criu/sk-inet.c
+index a9e9f1a..0bf7866 100644
+--- a/criu/sk-inet.c
++++ b/criu/sk-inet.c
+@@ -45,11 +45,6 @@
+ #define PB_ALEN_INET  1
+ #define PB_ALEN_INET6 4
+ 
+-/* Definition for older kernels without MPTCP support (e.g. Ubuntu 20.04) */
+-#ifndef IPPROTO_MPTCP
+-#define IPPROTO_MPTCP 262
+-#endif
+-
+ static LIST_HEAD(inet_ports);
+ 
+ struct inet_port {
+@@ -475,6 +470,20 @@ static int do_dump_one_inet_fd(int lfd, u32 id, const struct fd_parms *p, int fa
+ 	if (do_dump_opt(lfd, SOL_SOCKET, SO_TYPE, &type, sizeof(type)))
+ 		goto err;
+ 
++	/*
++	 * A listening MPTCP socket is, for whoever does not ask for MPTCP, a
++	 * listening TCP socket, and what it accepts then are TCP sockets. The
++	 * kernel shows it among those too, with the same inode.
++	 */
++	if (proto == IPPROTO_MPTCP) {
++		if (do_dump_opt(lfd, SOL_SOCKET, SO_ACCEPTCONN, &aux, sizeof(aux)))
++			goto err;
++		if (aux) {
++			pr_warn("The listening MPTCP socket %#x becomes a TCP one\n", (int)p->stat.st_ino);
++			proto = IPPROTO_TCP;
++		}
++	}
++
+ 	if (!can_dump_ipproto(p->stat.st_ino, proto, type))
+ 		goto err;
+ 
+diff --git a/criu/sockets.c b/criu/sockets.c
+index 7778b46..b981217 100644
+--- a/criu/sockets.c
++++ b/criu/sockets.c
+@@ -632,11 +632,24 @@ int restore_socket_opts(int sk, SkOptsEntry *soe)
+ 	return ret;
+ }
+ 
++/* What an MPTCP socket does not offer to read, it does not offer to set either. */
++static bool not_for_mptcp(int sk)
++{
++	int proto = 0;
++	socklen_t len = sizeof(proto);
++
++	return errno == EOPNOTSUPP && !getsockopt(sk, SOL_SOCKET, SO_PROTOCOL, &proto, &len) && proto == IPPROTO_MPTCP;
++}
++
+ int do_dump_opt(int sk, int level, int name, void *val, int len)
+ {
+ 	socklen_t aux = len;
+ 
+ 	if (getsockopt(sk, level, name, val, &aux) < 0) {
++		if (not_for_mptcp(sk)) {
++			memset(val, 0, len);
++			return 0;
++		}
+ 		pr_perror("Can't get %d:%d opt", level, name);
+ 		return -1;
+ 	}

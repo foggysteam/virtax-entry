@@ -1,0 +1,22 @@
+restorer: go on when the kernel does not know a hint about huge pages
+
+The runtime of Go marks some of its memory with MADV_NOHUGEPAGE since version
+1.21. A kernel that was built without transparent huge pages answers EINVAL to
+that, and no Go program could be restored there. The same goes for hints in
+favour of huge pages and for KSM. The program works without them.
+
+diff --git a/criu/pie/restorer.c b/criu/pie/restorer.c
+index 341a064..286f2fc 100644
+--- a/criu/pie/restorer.c
++++ b/criu/pie/restorer.c
+@@ -2533,6 +2533,10 @@ __visible long __export_restore_task(struct task_restore_args *args)
+ 					continue;
+ 
+ 				ret = sys_madvise(vma_entry->start, vma_entry_len(vma_entry), m);
++				if (ret == -EINVAL && (m == MADV_HUGEPAGE || m == MADV_NOHUGEPAGE || m == MADV_MERGEABLE)) {
++					pr_warn("This kernel knows no madvise(%ld), a hint only. Going on without\n", m);
++					continue;
++				}
+ 				if (ret) {
+ 					pr_err("madvise(%" PRIx64 ", %" PRIu64 ", %ld) "
+ 					       "failed with %ld\n",
