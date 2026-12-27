@@ -84,6 +84,24 @@ def cut_network():
         gone()
 
 
+def machine_gone():
+    # The program may end in the machine right after the commit, and the machine with it. Nobody has heard the copy yet, so the original goes on.
+    world = World()
+    guard = subprocess.Popen([a.transplant, "move", "ledger"], env=os.environ | {"TRANSPLANT_HALT": "commit:after"}, stderr=subprocess.PIPE, text=True)
+    while not (pid := sh(f"pgrep -P {guard.pid} transplant", check=False)) or open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] != "T":
+        time.sleep(0.02)
+    sh(f"vx machine stop {status()[0]['MachineID']} --force --wait")
+    os.kill(int(pid), signal.SIGCONT)
+    began = time.monotonic()
+    said = guard.communicate()[1].strip().splitlines()
+    took = time.monotonic() - began
+    time.sleep(1)
+    last = world.end()
+    check(not last["wrong"] and last["last"] == host and took < 5 and not leftovers(),
+          f"the machine stops right after the commit: the original goes on, {last['answered']} requests, none lost, longest wait {last['longest_ms']} ms, over after {took:.1f} s: {said[-1:]} {leftovers()}")
+    gone()
+
+
 def slow_answer():
     # The client has asked, and the answer takes longer than the move. Nobody may take that for a container with nothing to do.
     program = "import socket, time; s = socket.create_server((\"\", 7000)); c, _ = s.accept(); f = c.makefile(\"r\"); [(time.sleep(float(x)), c.sendall(b\"done\\n\")) for x in f]"
@@ -240,7 +258,7 @@ def old_copy():
 
 sh("docker network create shop; docker rm -f ledger slow squatter", check=False)
 outside()
-for part in failing_steps, cut_network, slow_answer, mptcp, way_back, forget_asks, old_copy:
+for part in failing_steps, cut_network, machine_gone, slow_answer, mptcp, way_back, forget_asks, old_copy:
     if a.only in part.__name__:
         part()
 sh("docker rm -f ledger; docker network rm shop; docker volume rm ledger-files", check=False)

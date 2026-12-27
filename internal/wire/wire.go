@@ -251,6 +251,9 @@ func (c Client) Call(ctx context.Context, op string, args, result any) error {
 	}
 	conn, err := c.dial(ctx)
 	if err != nil {
+		if ctx.Err() != nil {
+			err = context.Cause(ctx)
+		}
 		return fmt.Errorf("the machine's agent: %w", err)
 	}
 	defer conn.Close()

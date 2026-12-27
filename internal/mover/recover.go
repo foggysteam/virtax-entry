@@ -28,7 +28,9 @@ func (j *journal) forward(ctx context.Context) error {
 	defer cancel()
 	var err error
 	for {
-		now := j.Machine.client().Call(ctx, "release", wire.Which{Move: j.Machine.Mark}, nil)
+		up, done := j.Machine.whileUp(ctx)
+		now := j.Machine.client().Call(up, "release", wire.Which{Move: j.Machine.Mark}, nil)
+		done()
 		if now == nil {
 			c.remember(context.WithoutCancel(ctx))
 			return c.letAsk(context.WithoutCancel(ctx))

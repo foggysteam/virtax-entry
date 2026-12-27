@@ -218,18 +218,38 @@ func holders(dir string) []int {
 // only then, the original may still go on: every packet of the copy would have come through this host. The machine has to be
 // down, or to say itself that the copy does not run, so that it cannot begin to speak now.
 func (j *journal) neverSpoke(ctx context.Context) bool {
-	var s wire.Status
-	if err := j.Machine.client().Call(ctx, "status", struct{}{}, &s); err == nil {
-		if s.Running {
-			return false
-		}
-	} else {
-		var now struct{ Phase string }
-		if j.Machine.ID == "" || vx(ctx, &now, "machine", "get", j.Machine.ID) != nil || now.Phase != "stopped" {
+	if !j.Machine.down(ctx) {
+		var s wire.Status
+		if err := j.Machine.client().Call(ctx, "status", struct{}{}, &s); err != nil && !j.Machine.down(ctx) || s.Running {
 			return false
 		}
 	}
 	return !j.Container.heard(ctx)
+}
+
+// down says whether virtax says that the machine has stopped.
+func (x machine) down(ctx context.Context) bool {
+	var now struct{ Phase string }
+	return x.ID != "" && vx(ctx, &now, "machine", "get", x.ID) == nil && now.Phase == "stopped"
+}
+
+// whileUp ends what waits for the machine's agent as soon as the machine has stopped. Without that, whoever asks it only
+// learns after some seconds that nobody answers, and clients wait for as long.
+func (x machine) whileUp(ctx context.Context) (context.Context, func()) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(300 * time.Millisecond):
+			}
+			if x.down(ctx) {
+				cancel(errors.New("it has stopped"))
+			}
+		}
+	}()
+	return ctx, func() { cancel(nil) }
 }
 
 // flush writes out what this host still holds back for the disk. Later, while the container stands still, Docker and this
