@@ -1,0 +1,64 @@
+files: a file of the kernel's own that is missing becomes an empty one
+
+What there is in /proc, /sys and the cgroups depends on how a kernel was built.
+ClickHouse, for example, keeps /proc/pressure/memory open, and a kernel without
+PSI does not have that. The program cannot be told so any more. An empty file is
+the nearest to it: whoever reads it learns nothing.
+
+diff --git a/criu/files-reg.c b/criu/files-reg.c
+index 3c74e64..076c211 100644
+--- a/criu/files-reg.c
++++ b/criu/files-reg.c
+@@ -52,6 +52,8 @@
+ #include "fault-injection.h"
+ #include "external.h"
+ #include "memfd.h"
++#include "filesystems.h"
++#include "images/mnt.pb-c.h"
+ 
+ #include "protobuf.h"
+ #include "util.h"
+@@ -2341,6 +2343,31 @@ err:
+ 	return -1;
+ }
+ 
++/*
++ * What the kernel tells in /proc, /sys and the cgroups depends on how it was
++ * built. A program may have a file open there that this kernel does not have.
++ * It gets an empty one.
++ */
++static int open_nothing(struct reg_file_info *rfi, u32 flags)
++{
++	struct mount_info *mi = lookup_mnt_id(rfi->rfe->mnt_id);
++	int empty, fd = -1;
++
++	if (!mi || (flags & O_ACCMODE) != O_RDONLY || (flags & O_PATH) ||
++	    (mi->fstype->code != FSTYPE__PROC && mi->fstype->code != FSTYPE__SYSFS && mi->fstype->code != FSTYPE__CGROUP2))
++		return -1;
++
++	empty = memfd_create("nothing", 0);
++	if (empty < 0)
++		return -1;
++	if (!rfi->rfe->has_mode || !fchmod(empty, rfi->rfe->mode & 07777))
++		fd = __open_proc(PROC_SELF, 0, flags & ~O_NOFOLLOW, "fd/%d", empty);
++	close(empty);
++	if (fd >= 0)
++		pr_warn("This kernel has no %s. It is an empty file now\n", rfi->path);
++	return fd;
++}
++
+ int do_open_reg_noseek_flags(int ns_root_fd, struct reg_file_info *rfi, void *arg)
+ {
+ 	u32 flags = *(u32 *)arg;
+@@ -2350,6 +2377,11 @@ int do_open_reg_noseek_flags(int ns_root_fd, struct reg_file_info *rfi, void *ar
+ 	flags &= ~O_TMPFILE;
+ 
+ 	fd = openat(ns_root_fd, rfi->path, flags);
++	if (fd < 0 && errno == ENOENT) {
++		fd = open_nothing(rfi, flags);
++		if (fd < 0)
++			errno = ENOENT;
++	}
+ 	if (fd < 0) {
+ 		pr_perror("Can't open file %s on restore", rfi->path);
+ 		return fd;

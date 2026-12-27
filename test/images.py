@@ -23,7 +23,7 @@ IMAGES = {
     "mosquitto": ("eclipse-mosquitto:2", 1883, (b"\xc0\x00", b"\xd0\x00"), "", "mosquitto -c /mosquitto-no-auth.conf", b"\x10\x0d\x00\x04MQTT\x04\x02\x00\x3c\x00\x01x"),
     "mysql": ("mysql:9", 3306, None, "-e MYSQL_ALLOW_EMPTY_PASSWORD=1"),
     "mariadb": ("mariadb:12", 3306, None, "-e MARIADB_ALLOW_EMPTY_ROOT_PASSWORD=1"),
-    "mongo": ("mongo:8", 27017, "/"),
+    "mongo": ("mongo:8", 27017, (bytes.fromhex("34000000 01000000 00000000 dd070000 00000000 00 1f000000 10") + b"hello\0" + bytes.fromhex("01000000 02") + b"$db\0" + bytes.fromhex("06000000") + b"admin\0\0", b"\xdd\x07\0\0")),
     "clickhouse": ("clickhouse/clickhouse-server:latest", 8123, "/ping", "-e CLICKHOUSE_SKIP_USER_SETUP=1"),
     "rabbitmq": ("rabbitmq:4-management-alpine", 15672, "/"),
     "tomcat": ("tomcat:11", 8080, "/nothing"),
@@ -35,7 +35,18 @@ IMAGES = {
     "redmine": ("redmine:6-alpine", 3000, "/"),
     "meilisearch": ("getmeili/meilisearch:v1.30", 7700, "/health"),
     "qdrant": ("qdrant/qdrant:latest", 6333, "/healthz"),
-    "vaultwarden": ("vaultwarden/server:latest", 80, "/alive"),
+    "vaultwarden": ("vaultwarden/server:latest", 80, "/alive", "-e I_REALLY_WANT_VOLATILE_STORAGE=true"),
+    "consul": ("hashicorp/consul:latest", 8500, "/v1/status/leader", "", "agent -dev -client 0.0.0.0"),
+    "etcd": ("quay.io/coreos/etcd:v3.6.7", 2379, "/health", "", "etcd --listen-client-urls http://0.0.0.0:2379 --advertise-client-urls http://127.0.0.1:2379"),
+    "cockroach": ("cockroachdb/cockroach:latest", 8080, "/health", "", "start-single-node --insecure"),
+    "envoy": ("envoyproxy/envoy:v1.36-latest", 10000, "/nothing"),
+    "couchdb": ("couchdb:3", 5984, "/_up", "-e COUCHDB_USER=admin -e COUCHDB_PASSWORD=admin"),
+    "neo4j": ("neo4j:community", 7474, "/"),
+    "n8n": ("n8nio/n8n:latest", 5678, "/healthz"),
+    "jenkins": ("jenkins/jenkins:lts-slim", 8080, "/login"),
+    "nextcloud": ("nextcloud:apache", 80, "/status.php"),
+    "jupyter": ("quay.io/jupyter/minimal-notebook:latest", 8888, "/api"),
+    "cassandra": ("cassandra:5", 9042, (b"\x04\0\0\0\x05\0\0\0\0", b"\x84\0")),
 }
 ASKER = """
 import http.client, json, socket, sys, time

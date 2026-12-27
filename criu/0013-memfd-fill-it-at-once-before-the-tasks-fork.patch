@@ -1,0 +1,35 @@
+memfd: fill it at once if it is needed before the tasks fork
+
+A private mapping of a memfd is restored before the tasks fork, so that they can
+share what they had in common. The daemon that fills a memfd in the background
+only starts after that. Whoever asked for it then took hold of some other file,
+and the restore failed with "send req error: Socket operation on non-socket".
+.NET maps the code that it generates like that.
+
+diff --git a/criu/memfd.c b/criu/memfd.c
+index 906e742..84a1702 100644
+--- a/criu/memfd.c
++++ b/criu/memfd.c
+@@ -21,6 +21,9 @@
+ #include "asyncd.h"
+ #include "shmem.h"
+ #include "hugetlb.h"
++#include "pstree.h"
++#include "rst_info.h"
++#include "restorer.h"
+ 
+ #include "protobuf.h"
+ #include "images/memfd.pb-c.h"
+@@ -298,8 +301,11 @@ static int memfd_open_inode_nocache(struct memfd_restore_inode *inode)
+ 		goto err;
+ 	}
+ 
+-	if (opts.stream) {
++	if (opts.stream || futex_get(&task_entries->start) <= CR_STATE_FORKING) {
+ 		/*
++		 * A private mapping of a memfd is needed before the tasks fork,
++		 * and the async fill daemon starts after that.
++		 *
+ 		 * criu-image-streamer serves the image in a single sequential
+ 		 * pass and does not reopen it. The async fill daemon reads the
+ 		 * memfd content out-of-band from a separate process, which
