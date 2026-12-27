@@ -39,7 +39,7 @@ server() { # NAME ADDRESS...
   printf '#cloud-config\nhostname: %s\nssh_authorized_keys: ["%s"]\n' "$name" "$(cat ~/.ssh/id_ed25519.pub)" > "$name.user"
   printf 'version: 2\nethernets: {eth0: {match: {macaddress: "%s"}, set-name: eth0, addresses: [%s], routes: [{to: default, via: %s.1}], nameservers: {addresses: [1.1.1.1, 8.8.8.8]}}}\n' $mac "${at%,}" $net > "$name.net"
   cloud-localds -N "$name.net" "$name.seed" "$name.user"
-  sudo ip tuntap add "$name" mode tap; sudo ip link set "$name" master servers up
+  sudo ip tuntap add dev "$name" mode tap; sudo ip link set dev "$name" master servers up
   sudo qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m "${MEMORY:-5G}" -daemonize -display none -serial "file:$dir/$name.console" -pidfile "$dir/$name.pid" \
     -drive "file=$name.qcow2,if=virtio,cache=unsafe,discard=unmap" -drive "file=$name.seed,if=virtio,format=raw,readonly=on" \
     -netdev tap,id=n,ifname="$name",script=no,downscript=no,vhost=on -device virtio-net-pci,netdev=n,mac=$mac
