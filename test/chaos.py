@@ -180,8 +180,12 @@ def trial(world, how, when, guard=True):
             wrong.append(f"the move ended with {move.returncode} before it came to {when}")
         if (owner == "moved") != (when in ("commit:after", "release:before", "release:after")):
             wrong.append(f"{owner} has the connection after a kill at {when}")
-    elif how in ("mid-dump", "mid-round") and trial.hit and (move.returncode != 1 or owner != "original"):
-        wrong.append(f"the move ended with {move.returncode} although its CRIU was killed")
+    elif how in ("mid-dump", "mid-round") and trial.hit:
+        # A process that has just ended can be killed as well, until its parent has collected it, and then nothing was hit. The
+        # mover takes no CRIU for good that was ended by a signal, so where the move went through, its CRIU was over by then.
+        trial.hit = (move.returncode, owner) != (0, "moved")
+        if trial.hit and (move.returncode != 1 or owner != "original"):
+            wrong.append(f"the move ended with {move.returncode} although its CRIU was killed")
     elif how.startswith("stop"):
         trial.hit = move.returncode == 1
         if move.returncode not in (0, 1) or (owner == "moved") != (move.returncode == 0):
