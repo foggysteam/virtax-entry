@@ -67,6 +67,8 @@ def fork(words, kernel):
         inside = 'for p in /proc/[0-9]*; do grep -qs "ledger[.]py" $p/cmdline && exec nsenter --net=$p/ns/net timeout 5 bash -c "exec 3<>/dev/tcp/1.1.1.1/443 && echo reached"; done; echo no such program here'
         out = sh(f"vx machine exec {f['machine']} --no-terminal -- bash -c '{inside}' 2>&1", check=False)
         check("reached" in out, f"{f['name']} opens a connection to the internet by itself: {out[-120:]}")
+        wall = sh(f"vx machine exec {f['machine']} --no-terminal -- nft list table inet wall | grep -o 'packets [0-9]*'", check=False)
+        transplant.held = getattr(transplant, "held", []) + [int(wall[8:] or -1)]
     transplant.state = transplant("status")
     transplant("drop ledger " + " ".join(f["name"] for f in forks))
     return at
@@ -97,9 +99,7 @@ world.say("mark")
 fork("--point noon", first["kernel"])
 time.sleep(1)
 seen = world.say("look")
-rules = [line.split() for line in sh("nft list ruleset | grep 'udp dport.*counter packets.*drop'").splitlines()]
-dropped = {"address" if "saddr" in r else "port": int(r[r.index("packets") + 1]) for r in rules}
-check(not seen["wrong"] and seen["waiting_ms"] < 1000 and len(rules) == 2, f"the clients never noticed the forks: longest wait {seen['longest_ms']} ms. Of the forks' tunnel packets, so many came here and were dropped: by address {dropped.get('address')}, by port {dropped.get('port')}")
+check(not seen["wrong"] and seen["waiting_ms"] < 1000, f"the clients never noticed the forks: longest wait {seen['longest_ms']} ms. The forks' own wall held back {[n for n in transplant.held if n >= 0]} packets for them, and {sh("nft list ruleset | grep 'udp dport.*counter packets' | grep -o 'packets [0-9]*'")[8:]} more came to this host and were dropped")
 
 # Put to sleep in the middle of all the load, it has to wake at once.
 world.say("mark")

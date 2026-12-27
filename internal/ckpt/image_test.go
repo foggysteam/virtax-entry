@@ -96,10 +96,18 @@ func TestWaiting(t *testing.T) {
 		at := join(number(11, 0x020011ac), number(12, 0x010011ac)) // 172.17.0.2 and .1
 		return join(number(1, 2), bytesField(4, join(number(2, ino), number(3, 2), number(6, state), number(7, 7000), number(8, port), at)))
 	}
-	save(t, dir, "files.img", socket(0xa1, 1, 1), socket(0xa2, 1, 2), socket(0xa3, 8, 3), socket(0xa4, 1, 4), join(number(1, 1), bytesField(3, number(1, 9))))
+	save(t, dir, "files.img", socket(0xa1, 1, 1), socket(0xa2, 1, 2), socket(0xa3, 8, 3), socket(0xa4, 1, 4), socket(0xa5, 1, 5), socket(0xa6, 1, 6), join(number(1, 1), bytesField(3, number(1, 9))))
 	save(t, dir, "tcp-stream-a1.img", join(number(2, 500), number(13, 480)))
+	f, err := os.OpenFile(filepath.Join(dir, "tcp-stream-a1.img"), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.WriteString("this was not read yet")
+	f.Close()
 	save(t, dir, "tcp-stream-a2.img", join(number(2, 500), number(13, 500)))
-	save(t, dir, "tcp-stream-a3.img", join(number(2, 500), number(13, 499))) // the other side has said goodbye
+	save(t, dir, "tcp-stream-a3.img", join(number(2, 500), number(13, 480))) // the other side has said goodbye
+	save(t, dir, "tcp-stream-a5.img", join(number(2, 500), number(13, 499))) // was in a dump before, and heard nothing since
+	save(t, dir, "tcp-stream-a6.img", join(number(2, 0), number(13, 1<<32-1)))
 	found, err := Waiting(dir)
 	if err != nil || len(found) != 1 || found[0].Here.String() != "172.17.0.2:7000" || found[0].There.String() != "172.17.0.1:1" {
 		t.Fatal(found, err)

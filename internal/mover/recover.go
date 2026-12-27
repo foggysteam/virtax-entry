@@ -26,10 +26,14 @@ func (j *journal) forward(ctx context.Context) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
+	var err error
 	for {
-		err := j.Machine.client().Call(ctx, "release", wire.Which{Move: j.Machine.Mark}, nil)
-		if err == nil {
+		now := j.Machine.client().Call(ctx, "release", wire.Which{Move: j.Machine.Mark}, nil)
+		if now == nil {
 			return nil
+		}
+		if err == nil || ctx.Err() == nil { // the last one may only say that the time is over
+			err = now
 		}
 		if j.neverSpoke(ctx) {
 			return fmt.Errorf("%w: %w", errNeverSpoke, err)

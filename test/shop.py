@@ -167,6 +167,10 @@ if a.part == "first":
     was = sh("docker network inspect -f '{{.Id}}' shop_default")
     r = subprocess.run(f"{COMPOSE} down; systemctl start transplant; {COMPOSE} up -d", shell=True, capture_output=True, text=True)
     check(stopped() and sh("docker network inspect -f '{{.Id}}' shop_default") != was, f"docker compose down and up: another network, and a new db that is stopped {r.stderr[-150:] if r.returncode else ''}")
+    web()
+    customers("buy")  # web itself is another one now, so the customers have to connect to it again first
+    time.sleep(0.5)
+    customers("stop")
     buys(3, "db goes on in its machine, on the new network", broken=8)
 
     kept = {"address": address, "orders": web()["orders"], "last": web()["last"]}

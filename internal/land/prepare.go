@@ -308,8 +308,13 @@ func (a *agent) settled(p wire.Prepare) {
 }
 
 // speak tells the tunnels where their other end is, and the container's network the gateway's hardware address, for which its
-// first packets wait.
+// first packets wait. The tunnels only speak from this machine's address. A fork wakes up with the same tunnels and in the
+// middle of the same connections, but with another address, so not one packet of it gets out before the agent has noticed.
 func (a *agent) speak(ctx context.Context) error {
+	wall := fmt.Sprintf("table inet wall\ndelete table inet wall\ntable inet wall {\n  chain out { type filter hook output priority 0; udp dport %d ip saddr != %s counter drop; }\n}\n", a.state.Tunnel, a.state.Machine)
+	if _, err := run.In(ctx, wall, "nft", "-f", "-"); err != nil {
+		return err
+	}
 	var lines strings.Builder
 	for _, n := range a.state.Nets {
 		fmt.Fprintf(&lines, "link set %s type vxlan id %d remote %s\n", n.Name, n.VNI, a.state.OldHost)

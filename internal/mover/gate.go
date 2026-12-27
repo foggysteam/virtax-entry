@@ -90,15 +90,13 @@ func (c *container) buildGate(ctx context.Context, tunnel string) error {
 	var links strings.Builder
 	script := fmt.Sprintf("add table netdev %[1]s\nadd chain netdev %[1]s original\n", c.table())
 	// Tunnel packets are taken from this one machine. A fork of it holds the same tunnel, and must not get through. If the
-	// machine is reached by its worker's address, that is the fork's too, but only the machine has the port.
+	// machine is reached by its worker's address, that is the fork's too, and only its own wall holds it back: see speak.
 	outside := fmt.Sprintf("add table inet %[1]s\nadd chain inet %[1]s input { type filter hook input priority -300; }\n", c.table())
 	for i, l := range c.Links {
 		fmt.Fprintf(&links, "link add %s mtu %d type vxlan id %d local %s remote %s dstport %d srcport %d %d dev %s nolearning\n",
 			l.Tunnel, l.BridgeMTU, l.VNI, self, machine, first, first, first+1, device)
 		script += c.drop("new", l.Tunnel, i)
-		for _, not := range []string{"ip saddr != " + machine, "udp sport != " + port} {
-			outside += fmt.Sprintf("add rule inet %s input udp dport %d @th,96,24 %d %s counter drop\n", c.table(), first, l.VNI, not)
-		}
+		outside += fmt.Sprintf("add rule inet %s input udp dport %d @th,96,24 %d ip saddr != %s counter drop\n", c.table(), first, l.VNI, machine)
 	}
 	if len(c.Links) > 0 {
 		if _, err := run.In(ctx, links.String(), "ip", "-batch", "-"); err != nil {

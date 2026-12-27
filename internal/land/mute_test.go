@@ -3,6 +3,7 @@ package land
 import (
 	"context"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,7 +21,11 @@ func TestMuteUntilReleased(t *testing.T) {
 	if err := run.JSON(ctx, &routes, "ip", "-j", "route", "show", "default"); err != nil || len(routes) == 0 {
 		t.Skip("no other host here: ", err)
 	}
-	p := wire.Prepare{OldHost: routes[0].Gateway, Tunnel: 4790, Nets: []wire.Net{{Name: "eth0", MAC: "02:00:00:00:00:02", MTU: 1400, Address: "10.99.0.2/24", Gateway: "10.99.0.1", GatewayMAC: "02:00:00:00:00:01", VNI: 77}}}
+	var way []struct{ Prefsrc string }
+	if err := run.JSON(ctx, &way, "ip", "-j", "route", "get", routes[0].Gateway); err != nil || len(way) == 0 {
+		t.Fatal(err)
+	}
+	p := wire.Prepare{OldHost: routes[0].Gateway, Machine: way[0].Prefsrc, Tunnel: 4790, Nets: []wire.Net{{Name: "eth0", MAC: "02:00:00:00:00:02", MTU: 1400, Address: "10.99.0.2/24", Gateway: "10.99.0.1", GatewayMAC: "02:00:00:00:00:01", VNI: 77}}}
 	if err := network(ctx, p, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -48,7 +53,25 @@ func TestMuteUntilReleased(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	defer run.Out(ctx, "nft", "delete", "table", "inet", "wall")
 	if said() == 0 {
 		t.Fatal("it says nothing after it was released")
+	}
+	held := func() bool {
+		out, err := run.Out(ctx, "nft", "list", "table", "inet", "wall")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return !strings.Contains(out, "counter packets 0 ")
+	}
+	if held() {
+		t.Fatal("its own packets are held back")
+	}
+	a.state.Machine = "192.0.2.9" // as in a fork: this is not the address that the tunnel belongs to
+	if err := a.speak(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if said(); !held() {
+		t.Fatal("a fork speaks for the original")
 	}
 }

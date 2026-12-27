@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -134,6 +135,24 @@ func read(path string) (*image, error) {
 		img.entries, rest = append(img.entries, rest[4:4+size]), rest[4+size:]
 	}
 	return img, nil
+}
+
+// first reads only the first entry. What a connection had on its way follows it as it is.
+func first(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	head := make([]byte, 64<<10)
+	n, err := io.ReadFull(f, head)
+	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil, err
+	}
+	if head = head[:n]; n < 12 || int(binary.LittleEndian.Uint32(head[8:])) > n-12 {
+		return nil, fmt.Errorf("%s: %w", path, errShort)
+	}
+	return head[12:][:binary.LittleEndian.Uint32(head[8:])], nil
 }
 
 func (img *image) write(path string) error {
@@ -267,6 +286,8 @@ func Stats(dir string) (Dumped, error) {
 
 // Waiting finds the connections in the checkpoint in dir on which the last that came from the other side was data. When it
 // has got an answer it says so, with a segment that carries none. So these wait for an answer, or for nothing any more.
+// One byte back is where the kernel puts that mark itself when a dump lets go of a connection that goes on, as after a
+// rehearsal or a fork. It says nothing then, and only the time of the last data does.
 func Waiting(dir string) ([]wire.Ends, error) {
 	img, err := read(filepath.Join(dir, "files.img"))
 	if err != nil {
@@ -308,16 +329,13 @@ func Waiting(dir string) ([]wire.Ends, error) {
 			if state != established {
 				continue
 			}
-			stream, err := read(filepath.Join(dir, fmt.Sprintf("tcp-stream-%x.img", ino)))
+			stream, err := first(filepath.Join(dir, fmt.Sprintf("tcp-stream-%x.img", ino)))
 			if errors.Is(err, os.ErrNotExist) { // UDP
 				continue
 			} else if err != nil {
 				return nil, err
 			}
-			if len(stream.entries) == 0 {
-				return nil, errShort
-			}
-			tcp, err := fields(stream.entries[0])
+			tcp, err := fields(stream)
 			if err != nil {
 				return nil, err
 			}
@@ -332,7 +350,7 @@ func Waiting(dir string) ([]wire.Ends, error) {
 			}
 			src, ok1 := netip.AddrFromSlice(from)
 			dst, ok2 := netip.AddrFromSlice(to)
-			if last != expects && ok1 && ok2 {
+			if last != expects && last != uint64(uint32(expects-1)) && ok1 && ok2 {
 				all = append(all, wire.Ends{Here: netip.AddrPortFrom(src.Unmap(), uint16(here)), There: netip.AddrPortFrom(dst.Unmap(), uint16(there))})
 			}
 		}

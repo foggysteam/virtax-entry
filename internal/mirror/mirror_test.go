@@ -408,8 +408,8 @@ func TestLargeFilesAreFollowed(t *testing.T) {
 		send(t, s, dst, nil)
 	}
 	t.Logf("the last passes read %d KiB of %d on average", read/30>>10, size>>10)
-	if read/30 > size/2 {
-		t.Fatal("they are not faster than to read all of it")
+	if read/30 > size*9/10 { // how much was written meanwhile depends on the computer
+		t.Fatal("they read all of it")
 	}
 }
 

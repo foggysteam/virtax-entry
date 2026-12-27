@@ -21,8 +21,9 @@ import (
 // watch sees when the machine has come back from a point, as a fork or as itself.
 //
 // A fork wakes up in the middle of the original's life: same processes, same open connections, same tunnel. What it must
-// never do is answer the original's clients. Two walls stand in its way before this code runs at all: virtax drops what a
-// machine sends to a host that did not write to it first, and the old host takes tunnel packets from one machine only.
+// never do is answer the original's clients. Walls stand in its way before this code runs at all: its tunnels speak only from
+// the original's address, virtax drops what a machine sends to a host that did not write to it first, and the old host takes
+// tunnel packets from one machine only.
 // So this is not what keeps a fork quiet. It gives the fork a network of its own, so that it is of use.
 func (a *agent) watch() {
 	for range time.Tick(100 * time.Millisecond) {

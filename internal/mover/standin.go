@@ -341,11 +341,13 @@ func (c *container) guardPlace(ctx context.Context, machine string, say func(str
 			return fmt.Errorf("another container runs in its place in Docker: %s: %w", name, err)
 		}
 		say("%s: somebody made another container in its place, %s, with the files from before the move. It is stopped, because %s has moved to machine %s", c.Name, name, c.Name, machine)
+		delete(triedBefore, c.ID)
 	}
 	if wait := triedBefore[c.ID]; time.Now().Before(wait) {
 		return nil
 	}
-	if err = c.standIn(ctx, say); err != nil { // it takes others off the network for a moment, so it is not tried all the time
+	// It takes others off the network for a moment, so it is not tried all the time. If there is no network, it takes nobody off.
+	if err = c.standIn(ctx, say); err != nil && !errors.Is(err, errNotThere) {
 		triedBefore[c.ID] = time.Now().Add(5 * time.Minute)
 	}
 	return err
