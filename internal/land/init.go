@@ -65,6 +65,9 @@ func Init() int {
 			code := status.ExitStatus()
 			if status.Signaled() {
 				code = 128 + int(status.Signal())
+				if said := lastWords(); said != "" {
+					fmt.Fprintln(os.Stderr, "transplant: the kernel says:", said)
+				}
 			}
 			wait, again := restart.again(code, time.Since(since))
 			if stopping.Load() || !again {
@@ -78,6 +81,31 @@ func Init() int {
 			}
 			since = time.Now()
 			unix.Kill(agent, unix.SIGKILL) // a new agent finds a container that should run and does not
+		}
+	}
+}
+
+// lastWords is what the kernel wrote last about a program that crashed. Without it, nobody learns more than the signal.
+func lastWords() (said string) {
+	log, err := unix.Open("/dev/kmsg", unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return ""
+	}
+	defer unix.Close(log)
+	for line := make([]byte, 8192); ; {
+		n, err := unix.Read(log, line)
+		if err == unix.EPIPE || err == unix.EINTR { // lines were lost, and the next one is there
+			continue
+		}
+		if err != nil || n <= 0 {
+			return said
+		}
+		_, text, _ := strings.Cut(string(line[:n]), ";")
+		text, _, _ = strings.Cut(text, "\n")
+		for _, sign := range []string{"segfault at", "general protection", "traps:", "out of memory", "Out of memory", "BUG:", "Bad page"} {
+			if strings.Contains(text, sign) {
+				said = strings.TrimSpace(text)
+			}
 		}
 	}
 }
