@@ -26,10 +26,11 @@ func TestMuteUntilReleased(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := wire.Prepare{OldHost: routes[0].Gateway, Machine: way[0].Prefsrc, Tunnel: 4790, Nets: []wire.Net{{Name: "eth0", MAC: "02:00:00:00:00:02", MTU: 1400, Address: "10.99.0.2/24", Gateway: "10.99.0.1", GatewayMAC: "02:00:00:00:00:01", VNI: 77}}}
+	a := &agent{state: &state{Prepare: p}}
+	defer a.disconnect(ctx)
 	if err := network(ctx, p, nil); err != nil {
 		t.Fatal(err)
 	}
-	defer run.Out(ctx, "ip", "netns", "del", netns)
 	said := func() (sent int) {
 		// To a neighbour, which it has to ask for first, and to somebody behind the gateway.
 		for _, to := range []string{"10.99.0.3", "192.0.2.1"} {
@@ -47,7 +48,6 @@ func TestMuteUntilReleased(t *testing.T) {
 	if n := said(); n != 0 {
 		t.Fatalf("it said %d packets before it was released", n)
 	}
-	a := &agent{state: &state{Prepare: p}}
 	for range 2 { // it may be asked again
 		if err := a.speak(ctx); err != nil {
 			t.Fatal(err)

@@ -413,6 +413,61 @@ func TestLargeFilesAreFollowed(t *testing.T) {
 	}
 }
 
+// A file grows just after the pass has looked at it. What is new has to be written to the disk as well, or nobody hears of it
+// when it is written once more.
+func TestGrownSinceItWasLookedAt(t *testing.T) {
+	const size = 40 << 20 // where a step of clean ends, or that step covers what is new all the same
+	src := t.TempDir()
+	path := filepath.Join(src, "table")
+	must(t, os.WriteFile(path, bytes.Repeat([]byte{1}, size), 0o600))
+	seen, err := Follow("transplant_test")
+	if err != nil {
+		t.Skip("no tracing here: ", err)
+	}
+	defer seen.Close()
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	must(t, err)
+	defer f.Close()
+	if _, ok := followable(int(f.Fd())); !ok {
+		t.Skip("this is not ext4")
+	}
+	s := from(t, src)
+	s.Seen = seen
+	var looked unix.Stat_t
+	must(t, unix.Fstat(int(f.Fd()), &looked))
+	must(t, seen.add(looked.Ino))
+	grow := func() {
+		_, err := f.WriteAt(bytes.Repeat([]byte{2}, block), size)
+		must(t, err)
+	}
+	grow()
+	now := &known{}
+	(&pass{Sender: s}).follow(f, &looked, now)
+	if !now.followed {
+		t.Fatal("it is not followed")
+	}
+	grow()
+	if blocks, ok := seen.take(looked.Ino); !ok || !blocks[size/block] {
+		t.Fatalf("written to again, but it hears only of %v, %v", blocks, ok)
+	}
+}
+
+// Of some changes the kernel tells when they begin, and not when they are done. So they count for the next pass too.
+func TestChangesThatOnlyBegin(t *testing.T) {
+	for line, want := range map[string]bool{
+		"py-1 [001] ..... 971.0: ext4_punch_hole: dev 253,1 ino 77 offset 65536 len 2 mode KEEP_SIZE|PUNCH_HOLE": true,
+		"py-1 [001] ..... 971.0: ext4_collapse_range: dev 253,1 ino 77 offset 1048576 len 1048576":               true,
+		"py-1 [001] ..... 971.0: ext4_truncate_enter: dev 253,1 ino 77 blocks 98304":                             false,
+		"py-1 [002] d..1. 971.0: writeback_dirty_folio: bdi 253:0: ino=77 index=17":                              false,
+	} {
+		w := &written{blocks: map[int64]bool{}}
+		must(t, (&Follower{files: map[uint64]*written{77: w}}).note(line))
+		if got := w.again != nil && w.again.all == w.all && w.again.blocks[1] == w.blocks[1]; got != want {
+			t.Errorf("%s\n\tcounts for the next pass too: %v", line, got)
+		}
+	}
+}
+
 // What the kernel's lines mean: which blocks of a file have to be read again. The numbers are those of a block, 64 KiB.
 func TestNote(t *testing.T) {
 	for line, want := range map[string]string{

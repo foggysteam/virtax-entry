@@ -369,8 +369,10 @@ func (p *pass) follow(f *os.File, st *unix.Stat_t, now *known) (map[int64]bool, 
 			return nil, false
 		}
 	}
-	// From here on, whatever is written is heard of.
-	if clean(fd, st.Size, p.Pace) != nil {
+	// From here on, whatever is written is heard of. If the kernel is cutting something out of the file just now, it holds the
+	// file's lock until that is done, and this question waits for the same lock.
+	unix.Seek(fd, 0, unix.SEEK_DATA)
+	if _, err := unix.Seek(fd, 0, unix.SEEK_SET); err != nil || clean(fd, p.Pace) != nil {
 		return nil, false
 	}
 	now.followed, now.born = true, born

@@ -40,6 +40,7 @@ type Follower struct {
 type written struct {
 	all    bool
 	blocks map[int64]bool
+	again  *written // to be read once more in the pass after
 }
 
 const (
@@ -104,7 +105,9 @@ func (f *Follower) set(file, value string) error {
 func (f *Follower) add(ino uint64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.files[ino] = &written{blocks: map[int64]bool{}}
+	if f.files[ino] == nil {
+		f.files[ino] = &written{blocks: map[int64]bool{}}
+	}
 	filter := "0"
 	if len(f.files) <= several {
 		var which []string
@@ -133,7 +136,9 @@ func (f *Follower) take(ino uint64) (map[int64]bool, bool) {
 	if w == nil || f.err != nil {
 		return nil, false
 	}
-	f.files[ino] = &written{blocks: map[int64]bool{}}
+	if f.files[ino] = w.again; w.again == nil {
+		f.files[ino] = &written{blocks: map[int64]bool{}}
+	}
 	return w.blocks, !w.all
 }
 
@@ -240,7 +245,7 @@ func (f *Follower) note(line string) error {
 	if w == nil {
 		return nil
 	}
-	from, to := int64(0), int64(-1)
+	from, to, begins := int64(0), int64(-1), false
 	switch what {
 	case "writeback_dirty_folio":
 		// It names the first page only, of any number that is a power of two. The first page's own number is a multiple of
@@ -260,24 +265,44 @@ func (f *Follower) note(line string) error {
 		n, told := value("len")
 		if what == "iomap_dio_rw_begin" {
 			n, told = value("length")
+		} else if what != "ext4_truncate_enter" { // which comes when the file is short already
+			begins = true
 		}
 		if ok && told && what != "ext4_collapse_range" && what != "ext4_insert_range" {
 			from, to = at, at+n
 		}
 	}
+	w.note(from, to)
+	if begins {
+		// The kernel says that it begins to change this, and never that it has. On a busy disk a shift took effect 300 ms after
+		// it was announced, and what this pass read until then was old. So the next one reads it once more.
+		if w.again == nil {
+			w.again = &written{blocks: map[int64]bool{}}
+		}
+		w.again.note(from, to)
+	}
+	return nil
+}
+
+// note remembers this part of the file, or all of it if that ends before it begins.
+func (w *written) note(from, to int64) {
 	if to < from {
 		w.all = true
 	}
 	for b := from / block; b*block < to; b++ {
 		w.blocks[b] = true
 	}
-	return nil
 }
 
 // clean writes all that is dirty in a file to its disk, and waits. It goes in steps, so that others get their turn.
-func clean(fd int, size int64, pace func(int)) error {
+func clean(fd int, pace func(int)) error {
+	// Its size is the one of now. If it has grown since the pass looked at it, what is new may be dirty as well.
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return err
+	}
 	const step = 8 << 20
-	for at := int64(0); at < size; at += step {
+	for at := int64(0); at < st.Size; at += step {
 		var now unix.Cachestat_t
 		err := unix.Cachestat(uint(fd), &unix.CachestatRange{Off: uint64(at), Len: step}, &now, 0)
 		if err == nil && now.Dirty == 0 && now.Writeback == 0 {
