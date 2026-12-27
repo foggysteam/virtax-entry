@@ -136,6 +136,7 @@ check(code == 0 and "total" in got and got["took"] < 5, f"told to sleep at once,
 probing = []
 for _ in range(5):
     probing.append(Asker(outside=True, probes=True))
+    probing[-1].ask()
     time.sleep(0.2)
 slept_on = []
 for _ in range(5):
