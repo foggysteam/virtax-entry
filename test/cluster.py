@@ -129,5 +129,6 @@ if wrong:
     print("the machine's log:", sh(f"vx machine logs {id} --tail 40 2>&1", check=False), flush=True)
 sh("docker rm -f ledger", check=False)
 transplant("forget ledger --yes")
+drop(id)
 print(json.dumps({"failed": len(wrong)}))
 sys.exit(1 if wrong else 0)

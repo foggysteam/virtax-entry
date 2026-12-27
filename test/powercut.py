@@ -41,10 +41,15 @@ if a.half == "cut":
     time.sleep(1)
     sh(f'docker run -d --name paper-client --network paper -v /var/tmp:/kept python:3.13-alpine python -uc "{CLIENT}" /kept/powercut.answers')
     time.sleep(1)
-    move = subprocess.Popen([a.transplant, "move", "paper", *a.flags], env=dict(os.environ, TRANSPLANT_WORKER="1", TRANSPLANT_HALT=a.at))
+    said = open("/var/tmp/powercut.log", "w+")
+    move = subprocess.Popen([a.transplant, "move", "paper", *a.flags], env=dict(os.environ, TRANSPLANT_WORKER="1", TRANSPLANT_HALT=a.at), stderr=said)
+    began = time.monotonic()
     while open(f"/proc/{move.pid}/stat").read().rsplit(")", 1)[1].split()[0] != "T":
         if move.poll() is not None:
-            sys.exit("the move ended before it came to " + a.at)
+            sys.exit(f"the move ended before it came to {a.at}: {open(said.name).read()}")
+        if time.monotonic() - began > 400:
+            move.kill()
+            sys.exit(f"the move does not come to {a.at}: {open(said.name).read()}")
         time.sleep(0.01)
     s = json.loads(sh(f"{a.transplant} status"))[0]
     with open(KEPT, "w") as f:
