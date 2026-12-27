@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os/exec"
 	"slices"
 	"time"
 
@@ -90,16 +91,8 @@ func count(all []tcp.Connection, is func(tcp.Connection) bool) (n int) {
 
 // wake makes the container go on, wherever it was on its way to sleep or back. It may be repeated.
 func (j *journal) wake(ctx context.Context) error {
-	var now struct{ Phase, Wanted string }
-	if err := vx(ctx, &now, "machine", "get", j.Machine.ID); err != nil {
+	if err := awake(ctx, j.Machine.ID, time.Minute); err != nil { // the watcher tries again
 		return err
-	}
-	if now.Phase == "hibernated" || now.Wanted == "hibernated" {
-		limited, cancel := context.WithTimeout(ctx, time.Minute) // and then again, see watcher
-		defer cancel()
-		if err := vx(limited, nil, "machine", "wake", j.Machine.ID, "--wait"); err != nil {
-			return err
-		}
 	}
 	die("wake", "after")
 	if err := j.Container.speakAgain(ctx); err != nil {
@@ -109,6 +102,33 @@ func (j *journal) wake(ctx context.Context) error {
 	j.Asleep = nil
 	return j.write()
 }
+
+// awake wakes a machine that sleeps, or is about to. virtax refuses that while the machine is on its way: to sleep, or awake
+// because somebody asked before, and was killed. Then this waits until it has arrived.
+func awake(ctx context.Context, id string, long time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, long)
+	defer cancel()
+	for {
+		var now struct{ Phase, Wanted string }
+		if err := vx(ctx, &now, "machine", "get", id); err != nil {
+			return err
+		}
+		if now.Phase != "hibernated" && now.Wanted != "hibernated" {
+			return nil
+		}
+		err := vx(ctx, nil, "machine", "wake", id, "--wait")
+		if exit := (*exec.ExitError)(nil); err == nil || !errors.As(err, &exit) || exit.ExitCode() != cannotNow {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+const cannotNow = 4 // how vx ends if something cannot be done in the state that it is in
 
 // Sleep puts a container that has moved to sleep now, or whenever it has had nothing to do for some time.
 func Sleep(ctx context.Context, name string, after time.Duration, must bool, say func(string, ...any)) error {

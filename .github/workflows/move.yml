@@ -41,4 +41,4 @@ jobs:
         if: failure() || cancelled()
         timeout-minutes: 2
         run: |
-          sudo bash -c '. "$0"; cat /tmp/chaos.log; vx machine list; vx disk list; for m in $(vx machine list --json | jq -r ".machines[].id"); do vx machine logs $m --tail 20; done; out/transplant status; nft list ruleset | grep -A9 transplant_; dmesg | tail -15; journalctl -n 15 --no-pager' ~/virtax/virtax.env
+          sudo bash -c '. "$0"; cat /tmp/chaos.log; vx machine list; vx disk list; for m in $(vx machine list --json | jq -r ".machines[].id"); do vx machine logs $m --tail 20; done; out/transplant status; nft list ruleset | grep -A9 transplant_; dmesg | tail -15; journalctl -u transplant -n 40 --no-pager; journalctl -n 15 --no-pager' ~/virtax/virtax.env
