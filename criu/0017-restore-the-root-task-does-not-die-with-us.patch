@@ -1,0 +1,30 @@
+restore: the root task does not die with whoever restored it
+
+A program can ask for a signal when its parent exits. For the root task that was
+restored too, but its parent is now CRIU or its caller, for example runc, and
+that exits when the restore is done. So Envoy, which asks for SIGTERM, was
+restored and ended at once, as if somebody had stopped it.
+
+The parent that was meant is not in the images. So the root task gets no such
+signal any more. All others keep theirs, as their parents are restored too.
+
+diff --git a/criu/cr-restore.c b/criu/cr-restore.c
+index 63a9a4b..984821a 100644
+--- a/criu/cr-restore.c
++++ b/criu/cr-restore.c
+@@ -3564,6 +3564,15 @@ static int sigreturn_restore(pid_t pid, struct task_restore_args *task_args, uns
+ 			pr_err("Pdeath signal is too big\n");
+ 			goto err;
+ 		}
++		/*
++		 * The parent of the root task is outside of the images: now it
++		 * is CRIU or who called it, and they leave when all is done.
++		 */
++		if (current == root_item && thread_args[i].pdeath_sig) {
++			pr_warn("The root task will not get signal %d when its parent exits\n",
++				thread_args[i].pdeath_sig);
++			thread_args[i].pdeath_sig = 0;
++		}
+ 
+ 		if (tcore->thread_core->has_timerslack_ns) {
+ 			thread_args[i].has_timerslack_ns = true;
