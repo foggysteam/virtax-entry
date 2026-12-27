@@ -41,12 +41,16 @@ def said(r):
 
 subprocess.run(["scp", "-q", "-r", *SSH, os.path.join(here, "..", "out"), here, f"ubuntu@{OLD}:"], check=True)
 subprocess.run(["ssh", *SSH, f"ubuntu@{OLD}", "sudo sh -c 'mkdir -p /root/transplant; rm -rf /root/transplant/*; mv out test /root/transplant/; chown -R root: /root/transplant'"], check=True)
-print("the old host: " + old("echo $(uname -r), Docker $(docker version -f '{{.Server.Version}}'), and of virtax only $(vx --version)").stdout.strip(), flush=True)
+print("the old host: " + old("echo $(uname -r), Docker $(docker version -f '{{.Server.Version}}'), and of virtax only $(vx version | head -1)").stdout.strip(), flush=True)
 
 if sys.argv[1] == "power":
     for at in sys.argv[2:] or ["pause:after", "copy:after", "restore:after", "commit:before", "commit:after", "release:before", "release:after"]:
         before = boot()
-        said(old(f"python3 -u test/powercut.py cut {at}"))
+        r = old(f"python3 -u test/powercut.py cut {at}")
+        said(r)
+        if "The power goes now" not in r.stdout:
+            check(False, f"the power did not go at {at}")
+            continue
         again(before)
         r = old("python3 -u test/powercut.py judge")
         check(r.returncode == 0, r.stdout.strip().splitlines()[-1] if r.stdout.strip() else r.stderr[-500:])
