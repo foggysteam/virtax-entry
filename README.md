@@ -135,18 +135,18 @@ In two places. **One server** is GitHub's standard runner, with virtax 0.1.22: 2
 | A UDP service, asked 200 times a second | 0.22 s | 0.26 s | 0.33 s | 0.32 s |
 | 96 MiB of shared memory, written by processes that end at once | 0.53 s | 0.74 s | 0.51 s | 0.62 s |
 | 2,000 open connections | 0.96 s | not measured | 1.11 s | not measured |
-| The demo's Postgres, with 300 payments a second | 0.85 s | 4.08 s | 0.69 s | 0.72 s |
+| The demo's Postgres, with 300 payments a second | 0.75 and 0.85 s | 0.79 and 4.08 s | 0.69 s | 0.72 s |
 
-A rehearsal and a move each, and the slower of the two. The demo is one move by `demo/run.sh`, the connections are `python3 -u test/crowd.py`, all others `python3 -u test/real.py`. "Stood still" is one pause, from its beginning until the copy may speak. The rounds before it stop the program as well, for a moment each, and clients are answered in between: in the move at the top of this page that was five times, for 0.10 to 0.26 seconds. The 4 seconds on the one server were not the pause: they came while the new machine started beside the database, on two processors. Runs differ: in two more moves of the demo's database between the two servers it was 0.65 and 0.67 seconds, and earlier versions on the same day took up to 1.39.
+A rehearsal and a move each, and the slower of the two. The demo is one move by `demo/run.sh`, on the one server two, the connections are `python3 -u test/crowd.py`, all others `python3 -u test/real.py`. "Stood still" is one pause, from its beginning until the copy may speak. The rounds before it stop the program as well, for a moment each, and clients are answered in between: in the move at the top of this page that was five times, for 0.10 to 0.26 seconds. The 4 seconds in one of them were not the pause: they came while the new machine started beside the database, on two processors. Runs differ: in three more moves of the demo's database between the two servers it was 0.65 to 0.67 seconds, and earlier versions on the same day took up to 1.39.
 
 | Postgres with this much in its shared buffers, 20 clients | One server: stood still for | the stops before that, together | Two servers: stood still for | the stops before that, together |
 | - | - | - | - | - |
-| 1 GiB | 1.48 to 2.00 s | 1.1 to 1.7 s | 0.95 s | 0.8 s |
-| 2 GiB | no room | | 1.20 s | 1.2 s |
+| 1 GiB | 1.48 to 2.00 s | 1.1 to 1.7 s | 0.95 and 1.01 s | 0.8 s |
+| 2 GiB | no room | | 1.20 and 1.22 s | 1.2 s |
 | 4 GiB | no room | | 1.61 s | 1.5 s |
 | 4 GiB, and it writes its tables to the disk all the time | no room | | 3.05 s | 1.7 s |
 
-One move each between two servers, and five on the runner, with `python3 -u test/large.py`, and `--writes` for the last line. No payment failed, and the books balanced. In the pause every shared page is compared once more, so it grows with the memory, by about a quarter of a second for each GiB. A database that writes much has more left to bring over at the end, and the network between the two servers carries about 90 MiB a second. On the runner virtax has 12 GiB, and the machine for 2 GiB of them does not fit any more.
+One or two moves each between two servers, and five on the runner, with `python3 -u test/large.py`, and `--writes` for the last line. No payment failed, and the books balanced. In the pause every shared page is compared once more, so it grows with the memory, by about a quarter of a second for each GiB. A database that writes much has more left to bring over at the end, and the network between the two servers carries about 90 MiB a second. On the runner virtax has 12 GiB, and the machine for 2 GiB of them does not fit any more.
 
 | Killed or stopped | One server: tries | ended right | Two servers: tries | ended right | Repeat it with |
 | - | - | - | - | - | - |
@@ -161,7 +161,7 @@ In the one try that did not end right, the test hit CRIU itself with `kill -9` w
 
 In the last row the old server is reset without writing anything back to its disk, and it is a virtual machine. What moves there is a program that writes to a file, and makes sure that it is on the disk before it confirms. After `transplant recover`, whoever went on had every confirmed line: the original in four cases, and in the two where clients had already heard the copy, the copy.
 
-`sleep`, `wake` and `back` were killed as well, after each of their steps and at random moments: 30 times between two servers, of which 9 came too late (`python3 -u test/nights.py`). Each time `transplant recover` brought the container back to where it was or to the point, with no request lost on the way, and with the connections open that had said nothing.
+`sleep`, `wake` and `back` were killed as well, after each of their steps and at random moments: 48 times between two servers and 122 times on one, of which 34 came too late (`python3 -u test/nights.py`). Each time `transplant recover` brought the container back to where it was or to the point, with no request lost on the way, and with the connections open that had said nothing.
 
 **What goes wrong without a kill**, between two servers (`test/unhappy.py`, `test/after.py` and `test/full.py`):
 
@@ -210,10 +210,10 @@ One server, `python3 -u test/pause.py`, and each number is the median of 3 moves
 **Forks, sleep and going back**
 
 - **A fork is alone, but not harmless.** It cannot reach the other containers of its stack. But it has the internet, and all that the program had in its memory. A worker that was about to send an invoice sends it again from each fork.
-- **A fork costs the original time, if they share few processors.** It has to fetch its memory anew. On the runner that takes most of both processors for some seconds, and payments into the live database came 1.5 to 15 seconds late meanwhile (12 runs of the demo). With 4 processors it was 0.3 to 0.8 seconds (3 runs), and up to 1.9 with three forks at once (3 runs). None failed.
+- **A fork costs the original time, if they share few processors.** It has to fetch its memory anew. On the runner that takes most of both processors for some seconds, and payments into the live database came 0.8 to 15 seconds late meanwhile (13 runs of the demo). With 4 processors it was 0.3 to 0.8 seconds (3 runs), and up to 1.9 with three forks at once (3 runs). None failed.
 - **Going back ends the connections that were used since the point.** Their clients are told so at once, and have to connect again.
 - **What sleeps does nothing by itself.** Its timers stand still too, so a job that should run at night does not wake it. Everything that comes from outside does, a health check included, unless it only asks whether the connection is still there.
-- **Sleep and going back take as long as the disk needs.** virtax writes a machine's memory down for both. For the demo's database that took 0.5 to 2.6 and 1.3 to 1.8 seconds between two servers, but 12 and 14 on GitHub's runner. Clients wait meanwhile.
+- **Sleep and going back take as long as the disk needs.** virtax writes a machine's memory down for both. For the demo's database that took 0.5 to 2.6 and 1.3 to 1.8 seconds between two servers, but 5.5 to 14 on GitHub's runner. Waking took 0.3 seconds, and on the runner 0.6 to 4.8, because virtax reads all of the memory again every few times. Clients wait meanwhile.
 - **While a container sleeps, its Docker network waits longer for others too.** The kernel has one setting for a whole bridge that says how often to ask for an address that does not answer. Until the sleeper wakes, whoever connects to an address there that nobody has waits for his own timeout, and is not told after three seconds.
 
 **What Docker does around it**
