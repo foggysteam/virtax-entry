@@ -46,6 +46,7 @@ type agent struct {
 	pages  map[int]chan error
 	ports  map[int]net.Listener
 	direct direct
+	self   atomic.Pointer[string] // the address that it takes for its own
 	names  []io.Closer
 	known  atomic.Pointer[map[string][]string] // the containers that it finds by name, and where
 	left   *state                              // of a copy whose machine ended before it was released

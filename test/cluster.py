@@ -118,7 +118,7 @@ well(world, "with the forks gone")
 
 # It sleeps on one worker, and wakes up on another.
 source = on(id)
-last = world.end(others=well.asked + 1)
+last = world.end(others=well.asked)
 check(not last["wrong"], f"{last['answered']} requests by way of the old host, none lost or done twice, longest wait {last['longest_ms']} ms. {last['wrong'] or ''}")
 transplant("sleep ledger")
 sh(f"vx node exclude {source}")

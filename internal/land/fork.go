@@ -62,6 +62,25 @@ func (a *agent) lookAround() {
 	}
 }
 
+// sure sees to it that this machine knows who it is before it lets somebody in. A fork wakes up with the original's ports open, and
+// ends all connections that it has when it notices that it is one. That must not hit its own first clients.
+func (a *agent) sure(to net.Addr) {
+	at, ok := to.(*net.TCPAddr)
+	if !ok {
+		return
+	}
+	own := at.IP.String()
+	if at.IP.IsLoopback() {
+		own = ownAddress()
+	}
+	if self := a.self.Load(); self == nil || own == "" || own == *self {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.lookAround()
+}
+
 func ownAddress() string {
 	all, err := net.InterfaceAddrs()
 	if err != nil {
@@ -101,6 +120,7 @@ func (a *agent) startFork(ctx context.Context, args wire.Which) error {
 
 func (a *agent) nowFork(own string) error {
 	a.state.Fork, a.state.Machine = true, own
+	a.self.Store(&own)
 	a.direct.end(false, false)
 	// It must not be able to speak to the original's agent, or to other forks.
 	if err := os.WriteFile(at("token"), []byte(rand.Text()+rand.Text()), 0o600); err != nil {
@@ -158,6 +178,8 @@ func (a *agent) openPorts() error {
 		return nil
 	}
 	ip, _, _ := strings.Cut(a.state.Nets[0].Address, "/")
+	self := a.state.Machine
+	a.self.Store(&self)
 	a.direct.Lock()
 	a.direct.shut = false
 	a.direct.Unlock()

@@ -215,6 +215,7 @@ func (a *agent) listen(host string, port int, ip string) error {
 	a.ports[port] = l
 	go everyone(l, func(conn net.Conn) {
 		c := conn.(*net.TCPConn)
+		a.sure(c.LocalAddr())
 		if !a.direct.enter(c) {
 			c.SetLinger(0)
 			c.Close()
