@@ -1,0 +1,102 @@
+# The old host goes down. It is a virtual machine here (OLD=1 test/cluster-up.sh), and this drives it from outside.
+#   outage.py power      it loses its power at every moment of a move that matters, starts again, and has to know who goes on
+#   outage.py restart    its Docker, the watcher and all of it start again after a move
+#   outage.py off        a container leaves it, and then it is switched off for good
+import json, os, shlex, signal, subprocess, sys, time
+
+from moves import Asker, drop, sh
+
+here = os.path.dirname(os.path.abspath(__file__))
+OLD, KEY = os.environ["OLD"], os.environ["OLD_KEY"]
+SSH = ["-i", KEY, "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=3", "-o", "ServerAliveInterval=2", "-o", "ServerAliveCountMax=3"]
+wrong = 0
+
+
+def check(good, text):
+    global wrong
+    print(f"{'ok   ' if good else 'FAIL '} {text}", flush=True)
+    wrong += not good
+
+
+def old(command):
+    return subprocess.run(["ssh", *SSH, f"ubuntu@{OLD}", "sudo bash -c " + shlex.quote(f". /root/virtax.env; cd /root/transplant; {command}")], capture_output=True, text=True)
+
+
+def boot():
+    return old("cat /proc/sys/kernel/random/boot_id").stdout.strip()
+
+
+def again(before):
+    """Waits until it has started again."""
+    began = time.monotonic()
+    while boot() in ("", before) or old("docker info").returncode:
+        if time.monotonic() - began > 180:
+            raise SystemExit("the old host does not come back")
+        time.sleep(1)
+
+
+def said(r):
+    print("      " + "\n      ".join((r.stdout + r.stderr).strip().splitlines()), flush=True)
+
+
+subprocess.run(["scp", "-q", "-r", *SSH, os.path.join(here, "..", "out"), here, f"ubuntu@{OLD}:"], check=True)
+subprocess.run(["ssh", *SSH, f"ubuntu@{OLD}", "sudo sh -c 'mkdir -p /root/transplant; rm -rf /root/transplant/*; mv out test /root/transplant/; chown -R root: /root/transplant'"], check=True)
+print("the old host: " + old("echo $(uname -r), Docker $(docker version -f '{{.Server.Version}}'), and of virtax only $(vx --version)").stdout.strip(), flush=True)
+
+if sys.argv[1] == "power":
+    for at in sys.argv[2:] or ["pause:after", "copy:after", "restore:after", "commit:before", "commit:after", "release:before", "release:after"]:
+        before = boot()
+        said(old(f"python3 -u test/powercut.py cut {at}"))
+        again(before)
+        r = old("python3 -u test/powercut.py judge")
+        check(r.returncode == 0, r.stdout.strip().splitlines()[-1] if r.stdout.strip() else r.stderr[-500:])
+        if r.returncode:
+            said(r)
+        old("out/transplant forget paper --yes")
+        for m in json.loads(sh("vx machine list --json")).get("machines", []):
+            drop(m["id"])
+
+if sys.argv[1] == "restart":
+    for part in ("services", "asleep", "judge"):
+        before = boot()
+        r = old(f"python3 -u test/restart.py {part}")
+        said(r)
+        check('"failed": 0' in r.stdout and "FAIL" not in r.stdout, f"test/restart.py {part}")
+        if part != "judge":
+            again(before)
+
+if sys.argv[1] == "off":
+    old("docker run -d --name ledger --restart unless-stopped -p 7000:7000 -v /root/transplant/test/ledger.py:/ledger.py:ro python:3.13-alpine python -u /ledger.py")
+    time.sleep(2)
+    first = Asker(f"{OLD}:7000")
+    began = first.ask()
+    said(old("out/transplant move ledger"))
+    now = first.ask()
+    check(now.get("here") == 2 and now["secret"] == began["secret"] and now["kernel"] != began["kernel"], f"moved, and the connection to the old host goes on: {now}")
+    r = old("out/transplant open ledger --from 10.200.0.1 --json")
+    at = json.loads(r.stdout)["7000"]
+    second = Asker(at)
+    check(second.ask().get("secret") == began["secret"], f"it answers at {at} as well")
+    first.p.kill()
+    time.sleep(3)
+    r = old("out/transplant leave ledger --quiet-for 2s")
+    check(r.returncode == 0, r.stderr.strip())
+    machine = next(p["to"]["machine"] for p in json.loads(sh("vx port list --json"))["ports"] if "transplant-open" in p["labels"])
+    os.kill(int(open(os.environ["OLD_PID"]).read()), signal.SIGKILL)
+    time.sleep(1)
+    check(subprocess.run(["ping", "-c", "2", "-W", "1", OLD], capture_output=True).returncode != 0, "the old host is switched off, and answers nobody")
+    longest, asked, until = 0, 0, time.monotonic() + 30
+    while time.monotonic() < until:
+        began_at = time.monotonic()
+        now = second.ask()
+        longest, asked = max(longest, time.monotonic() - began_at), asked + 1
+        if now.get("here") != asked + 1 or now["total"] != asked + 3 or now["secret"] != began["secret"]:
+            break
+        time.sleep(0.02)
+    check(now.get("total") == asked + 3 and time.monotonic() >= until, f"{asked} more requests in 30 s on the connection from before that, none lost, longest wait {1000 * longest:.0f} ms: {now}")
+    fresh = Asker(at).ask()
+    check(fresh.get("secret") == began["secret"] and fresh["total"] == now["total"] + 1, f"and a new connection finds the same program: {fresh}")
+    drop(machine)
+
+print(json.dumps({"failed": wrong}))
+sys.exit(1 if wrong else 0)

@@ -6,9 +6,9 @@ on:
         description: the demo, or a test such as python3 -u test/chaos.py --steps --seconds 240
         default: demo/run.sh
       virtax:
-        description: on this host, or a cluster of two workers in two virtual machines beside it
+        description: on this host, or a cluster of two workers in virtual machines beside it, or one of one worker and a Docker server that can lose its power
         type: choice
-        options: [here, cluster]
+        options: [here, cluster, outage]
 permissions:
   contents: read
 jobs:
@@ -30,7 +30,7 @@ jobs:
           (docker build -q -o out . > build.log 2>&1 || tail -20 build.log; ls -l out) &
           (for i in python:3.13-alpine postgres:18-alpine redis:8-alpine node:24-alpine; do docker pull -q $i; done) &
           sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends openssh-server jq nftables >/dev/null
-          case "${{ inputs.virtax }}" in cluster) bash test/cluster-up.sh;; *) WAIT=120 bash test/virtax-up.sh;; esac; wait; df -h / | tail -1
+          case "${{ inputs.virtax }}" in cluster) bash test/cluster-up.sh;; outage) OLD=1 bash test/cluster-up.sh;; *) WAIT=120 bash test/virtax-up.sh;; esac; wait; df -h / | tail -1
       - name: run
         shell: bash
         env:

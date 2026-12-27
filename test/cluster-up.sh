@@ -2,6 +2,7 @@
 # A virtax cluster of two workers and a small server for the control and the ingress node, in three virtual machines on THIS host.
 # The host stays outside of the cluster, as any Docker server would: it has vx, and it serves the disk that the workers share, over
 # NVMe/TCP. After https://docs.virtax.dev/setup/install/servers
+# With OLD=1 there is one worker, and the Docker server is a virtual machine too, "old", so that it can lose its power.
 # Only for a host you can throw away. Writes ./virtax.env for the tests.
 set -euo pipefail
 trap 'echo "cluster-up.sh: line $LINENO failed: $BASH_COMMAND" >&2' ERR
@@ -45,9 +46,13 @@ server() { # NAME MEMORY ADDRESS...
     -drive "file=$name.qcow2,if=virtio,cache=unsafe,discard=unmap" -drive "file=$name.seed,if=virtio,format=raw,readonly=on" \
     -netdev tap,id=n,ifname="$name",script=no,downscript=no,vhost=on -device virtio-net-pci,netdev=n,mac=$mac
   for _ in $(seq 120); do ssh -o ConnectTimeout=2 -o StrictHostKeyChecking=accept-new "ubuntu@$1" true 2>/dev/null && break; sleep 1; done
-  ssh "ubuntu@$1" 'cloud-init status --wait >/dev/null; sudo sh -c "apt-get update -qq; DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends dkms linux-headers-$(uname -r) nftables >/dev/null 2>&1"; echo "$(hostname): kernel $(uname -r), $(nproc) processors, $(free -m | sed -n 2p | tr -s " " | cut -d" " -f2) MiB"'
+  ssh "ubuntu@$1" 'cloud-init status --wait >/dev/null; sudo sh -c "apt-get update -qq; DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends dkms linux-headers-$(uname -r) nftables '"$([ "$name" != old ] || echo docker.io jq)"' >/dev/null 2>&1"; echo "$(hostname): kernel $(uname -r), $(nproc) processors, $(free -m | sed -n 2p | tr -s " " | cut -d" " -f2) MiB"'
 }
-server front 1536M $net.4 $net.5 & a=$!; server one 4608M $net.2 & b=$!; server two 4608M $net.3 & c=$!; wait $a; wait $b; wait $c
+worker() { # NAME ADDRESS
+  printf '[[worker]]\nname = "%s"\nssh = "ubuntu@%s"\nat = "%s"\n[worker.storage.target]\nhost_nqn = "nqn.2014-08.dev.transplant:%s"\nhost_id = "%s"\n' $1 $2 $2 $1 "$(cat /proc/sys/kernel/random/uuid)"
+}
+server front 1536M $net.4 $net.5 & a=$!; server one 4608M $net.2 & b=$!
+if [ -n "${OLD:-}" ]; then server old 3G $net.6 & else server two 4608M $net.3 & fi; c=$!; wait $a; wait $b; wait $c
 
 cat > cluster.toml <<END
 [release]
@@ -76,22 +81,14 @@ ssh = "ubuntu@$net.4"
 at = "$net.5"
 addresses = ["$net.5"]
 edge = ["eth0"] # without it, nobody serves the public ports
-[[worker]]
-name = "one"
-ssh = "ubuntu@$net.2"
-at = "$net.2"
-[worker.storage.target]
-host_nqn = "nqn.2014-08.dev.transplant:one"
-host_id = "$(cat /proc/sys/kernel/random/uuid)"
-[[worker]]
-name = "two"
-ssh = "ubuntu@$net.3"
-at = "$net.3"
-[worker.storage.target]
-host_nqn = "nqn.2014-08.dev.transplant:two"
-host_id = "$(cat /proc/sys/kernel/random/uuid)"
+$(worker one $net.2; [ -n "${OLD:-}" ] || worker two $net.3)
 END
 ./virtax-install up cluster.toml > install.log 2>&1 || { tail -40 install.log; exit 1; }
 key=$(cat .virtax-state/api-key); [ -z "${GITHUB_ACTIONS:-}" ] || echo "::add-mask::$key"
 (umask 077; printf 'export VIRTAX_API=%s VIRTAX_API_KEY=%s PATH=%s:$PATH\n' $net.4 "$key" "$HOME/.local/bin" > "$dir/virtax.env")
-. "$dir/virtax.env"; for _ in $(seq 60); do [ "$(vx node list | grep -c alive)" -ge 3 ] && break; sleep 1; done; vx node list
+. "$dir/virtax.env"; for _ in $(seq 60); do [ "$(vx node list | grep -c alive)" -ge $([ -n "${OLD:-}" ] && echo 2 || echo 3) ] && break; sleep 1; done; vx node list
+[ -z "${OLD:-}" ] || { # what test/outage.py needs
+  echo "export OLD=$net.6 OLD_KEY=$HOME/.ssh/id_ed25519 OLD_PID=$dir/old.pid" >> "$dir/virtax.env"
+  scp -q ~/.local/bin/vx "ubuntu@$net.6:"; docker save python:3.13-alpine | ssh "ubuntu@$net.6" 'sudo docker load -q'
+  printf 'export VIRTAX_API=%s VIRTAX_API_KEY=%s\n' $net.4 "$key" | ssh "ubuntu@$net.6" 'sudo install -m 755 vx /usr/local/bin/vx; sudo sh -c "umask 077; cat > /root/virtax.env"'
+}
