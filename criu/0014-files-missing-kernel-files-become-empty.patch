@@ -1,12 +1,13 @@
 files: a file of the kernel's own that is missing becomes an empty one
 
-What there is in /proc, /sys and the cgroups depends on how a kernel was built.
-ClickHouse, for example, keeps /proc/pressure/memory open, and a kernel without
-PSI does not have that. The program cannot be told so any more. An empty file is
-the nearest to it: whoever reads it learns nothing.
+What there is in /proc, /sys and the cgroups depends on how a kernel was built,
+and on the hardware. ClickHouse, for example, keeps /proc/pressure/memory open
+and the statistics of each disk, and a kernel without PSI, or on another
+computer, does not have those. The program cannot be told so any more. An empty
+file is the nearest to it: whoever reads it learns nothing.
 
 diff --git a/criu/files-reg.c b/criu/files-reg.c
-index 3c74e64..076c211 100644
+index 3c74e64..c2dc642 100644
 --- a/criu/files-reg.c
 +++ b/criu/files-reg.c
 @@ -52,6 +52,8 @@
@@ -18,14 +19,14 @@ index 3c74e64..076c211 100644
  
  #include "protobuf.h"
  #include "util.h"
-@@ -2341,6 +2343,31 @@ err:
+@@ -2341,6 +2343,32 @@ err:
  	return -1;
  }
  
 +/*
 + * What the kernel tells in /proc, /sys and the cgroups depends on how it was
-+ * built. A program may have a file open there that this kernel does not have.
-+ * It gets an empty one.
++ * built and on the hardware. A program may have a file open there that this
++ * kernel does not have. It gets an empty one.
 + */
 +static int open_nothing(struct reg_file_info *rfi, u32 flags)
 +{
@@ -39,18 +40,19 @@ index 3c74e64..076c211 100644
 +	empty = memfd_create("nothing", 0);
 +	if (empty < 0)
 +		return -1;
-+	if (!rfi->rfe->has_mode || !fchmod(empty, rfi->rfe->mode & 07777))
-+		fd = __open_proc(PROC_SELF, 0, flags & ~O_NOFOLLOW, "fd/%d", empty);
++	fd = __open_proc(PROC_SELF, 0, flags & ~O_NOFOLLOW, "fd/%d", empty);
 +	close(empty);
-+	if (fd >= 0)
++	if (fd >= 0) {
 +		pr_warn("This kernel has no %s. It is an empty file now\n", rfi->path);
++		rfi->size_mode_checked = true; /* they are not those of the old one */
++	}
 +	return fd;
 +}
 +
  int do_open_reg_noseek_flags(int ns_root_fd, struct reg_file_info *rfi, void *arg)
  {
  	u32 flags = *(u32 *)arg;
-@@ -2350,6 +2377,11 @@ int do_open_reg_noseek_flags(int ns_root_fd, struct reg_file_info *rfi, void *ar
+@@ -2350,6 +2378,11 @@ int do_open_reg_noseek_flags(int ns_root_fd, struct reg_file_info *rfi, void *ar
  	flags &= ~O_TMPFILE;
  
  	fd = openat(ns_root_fd, rfi->path, flags);
