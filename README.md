@@ -163,6 +163,8 @@ In the last row the old server is reset without writing anything back to its dis
 
 `sleep`, `wake` and `back` were killed as well, after each of their steps and at random moments: 48 times between two servers and 122 times on one, of which 34 came too late (`python3 -u test/nights.py`). Each time `transplant recover` brought the container back to where it was or to the point, with no request lost on the way, and with the connections open that had said nothing.
 
+Three more tests check what no table shows: forks, points, sleep and rollback as such (`test/payoff.py`), a stack whose machine is stopped, started and killed after the move (`test/stack.py`), and real restarts of the old host and its services (`test/restart.py`, by hand, because the host restarts in between).
+
 **What goes wrong without a kill**, between two servers (`test/unhappy.py`, `test/after.py` and `test/full.py`):
 
 | | Who goes on | The longest that a client waited |
