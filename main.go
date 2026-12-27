@@ -34,6 +34,7 @@ transplant sleep NAME             put it away until somebody needs it, with its 
 transplant wake NAME              wake it, and let it stay awake
 transplant open NAME [PORT]       an address of its own on the new server, beside the old one
 transplant leave NAME             once its clients use that: go on without this host, which can then be switched off
+                                  (if it is a virtax worker itself: vx node drain first)
 transplant free NAME              end the old copy in Docker, which still holds its memory
 transplant forget NAME --yes      no longer lead its clients to its machine, and remove all that this host keeps for it
 
