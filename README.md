@@ -2,7 +2,7 @@
 
 Moves a running Docker container into a [virtax](https://virtax.dev) machine without stopping it. It is the same processes, with the same memory and the same open connections, but from then on in a microVM with a kernel of its own. There you can fork it, put it to sleep until somebody needs it, and take it back to an earlier moment, while its clients stay connected.
 
-Nothing has to be prepared. The container was started by plain `docker run` or `docker compose up`, the image knows nothing about it, and clients keep the address and port that they have. Docker and virtax can be on one server or on two.
+Nothing has to be prepared. The container was started by plain `docker run` or `docker compose up`, the image knows nothing about it, and clients keep the address and port that they have. Docker and virtax can be on one server or on two. If you want to be rid of the old one, the container gets an address of its own, and [leaves](#without-the-old-server) once its clients use that.
 
 ```
 $ transplant move transplant-demo-db-1
@@ -63,7 +63,9 @@ transplant point NAME [POINT]              # keep it as it is at this moment. tr
 transplant back NAME POINT                 # and the moment before is kept as a point too
 transplant sleep NAME                      # until somebody needs it. --after 10m: from now on, whenever it has had nothing to do for so long
 transplant wake NAME                       # and stay awake
-transplant status                          # who has each container's connection now, its points and its forks
+transplant open NAME --from ADDRESS        # an address of its own on the new server, beside the old one, for whom you name
+transplant leave NAME                      # once its clients use that: it needs this host for nothing any more
+transplant status                          # who has each container's connection now, by which way clients come, its points and its forks
 transplant watch --install                 # a service that keeps all this in order, also after this host or its Docker has started again
 transplant recover                         # the same, once
 transplant drop NAME FORK|POINT
@@ -76,6 +78,14 @@ A move gives up, and the original goes on, if the program would stand still for 
 After a move it is an ordinary virtax machine, and `docker exec` and `docker logs` do not reach the program any more. `vx machine logs MACHINE` shows what it prints, and `vx machine exec MACHINE` opens a shell beside it. Its files are in the machine too: whatever backs up the old volume backs up the past.
 
 A fork of a database remembers the sessions of the original's clients, who will never speak to it. End those first (`pg_terminate_backend`), or their locks stay.
+
+### Without the old server
+
+An open connection cannot be told to go on at another address. So after a move all clients still come in through the old host, and none of them has to know of it. That is for the change-over, and need not stay so:
+
+1. `transplant open db --from 203.0.113.0/24` takes one of the cluster's public ports and prints its address. Both ways lead to the same program, so each client changes over whenever it suits you.
+2. `transplant status` says who still comes by way of the old host, and with how many connections.
+3. `transplant leave db` refuses as long as somebody does, or nobody could reach the container afterwards, unless you say `--yes`. Then the container gets a network of its own in the machine, while it runs on with its memory and with the connections that came straight there. The old host removes the old container, the gate and the tunnel, and nothing needs that host any more. The volumes stay there, as they were at the move.
 
 ## What virtax makes of it
 
@@ -173,6 +183,8 @@ In the last row the old server is reset without writing anything back to its dis
 
 Three more tests check what no table shows: forks, points, sleep and rollback as such (`test/payoff.py`), a stack whose machine is stopped, started and killed after the move (`test/stack.py`, [one run with both](https://github.com/foggysteam/virtax-entry/actions/runs/52131531038)), and real restarts of the old host and its services (`test/restart.py`, by hand, because the host restarts in between).
 
+`test/leave.py` goes the whole way of [a container that leaves](#without-the-old-server): a client on another machine reaches the new address, and only when it may, a connection that came straight there goes on while the container leaves, and with Docker stopped on the old host everything still works. With `--kills 22`, `transplant leave` is killed at each of its steps and 22 times at random.
+
 **What goes wrong without a kill** (`test/unhappy.py` in [this run](https://github.com/foggysteam/virtax-entry/actions/runs/52131347569), `test/after.py` in [this one](https://github.com/foggysteam/virtax-entry/actions/runs/52131531038), and `test/full.py`):
 
 | | Who goes on | Longest wait of a client: one server | two servers |
@@ -200,7 +212,9 @@ One server, `python3 -u test/pause.py --sizes 0,256,1024`, [this run](https://gi
 **What decides whether it is for you**
 
 - **There is no way back to Docker.** Once the commit is done, the container lives in its machine, and what it writes stays there. Its old volumes on the old host are as they were at the move, and get stale. You can only go back to a point in virtax.
-- **The old host stays in the path.** Clients still reach the container through it, and while it restarts nobody does. Afterwards `transplant watch --install` leads to the machine again by itself. Without that service it takes a `transplant recover`.
+- **The old host stays in the path until the container [leaves](#without-the-old-server) it.** Until then, who comes that way cannot reach the container while the old host restarts. Afterwards `transplant watch --install` leads to the machine again by itself. Without that service it takes a `transplant recover`.
+- **After `transplant leave` it is an ordinary virtax machine, and transplant has no more to do with it.** Sleep, points and forks are then virtax's own, which do not look after open connections. Containers of its stack that stayed on the old host and the container do not find each other by name any more. And take it out of the compose file: the next `up` would make a new database on the old files.
+- **An address of its own is for TCP, and hides who comes.** The agent in the machine passes the connections on, so the program sees them come from its own address. Rules by client address, such as those in `pg_hba.conf`, belong into `--from` then. And with such an address the container does not sleep, because virtax does not wake a machine for a public port.
 - **The tunnel is not encrypted.** Memory and files always travel encrypted, with a key that reaches the machine through virtax. But what the container and its clients say to each other crosses between two servers as they said it, in plain VXLAN. Somebody on the way can read it. And the port takes packets that carry your server's address, which anybody can write on a packet unless a network on the way refuses that. So use a network that you trust, or let the clients speak TLS.
 - **More than 4 GiB is untested**, and a program that writes to its memory faster than the network carries it would stand still for long. Then there is `--held-still-at-most`.
 - **Never on real hardware so far.** Every server in the tests was a virtual machine itself. arm64 does not work now.
