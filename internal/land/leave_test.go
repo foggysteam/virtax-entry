@@ -80,8 +80,8 @@ func TestLeavesTheTunnel(t *testing.T) {
 	if err := run.JSON(ctx, &routes, "ip", "-j", "route", "show", "default"); err != nil || len(routes) == 0 {
 		t.Skip("no other host here: ", err)
 	}
-	p := wire.Prepare{OldHost: routes[0].Gateway, Machine: "192.0.2.9", Tunnel: 4791, Nets: []wire.Net{{Name: "eth0", MAC: "02:00:00:00:00:02", MTU: 1400, Address: "10.98.0.2/24", Gateway: "10.98.0.1", GatewayMAC: "02:00:00:00:00:01", VNI: 78,
-		Routes: []wire.Route{{To: "default", Via: "10.98.0.1"}}}}}
+	p := wire.Prepare{OldHost: routes[0].Gateway, Machine: "192.0.2.9", Tunnel: 4791, Nets: []wire.Net{{Name: "eth0", MAC: "02:00:00:00:00:02", MTU: 1400, Address: "10.96.0.2/24", Gateway: "10.96.0.1", GatewayMAC: "02:00:00:00:00:01", VNI: 78,
+		Routes: []wire.Route{{To: "default", Via: "10.96.0.1"}}}}}
 	a := &agent{state: &state{Prepare: p, Released: true, Left: true}}
 	defer a.disconnect(ctx)
 	defer run.Out(ctx, "nft", "delete", "table", "inet", "fork")
@@ -98,7 +98,7 @@ func TestLeavesTheTunnel(t *testing.T) {
 		if out, err := run.Out(ctx, "ip", "-n", netns, "-d", "link", "show", "eth0"); err != nil || !strings.Contains(out, "veth") || strings.Contains(out, "vxlan") {
 			t.Fatal(out, err)
 		}
-		if out, err := run.Out(ctx, "ping", "-c", "1", "-W", "2", "10.98.0.2"); err != nil {
+		if out, err := run.Out(ctx, "ping", "-c", "1", "-W", "2", "10.96.0.2"); err != nil {
 			t.Fatal("this machine does not reach it: ", out, err)
 		}
 		if _, err := run.Out(ctx, "nft", "list", "table", "inet", "wall"); err == nil {
