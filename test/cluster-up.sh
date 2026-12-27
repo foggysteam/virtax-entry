@@ -75,6 +75,7 @@ name = "ingress"
 ssh = "ubuntu@$net.4"
 at = "$net.5"
 addresses = ["$net.5"]
+edge = ["eth0"] # without it, nobody serves the public ports
 [[worker]]
 name = "one"
 ssh = "ubuntu@$net.2"
