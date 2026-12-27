@@ -15,7 +15,9 @@ def outside():
     """A network namespace that reaches this host as any other computer does, so that it uses the published port."""
     sh("ip netns del outside; ip link del out0", check=False)
     sh("ip netns add outside; ip link add out0 type veth peer name eth0 netns outside; ip addr add 192.0.2.1/24 dev out0; ip link set out0 up;"
-       "ip -n outside addr add 192.0.2.2/24 dev eth0; ip -n outside link set eth0 up; ip -n outside link set lo up; ip -n outside route add default via 192.0.2.1")
+       "ip -n outside addr add 192.0.2.2/24 dev eth0; ip -n outside link set eth0 up; ip -n outside link set lo up; ip -n outside route add default via 192.0.2.1;"
+       # A closed connection keeps its port for a minute, and on a fast processor the usual 28,000 are used up before that.
+       "ip netns exec outside sysctl -qw net.ipv4.ip_local_port_range='1024 65535'")
 
 
 def drop(machine):
