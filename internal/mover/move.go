@@ -160,17 +160,19 @@ func Move(ctx context.Context, o Options) (*Result, error) {
 		return nil, errors.Join(fmt.Errorf("%s: %w", c.Name, err), c.remove())
 	}
 	m := &move{Options: o, c: c, files: mirror.NewSender(trees...), mapped: map[mirror.Place]bool{}}
+	m.j = &journal{Container: *c, Boot: bootID(), Mover: os.Getpid(), Since: started(os.Getpid())}
+	if err := m.j.write(); err != nil { // before there is anything that somebody would have to clean up
+		return nil, errors.Join(err, c.remove())
+	}
 	if os.Getenv("TRANSPLANT_FOLLOW") == "no" { // to measure what it is good for
 	} else if seen, err := mirror.Follow(c.table()); err == nil {
 		defer seen.Close()
 		m.files.Seen = seen
 	}
-	m.j = &journal{Container: *c, Boot: bootID(), Mover: os.Getpid(), Since: started(os.Getpid())}
 	m.r = Result{Container: c.Name, Rehearsal: o.Rehearse, container: c}
-	if err := os.RemoveAll(c.scratch()); err != nil {
-		return nil, err
+	if err = os.RemoveAll(c.scratch()); err == nil {
+		err = m.run(ctx)
 	}
-	err = m.run(ctx)
 	if err == nil && !o.Rehearse && !o.Fork {
 		return &m.r, nil
 	}

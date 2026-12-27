@@ -350,11 +350,11 @@ func guard(self string) error {
 		return err
 	}
 	tell := say(time.Now())
-	if !mover.Unfinished(cmd.Process.Pid) {
-		os.Exit(1) // it has said why, and has cleaned up
-	}
 	if !ended.Exited() {
 		tell("the mover was killed: %v", ended)
+	}
+	if !mover.Unfinished(cmd.Process.Pid) {
+		os.Exit(1) // it has said why, and has cleaned up, or it had not begun
 	}
 	signal.Stop(signals) // from here on, Ctrl-C leaves the rest to transplant recover
 	for began, wait := time.Now(), time.Second; ; wait = min(2*wait, 30*time.Second) {
