@@ -127,7 +127,7 @@ The code: [`internal/mover`](internal/mover) is the old host's side, [`internal/
 
 In two places.
 
-**One server** is GitHub's standard runner, with virtax 0.1.22: 2 processors, which run Docker, virtax, the load and the machine all at once. Those numbers are from the final code, and there is a link to each run. (GitHub shows the log to whoever is signed in there.) To repeat one, fork this repository: *Actions*, *demo*, with the command as input. The failed runs in the list are from 27 December, and in each it was a test that was wrong, not transplant.
+**One server** is GitHub's standard runner, with virtax 0.1.22: 2 processors, which run Docker, virtax, the load and the machine all at once. Those numbers are from the final code, and there is a link to each run. (GitHub shows the log to whoever is signed in there.) To repeat one, fork this repository: *Actions*, *demo*, with the command as input. The failed runs in the list are from 27 December. In most of them a test was wrong, but [one](https://github.com/foggysteam/virtax-entry/actions/runs/52099714745) found a fault in transplant: the copy of a large file that was written meanwhile had old content in it. That is being looked into.
 
 **Two servers** were two rented cloud machines with 4 processors each, and virtax 0.1.21. Docker ran in a virtual machine inside the first, and virtax with its machines inside the second, so real servers will differ. They are gone, so of these there is no run to open. They had the code of the night before the last fixes. Most of those concern sleep, and [one the move](https://github.com/foggysteam/virtax-entry/commit/2f16d77): it ended an extra wait of one second that clients had after some of them.
 
