@@ -73,6 +73,8 @@ else:
     if was["machine"] in machines:
         wrong.append("the machine is left over")
 lines = [int(x) for x in log.split()]
+if answered < 20:
+    wrong.append(f"only {answered} answers were written down, which proves nothing")
 if lines[:answered] != list(range(1, answered + 1)):
     wrong.append(f"{answered} answers were given, and the file has {len(lines)} lines")
 print(f"{'FAIL' if wrong else 'PASS'}  the power went at {was['at']}: {'the copy' if was['released'] else 'the original'} goes on, with all {answered} answers in its file {wrong or ''}")

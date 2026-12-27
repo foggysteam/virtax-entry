@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"runtime"
 	"strings"
@@ -111,6 +112,13 @@ func (a *agent) forkNetwork(ctx context.Context) error {
 	for i := range s.Nets {
 		run.Out(ctx, "ip", "link", "del", fmt.Sprintf("fk%d", i)) // left from before the container started again
 	}
+	// The original's neighbours are not the fork's. No way leads to them from here, and none shall.
+	neighbours := ""
+	for _, n := range s.Nets {
+		if net, err := netip.ParsePrefix(n.Address); err == nil {
+			neighbours += fmt.Sprintf("iifname \"fk*\" ip daddr %s reject; ", net.Masked())
+		}
+	}
 	var outside, inside, rules strings.Builder
 	for i, n := range s.Nets {
 		fmt.Fprintf(&inside, "link del %s\n", n.Name)
@@ -124,7 +132,7 @@ func (a *agent) forkNetwork(ctx context.Context) error {
 		}
 		ip, _, _ := strings.Cut(n.Address, "/")
 		fmt.Fprintf(&outside, "route replace %s/32 dev fk%d\n", ip, i)
-		fmt.Fprintf(&rules, "  chain in%d { type filter hook forward priority 0; iifname \"fk%d\" meta l4proto tcp ct state invalid reject with tcp reset; }\n", i, i)
+		fmt.Fprintf(&rules, "  chain in%d { type filter hook forward priority 0; iifname \"fk%d\" meta l4proto tcp ct state invalid reject with tcp reset; %s }\n", i, i, neighbours)
 		fmt.Fprintf(&rules, "  chain out%d { type nat hook postrouting priority 100; ip saddr %s oifname != \"fk%d\" masquerade; }\n", i, ip, i)
 	}
 	if _, err := run.In(ctx, inside.String(), "ip", "-n", netns, "-batch", "-"); err != nil {

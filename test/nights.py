@@ -166,17 +166,17 @@ time.sleep(1)
 now = asker.ask()
 check("total" in first and ended < 60 and "total" in now, f"a watcher of its own woke it, ended by itself after {ended:.0f} s, and the next one woke it again: {now}")
 
-# systemd has its own meaning for spaces, % and $.
+# The service runs what only root can change, wherever it was installed from, and knows what vx has to know.
 with tempfile.TemporaryDirectory(prefix="odd 100%h $HOME ") as odd:
     shutil.copy(a.transplant, odd)
     r = subprocess.run([f"{odd}/transplant", "watch", "--install"], capture_output=True, text=True, env=os.environ | {"VIRTAX_ODD": 'a "b" $HOME \\ `c` %h'})
     pid = sh("systemctl show -p MainPID --value transplant")
-    runs = r.returncode == 0 and os.readlink(f"/proc/{pid}/exe") == f"{odd}/transplant"
-    knows = runs and 'VIRTAX_ODD=a "b" $HOME \\ `c` %h' in open(f"/proc/{pid}/environ").read().split("\0")
-    check(runs and knows, f"the service starts from {odd!r}, and knows what it has to {r.stderr}")
+    at = os.readlink(f"/proc/{pid}/exe") if r.returncode == 0 else ""
+    knows = at and 'VIRTAX_ODD=a "b" $HOME \\ `c` %h' in open(f"/proc/{pid}/environ").read().split("\0")
+    check(at == "/usr/local/lib/transplant/transplant" and os.stat(at).st_uid == 0 and knows, f"the service that was installed from {odd!r} runs {at} {r.stderr}")
     sh("systemctl disable --now transplant")
 machine = json.loads(transplant("status")[0])[0]["MachineID"]  # each way back made another one
-sh(f"systemctl disable --now transplant; rm -f /etc/systemd/system/transplant.service; systemctl daemon-reload; {a.transplant} forget ledger")
+sh(f"systemctl disable --now transplant; rm -f /etc/systemd/system/transplant.service; systemctl daemon-reload; {a.transplant} forget ledger --yes")
 drop(machine)
 print(json.dumps({"trials": len(trials), "failed": failed}))
 sys.exit(1 if failed else 0)

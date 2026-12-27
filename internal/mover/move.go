@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -107,6 +108,9 @@ func (m *move) step(name string, do func() error) error {
 	die(name, "before")
 	began := time.Now()
 	err := do()
+	if err == nil {
+		err = fails(name)
+	}
 	took := time.Since(began)
 	m.r.Steps = append(m.r.Steps, Step{name, ms(took)})
 	if err != nil {
@@ -124,6 +128,14 @@ func die(name, when string) {
 		unix.Kill(os.Getpid(), unix.SIGKILL)
 		select {}
 	}
+}
+
+// fails is for tests too: something goes wrong in the mover. Whoever cleans up after it is not told so.
+func fails(what string) error {
+	if os.Getenv("TRANSPLANT_WORKER") != "" && slices.Contains(strings.Split(os.Getenv("TRANSPLANT_FAIL"), ","), what) {
+		return errors.New("a test wants this to fail")
+	}
+	return nil
 }
 
 // Move moves a container. Unless it returns that the move went through, the original runs on as if nothing had happened.
@@ -148,7 +160,8 @@ func Move(ctx context.Context, o Options) (*Result, error) {
 		return nil, errors.Join(fmt.Errorf("%s: %w", c.Name, err), c.remove())
 	}
 	m := &move{Options: o, c: c, files: mirror.NewSender(trees...), mapped: map[mirror.Place]bool{}}
-	if seen, err := mirror.Follow(c.table()); err == nil {
+	if os.Getenv("TRANSPLANT_FOLLOW") == "no" { // to measure what it is good for
+	} else if seen, err := mirror.Follow(c.table()); err == nil {
 		defer seen.Close()
 		m.files.Seen = seen
 	}
@@ -363,11 +376,15 @@ func (m *move) run(ctx context.Context) error {
 			m.r.Restore.JournalMS = time.Since(began).Milliseconds()
 			written <- err
 		}()
+		waiting, err := c.waiting()
+		if err != nil {
+			say("  whether a client waits for an answer is not known: %v", err)
+		}
 		unread, err := c.unread() // as late as possible: answers to what the program asked still come in
 		if err != nil {
 			say("  what its UDP sockets have not read is lost: %v", err)
 		}
-		return errors.Join(m.agent.Call(limited, "restore", wire.Restore{Round: last, Stdio: c.Stdio, Unread: unread}, &back), <-written)
+		return errors.Join(m.agent.Call(limited, "restore", wire.Restore{Round: last, Stdio: c.Stdio, Unread: unread, Waiting: waiting}, &back), <-written)
 	})
 	if err != nil {
 		return err

@@ -7,8 +7,11 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
+
+	"transplant/internal/wire"
 )
 
 const (
@@ -260,4 +263,79 @@ func Stats(dir string) (Dumped, error) {
 		}
 	}
 	return d, nil
+}
+
+// Waiting finds the connections in the checkpoint in dir on which the last that came from the other side was data. When it
+// has got an answer it says so, with a segment that carries none. So these wait for an answer, or for nothing any more.
+func Waiting(dir string) ([]wire.Ends, error) {
+	img, err := read(filepath.Join(dir, "files.img"))
+	if err != nil {
+		return nil, err
+	}
+	var all []wire.Ends
+	for _, entry := range img.entries {
+		file, err := fields(entry)
+		if err != nil {
+			return nil, err
+		}
+		for _, f := range file {
+			if f.num != 4 { // no socket of IPv4 or IPv6
+				continue
+			}
+			socket, err := fields(f.body)
+			if err != nil {
+				return nil, err
+			}
+			var ino, state, here, there uint64
+			var from, to []byte
+			for _, f := range socket {
+				switch f.num {
+				case 2:
+					ino = f.value
+				case 6:
+					state = f.value
+				case 7:
+					here = f.value
+				case 8:
+					there = f.value
+				case 11:
+					from = binary.LittleEndian.AppendUint32(from, uint32(f.value))
+				case 12:
+					to = binary.LittleEndian.AppendUint32(to, uint32(f.value))
+				}
+			}
+			const established = 1
+			if state != established {
+				continue
+			}
+			stream, err := read(filepath.Join(dir, fmt.Sprintf("tcp-stream-%x.img", ino)))
+			if errors.Is(err, os.ErrNotExist) { // UDP
+				continue
+			} else if err != nil {
+				return nil, err
+			}
+			if len(stream.entries) == 0 {
+				return nil, errShort
+			}
+			tcp, err := fields(stream.entries[0])
+			if err != nil {
+				return nil, err
+			}
+			var expects, last uint64 // the next byte, and where the last segment that said something new began
+			for _, f := range tcp {
+				switch f.num {
+				case 2:
+					expects = f.value
+				case 13:
+					last = f.value
+				}
+			}
+			src, ok1 := netip.AddrFromSlice(from)
+			dst, ok2 := netip.AddrFromSlice(to)
+			if last != expects && ok1 && ok2 {
+				all = append(all, wire.Ends{Here: netip.AddrPortFrom(src.Unmap(), uint16(here)), There: netip.AddrPortFrom(dst.Unmap(), uint16(there))})
+			}
+		}
+	}
+	return all, nil
 }

@@ -59,7 +59,7 @@ for name, program, flags in [("the disk, and a rehearsal", w[1], None) for w in 
         print("      steps in ms:", steps, flush=True)
     if flags is not None:
         drop(m["machine"])
-        sh(f"{a.transplant} forget {db}")
+        sh(f"{a.transplant} forget {db} --yes")
     sh(f"{compose} down -v --timeout 1")
 print(json.dumps({"failed": failed}))
 sys.exit(1 if failed else 0)

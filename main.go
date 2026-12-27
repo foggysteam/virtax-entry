@@ -32,7 +32,8 @@ transplant back NAME POINT        go back to a point, behind the same address
 transplant drop NAME FORK|POINT   remove forks or points
 transplant sleep NAME             put it away until somebody needs it, with its connections open
 transplant wake NAME              wake it, and let it stay awake
-transplant forget NAME            remove the old copy, and what this host keeps for it
+transplant free NAME              end the old copy in Docker, which still holds its memory
+transplant forget NAME --yes      no longer lead its clients to its machine, and remove all that this host keeps for it
 
 transplant status                 who has each container's connection now
 transplant recover                end what was cut off: forward if it was committed, back if not
@@ -48,7 +49,7 @@ func main() {
 	}
 	args := os.Args[2:]
 	commands := map[string]func([]string) error{
-		"move": move, "point": point, "points": points, "back": back, "fork": fork, "drop": drop, "sleep": sleep, "wake": wake, "forget": forget,
+		"move": move, "point": point, "points": points, "back": back, "fork": fork, "drop": drop, "sleep": sleep, "wake": wake, "free": free, "forget": forget,
 		"status": status, "watch": watch,
 		"recover":  func([]string) error { return recoverAll() },
 		"agent":    func([]string) error { return land.Agent() },
@@ -215,13 +216,24 @@ func wake(args []string) error {
 	return mover.Wake(context.Background(), words[0], say(time.Now()))
 }
 
-func forget(args []string) error {
-	words, err := parse(flag.NewFlagSet("forget", flag.ExitOnError), args, 1, 1, "NAME")
+func free(args []string) error {
+	words, err := parse(flag.NewFlagSet("free", flag.ExitOnError), args, 1, 1, "NAME")
 	if err != nil {
 		return err
 	}
 	onlyWhole()
-	return mover.Forget(context.Background(), words[0])
+	return mover.Free(context.Background(), words[0], say(time.Now()))
+}
+
+func forget(args []string) error {
+	flags := flag.NewFlagSet("forget", flag.ExitOnError)
+	sure := flags.Bool("yes", false, "even though its clients lose it")
+	words, err := parse(flags, args, 1, 1, "NAME")
+	if err != nil {
+		return err
+	}
+	onlyWhole()
+	return mover.Forget(context.Background(), words[0], *sure)
 }
 
 func status([]string) error {
@@ -313,8 +325,8 @@ func worked(o *mover.Options, do func(context.Context) error) error {
 	return do(ctx)
 }
 
-// guard lets a second process do the move, and cleans up if that one is killed. If both are killed at once, transplant
-// recover does the same later.
+// guard lets a second process do the move, and ends it well if that one is killed, or fails and cannot clean up itself. If
+// both are killed at once, transplant recover does the same later.
 func guard(self string) error {
 	// If memory runs out during a move, the kernel should not pick the mover, or a CRIU at work in the container.
 	os.WriteFile("/proc/self/oom_score_adj", []byte("-1000"), 0)
@@ -337,12 +349,23 @@ func guard(self string) error {
 	if !errors.As(err, &ended) {
 		return err
 	}
-	if ended.Exited() && ended.ExitCode() == 1 {
+	tell := say(time.Now())
+	if !mover.Unfinished(cmd.Process.Pid) {
 		os.Exit(1) // it has said why, and has cleaned up
 	}
-	fmt.Fprintln(os.Stderr, "transplant: the mover was killed:", ended)
-	if err := mover.RecoverOf(context.Background(), cmd.Process.Pid, say(time.Now())); err != nil {
-		return err
+	if !ended.Exited() {
+		tell("the mover was killed: %v", ended)
+	}
+	signal.Stop(signals) // from here on, Ctrl-C leaves the rest to transplant recover
+	for began, wait := time.Now(), time.Second; ; wait = min(2*wait, 30*time.Second) {
+		err := mover.RecoverOf(context.Background(), cmd.Process.Pid, tell)
+		if err == nil {
+			break
+		} else if time.Since(began) > 10*time.Minute {
+			return fmt.Errorf("%w. Run: transplant recover", err)
+		}
+		tell("this did not end yet, and is tried again in %v: %v", wait, err)
+		time.Sleep(wait)
 	}
 	os.Exit(3)
 	return nil

@@ -109,7 +109,7 @@ if a.part == "asleep":
     transplant("sleep ledger")
     restart(total)
 sh("systemctl disable --now transplant; rm /etc/systemd/system/transplant.service; systemctl daemon-reload")
-transplant("forget ledger")
+transplant("forget ledger --yes")
 sh("docker rm -f neighbour; iptables -F DOCKER-USER", check=False)
 drop(kept["machine"])
 print(json.dumps({"failed": len(wrong)}))

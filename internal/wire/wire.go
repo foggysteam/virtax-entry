@@ -129,10 +129,14 @@ type Warm struct {
 }
 
 type Restore struct {
-	Round  int
-	Stdio  []string // what the container's first three descriptors were
-	Unread []Datagram
+	Round   int
+	Stdio   []string // what the container's first three descriptors were
+	Unread  []Datagram
+	Waiting []Ends // connections on which the other side spoke last
 }
+
+// Ends are those of a connection.
+type Ends struct{ Here, There netip.AddrPort }
 
 // Datagram is one that a UDP socket of the container had received, and the program not read yet.
 type Datagram struct {

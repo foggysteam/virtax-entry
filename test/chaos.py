@@ -250,7 +250,7 @@ for i, (how, when, guard) in enumerate(plan):
             print("FAIL at the end:", new)
         if owner == "moved":
             s = status()
-            sh(f"{a.transplant} forget {NAME}")
+            sh(f"{a.transplant} forget {NAME} --yes")
             drop(s["MachineID"])
         if not over:
             world = World(workers=a.workers)

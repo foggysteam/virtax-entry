@@ -66,6 +66,9 @@ func Watch(ctx context.Context, stay bool, say func(string, ...any)) error {
 			}
 			mu.Unlock()
 		}
+		if err := Tidy(ctx, once); err != nil {
+			once("%v", err)
+		}
 		if idle++; reasons > 0 {
 			idle = 0
 		}

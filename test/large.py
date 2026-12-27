@@ -50,7 +50,7 @@ for size in map(int, a.sizes.split(",")):
         print(f"{size} GiB of shared buffers, {used} MiB of them in use, {a.clients} clients: stood still for {m['held_ms'] / 1000:.2f} s (copy {step['copy']} ms, restore {step['restore']} ms), after {len(rounds)} stops of {sum(x['frozen_ms'] for x in rounds):.0f} ms together, the longest {max(x['frozen_ms'] for x in rounds):.0f} ms. "
               f"The slowest of {paid} payments: {while_copied:.2f} s while it was copied, {while_held:.2f} s over the pause, {after:.2f} s after it. First round {rounds[0]['pages'] // 256} MiB, last {rounds[-1]['pages'] / 256:.0f} MiB, whole move {sum(s['ms'] for s in m['steps']) / 1000:.0f} s", flush=True)
         print(json.dumps(m["copy"]), json.dumps(m["restore"]), flush=True)
-        sh(f"{a.transplant} forget bank")
+        sh(f"{a.transplant} forget bank --yes")
         drop(m["machine"])
     sh("docker rm -fv bank bank-client bank-shop; docker volume rm bank; docker network rm bank", check=False)
 sys.exit(1 if failed else 0)

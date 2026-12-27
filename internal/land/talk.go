@@ -93,6 +93,9 @@ func (a *agent) connections() (all []tcp.Connection, err error) {
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "transplant: socket %s of process %s: %v\n", number, pid, err)
 		} else if c != nil && !a.own(c.There.Addr()) {
+			if c.Silent {
+				c.Asked = slices.Contains(a.state.Waiting, wire.Ends{Here: c.Here, There: c.There})
+			}
 			all = append(all, *c)
 		}
 	})
@@ -130,10 +133,18 @@ func (a *agent) idle(context.Context) (*wire.Idle, error) {
 			return
 		}
 		i.Quiet = min(i.Quiet, time.Duration(min(info.Last_data_recv, info.Last_data_sent))*time.Millisecond)
-		if peer, err := unix.Getpeername(fd); err == nil && info.Last_data_recv < info.Last_data_sent {
-			if ip := remote(peer); ip.IsValid() && !a.own(ip) {
-				i.Asked++
-			}
+		said, asked := (*tcp.Info)(info), false
+		here, err1 := unix.Getsockname(fd)
+		there, err2 := unix.Getpeername(fd)
+		if err1 != nil || err2 != nil {
+			return
+		}
+		ends := wire.Ends{Here: end(here), There: end(there)}
+		if asked = said.Asked(); said.Silent() {
+			asked = slices.Contains(a.state.Waiting, ends)
+		}
+		if asked && ends.There.IsValid() && !a.own(ends.There.Addr()) {
+			i.Asked++
 		}
 	})
 	if err != nil {
@@ -157,14 +168,14 @@ func (a *agent) idle(context.Context) (*wire.Idle, error) {
 	return i, nil
 }
 
-func remote(s unix.Sockaddr) netip.Addr {
+func end(s unix.Sockaddr) netip.AddrPort {
 	switch s := s.(type) {
 	case *unix.SockaddrInet4:
-		return netip.AddrFrom4(s.Addr)
+		return netip.AddrPortFrom(netip.AddrFrom4(s.Addr), uint16(s.Port))
 	case *unix.SockaddrInet6:
-		return netip.AddrFrom16(s.Addr).Unmap()
+		return netip.AddrPortFrom(netip.AddrFrom16(s.Addr).Unmap(), uint16(s.Port))
 	}
-	return netip.Addr{}
+	return netip.AddrPort{}
 }
 
 // events counts new connections and datagrams, out of /proc/net/snmp.

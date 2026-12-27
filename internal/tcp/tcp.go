@@ -20,6 +20,7 @@ type Connection struct {
 	Expects     uint32 // and the next one to receive this
 	Window      uint16 // how much more it takes, in the form that packets say it
 	Asked       bool   // the other side spoke last, so it may wait for an answer
+	Silent      bool   // nothing was said on it since it was opened or restored, so Asked is not known
 	Quiet       time.Duration
 }
 
@@ -30,6 +31,21 @@ const (
 
 	noQueue, toReceive, toSend = 0, 1, 2 // for TCP_REPAIR_QUEUE
 )
+
+// Info is what the kernel tells of a connection.
+type Info unix.TCPInfo
+
+// Read takes it out of a message of the kernel, which may be shorter or longer than what is known here.
+func (i *Info) Read(raw []byte) bool {
+	return copy(unsafe.Slice((*byte)(unsafe.Pointer(i)), unsafe.Sizeof(*i)), raw) >= int(unsafe.Offsetof(i.Last_ack_recv))
+}
+
+// Asked says whether the other side spoke last, so that it may wait for an answer.
+func (i *Info) Asked() bool { return i.Last_data_recv < i.Last_data_sent }
+
+// Silent says that nothing was said on the connection since it was opened, or restored. The two moments that Asked compares
+// are both that one then.
+func (i *Info) Silent() bool { return i.Data_segs_in == 0 && i.Data_segs_out == 0 }
 
 // Repaired does something with a connection's socket in repair mode, in which the kernel tells and takes what else it keeps
 // to itself. Nothing is sent. It leaves other sockets alone and says so. The program must not use the socket meanwhile.
@@ -96,7 +112,10 @@ func Look(fd int) (*Connection, error) {
 			return e
 		}
 		c.Window = uint16(min(window.Takes>>((*[8]byte)(unsafe.Pointer(info))[6]>>4), 65535))
-		c.Asked = info.Last_data_recv < info.Last_data_sent
+		c.Asked, c.Silent = (*Info)(info).Asked(), (*Info)(info).Silent()
+		if info.Last_data_recv == info.Last_data_sent { // to the millisecond. An answer that has arrived is confirmed without data
+			c.Asked = window.SndWl1 != c.Expects
+		}
 		c.Quiet = time.Duration(min(info.Last_data_recv, info.Last_data_sent)) * time.Millisecond
 		return nil
 	})

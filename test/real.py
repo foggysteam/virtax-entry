@@ -62,6 +62,6 @@ for name, (image, port, options, command, ready) in APPS.items():
         for line in lines + last["wrong"]:
             print("     ", line, flush=True)
         if not r.returncode:
-            sh(f"{a.transplant} forget {name}")
+            sh(f"{a.transplant} forget {name} --yes")
             drop(m["machine"])
 sys.exit(1 if failed else 0)

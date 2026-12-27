@@ -127,7 +127,7 @@ runs = sh("docker inspect -f '{{.State.Running}}' ledger")
 check(runs == "true" and len(good) == 30, f"with the original restarted by hand, {len(good)} of {len(answers)} new clients reach the copy {'' if len(good) == 30 else answers[:5]}")
 
 # Forget: nothing of the move is left on this host.
-r = run("forget", "ledger")
+r = run("forget", "ledger", "--yes")
 left = sh("nft list tables | grep transplant_; ip -o link | grep ' tp[0-9a-f]'; ip rule | grep fwmark; docker ps -aq --filter name=ledger", check=False)
 check(r.returncode == 0 and not left, f"forget leaves nothing behind {r.stderr} {left}")
 drop(machine)
@@ -174,7 +174,7 @@ again = run("recover")
 answer = patient()
 check(r.returncode == 1 and "cannot go on" in r.stderr and silent.startswith("nobody") and again.returncode == 0 and len(answer.split()) == 6 and answer.split()[4] != os.uname().release,
       f"the machine ended after the copy spoke: the original keeps silent ({silent}), and the machine started again answers ({answer}) {again.stderr if again.returncode else ''}")
-run("forget", "ledger")
+run("forget", "ledger", "--yes")
 drop(m)
 
 # A fork that is killed when it is done, and then this host loses its gate, as in a restart. The address stays with the original.

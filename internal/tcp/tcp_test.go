@@ -74,8 +74,18 @@ func TestLook(t *testing.T) {
 	if now.Unsaid != 0 {
 		t.Fatalf("all of it has arrived: %+v", now)
 	}
-	// Having been looked into, it works as before.
-	say(t, client, server, "again")
+	// Having been looked into, it works as before. And who spoke last is also known if all of it took less than a millisecond.
+	for range 20 {
+		say(t, client, server, "again")
+		if !look(t, server).Asked {
+			t.Fatal("a question right after an answer is overlooked")
+		}
+		say(t, server, client, "yes")
+	}
+	time.Sleep(100 * time.Millisecond) // until the other side has confirmed the last one
+	if look(t, server).Asked {
+		t.Fatal("a quick answer is overlooked")
+	}
 }
 
 // Nobody but the kernel answers here. So the answer it would give has to be the one that Answer gives.

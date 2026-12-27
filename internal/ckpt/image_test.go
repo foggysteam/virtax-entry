@@ -89,3 +89,19 @@ func TestStats(t *testing.T) {
 		t.Fatalf("%+v %v", d, err)
 	}
 }
+
+func TestWaiting(t *testing.T) {
+	dir := t.TempDir()
+	socket := func(ino, state, port uint64) []byte {
+		at := join(number(11, 0x020011ac), number(12, 0x010011ac)) // 172.17.0.2 and .1
+		return join(number(1, 2), bytesField(4, join(number(2, ino), number(3, 2), number(6, state), number(7, 7000), number(8, port), at)))
+	}
+	save(t, dir, "files.img", socket(0xa1, 1, 1), socket(0xa2, 1, 2), socket(0xa3, 8, 3), socket(0xa4, 1, 4), join(number(1, 1), bytesField(3, number(1, 9))))
+	save(t, dir, "tcp-stream-a1.img", join(number(2, 500), number(13, 480)))
+	save(t, dir, "tcp-stream-a2.img", join(number(2, 500), number(13, 500)))
+	save(t, dir, "tcp-stream-a3.img", join(number(2, 500), number(13, 499))) // the other side has said goodbye
+	found, err := Waiting(dir)
+	if err != nil || len(found) != 1 || found[0].Here.String() != "172.17.0.2:7000" || found[0].There.String() != "172.17.0.1:1" {
+		t.Fatal(found, err)
+	}
+}

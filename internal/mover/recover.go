@@ -49,6 +49,9 @@ func (j *journal) undo(ctx context.Context, say func(string, ...any)) error {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	c := &j.Container
+	if err := fails("undo"); err != nil {
+		return err
+	}
 	who, err := j.owner(ctx)
 	if err != nil {
 		return err
@@ -162,6 +165,11 @@ func Recover(ctx context.Context, dir string, say func(string, ...any)) error {
 		}
 		held, err = lock(dir, 30*time.Second)
 	}
+	for end := time.Now().Add(5 * time.Minute); err != nil && worked(dir); { // somebody else ends it, or drives this one
+		if held, err = lock(dir, time.Second); err != nil && time.Now().After(end) {
+			return err
+		}
+	}
 	if err != nil {
 		for _, pid := range holders(dir) {
 			cut(pid, j.Machine.Agent)
@@ -222,13 +230,21 @@ func (j *journal) tend(ctx context.Context, say func(string, ...any)) error {
 	if err != nil {
 		return err
 	}
+	if again, err := c.newBridges(ctx); err != nil {
+		say("%s: nobody reaches it: %v", c.Name, err)
+	} else if again {
+		if err := j.write(); err != nil {
+			return err
+		}
+		gate = ""
+	}
 	if gate == "" {
 		say("%s: it has moved, but this host's way to it was wiped. It is made again", c.Name)
 		if err := c.rebuild(ctx, j.Machine.Tunnel); err != nil {
 			return err
 		}
 	}
-	if err := c.guardPlace(ctx, say); err != nil {
+	if err := c.guardPlace(ctx, j.Machine.Name, say); err != nil {
 		say("%s: %v", c.Name, err)
 	}
 	switch {
@@ -305,6 +321,14 @@ func (j *journal) afterRestart(ctx context.Context, who owner, say func(string, 
 	return c.remove()
 }
 
+// Unfinished says whether the process with this number left a move behind that did not end.
+func Unfinished(mover int) bool {
+	return slices.ContainsFunc(Journals(), func(dir string) bool {
+		j, err := readJournal(dir)
+		return err == nil && j.Mover == mover && j.Step != "done"
+	})
+}
+
 // RecoverOf ends the move that the process with this number did, if it left one behind.
 func RecoverOf(ctx context.Context, mover int, say func(string, ...any)) error {
 	for _, dir := range Journals() {
@@ -354,8 +378,8 @@ func Look(ctx context.Context) ([]Report, error) {
 		}
 		r := Report{Container: j.Container.Name, Owner: string(who), Step: j.Step, Machine: j.Machine.Name, MachineID: j.Machine.ID, Address: j.Machine.Address}
 		r.Rest = j.Rest
-		if name := j.Container.second(ctx); name != "" && who.left() {
-			r.Warning = fmt.Sprintf("%v: %s", errSecond, name)
+		if id, name := j.Container.second(ctx); id != "" && who.left() {
+			r.Warning = "another container runs in its place in Docker, with the files from before the move: " + name
 		}
 		if j.Asleep != nil {
 			r.Asleep = &j.Asleep.Since
@@ -412,9 +436,34 @@ func (c *container) addressIsFree(ctx context.Context) error {
 	return nil
 }
 
+// Free ends the old copy in Docker of a container that has moved, which still holds its memory, and a stand-in takes its
+// place. Docker forgets then what it translated for the old copy, so connections that came in by a published port end.
+func Free(ctx context.Context, name string, say func(string, ...any)) error {
+	j, held, err := find(ctx, name)
+	if err != nil {
+		return err
+	}
+	defer held.Close()
+	c := &j.Container
+	i, err := inspect(ctx, c.ID)
+	if err != nil && !errors.Is(err, errNotThere) {
+		return err
+	}
+	if i.State.Running {
+		if err := engine(ctx, "POST", "/containers/"+c.ID+"/kill", nil, nil); err != nil {
+			return err
+		}
+		if err := engine(ctx, "POST", "/containers/"+c.ID+"/wait", nil, nil); err != nil {
+			return err
+		}
+	}
+	delete(triedBefore, c.ID)
+	return c.guardPlace(ctx, j.Machine.Name, say)
+}
+
 // Forget removes what is left on this host of a finished move: the old copy, its gate and its journal. After it, this host
-// no longer leads the container's address to the machine.
-func Forget(ctx context.Context, name string) error {
+// no longer leads the container's address to the machine, so if there is a machine, somebody has to be sure of it.
+func Forget(ctx context.Context, name string, sure bool) error {
 	for _, dir := range Journals() {
 		j, err := readJournal(dir)
 		if err != nil {
@@ -436,7 +485,13 @@ func Forget(ctx context.Context, name string) error {
 		if !who.left() {
 			return fmt.Errorf("%s has not moved", name)
 		}
-		if who == quiet {
+		there, err := list(ctx, "machine", j.Machine.label())
+		if !sure && err != nil {
+			return err
+		} else if !sure && (len(there) > 0 || j.Back != nil) {
+			return fmt.Errorf("clients reach %[1]s only by way of this host. If it forgets %[1]s, they lose it, now and for good. The machine %[2]s goes on, with all that it holds. If you want that: transplant forget %[1]s --yes. To get only the memory of the old copy back: transplant free %[1]s", name, j.Machine.Name)
+		}
+		if who == quiet && len(there) > 0 {
 			if err := j.tend(ctx, func(string, ...any) {}); err != nil {
 				return err
 			}

@@ -1,0 +1,209 @@
+# What goes wrong without anybody being killed, and what must not get lost on the way: a step that fails, a network that is
+# cut, a client that waits for a slow answer, a way back that was a mistake, and somebody who works on the old copy in Docker.
+# Runs as root on the old host.
+#   unhappy.py [--only WORD] [--transplant PATH]
+import argparse, json, os, signal, socket, subprocess, sys, threading, time
+
+from moves import Asker, World, drop, here, outside, patient, sh
+
+p = argparse.ArgumentParser()
+p.add_argument("--only", default="")
+p.add_argument("--transplant", default=os.path.join(here, "..", "out", "transplant"))
+a = p.parse_args()
+wrong, host = [], os.uname().release
+
+
+def check(good, text):
+    print(f"{'ok   ' if good else 'FAIL '} {text}", flush=True)
+    if not good:
+        wrong.append(text)
+
+
+def run(*words, **env):
+    r = subprocess.run([a.transplant, *words], capture_output=True, text=True, env=os.environ | env)
+    r.said = r.stderr.strip().splitlines()
+    return r
+
+
+def status():
+    return json.loads(run("status").stdout)
+
+
+def inspect(name, what):
+    return sh(f"docker inspect -f '{{{{{what}}}}}' {name}", check=False)
+
+
+def leftovers():
+    found = sh("nft list tables | grep transplant_; ip -o link | grep ' tp[0-9a-f]'; ip rule | grep fwmark; ls /var/lib/transplant/*/journal.json 2>/dev/null", check=False)
+    return found + "".join(m["name"] for m in json.loads(sh("vx machine list --json"))["machines"] if m["name"].startswith("ledger"))
+
+
+def gone():
+    """Ends what a part has left on purpose."""
+    for s in status():
+        run("forget", s["Container"], "--yes")
+        drop(s["MachineID"])
+
+
+def failing_steps():
+    # The mover itself goes on, but something fails, and for some also what cleans up after it.
+    for fails, copy in {"prepare,undo": False, "copy,undo": False, "restore": False, "restore,undo": False, "commit": True, "release": True}.items():
+        world = World()
+        r = run("move", "ledger", TRANSPLANT_FAIL=fails)
+        time.sleep(1)
+        last = world.end()
+        good = r.returncode == (1 if fails == "restore" else 3) and not last["wrong"] and (last["last"] != host) == copy and last["longest_ms"] < 5000
+        left = "" if copy else leftovers()
+        check(good and not left, f"{' and '.join(fails.split(','))} fail{'s' if ',' not in fails else ''}: the {'copy' if copy else 'original'} goes on, {last['answered']} requests, none lost, longest wait {last['longest_ms']} ms {'' if good else (r.returncode, r.said[-4:], last['wrong'])} {left}")
+        gone()
+
+
+def cut_network():
+    # Nothing goes from here to the machine, or to the server it is on, for 17 seconds, and the mover gives up after 15.
+    for at, copy in {"copy:before": False, "commit:after": True}.items():
+        world = World()
+        guard = subprocess.Popen([a.transplant, "move", "ledger"], env=os.environ | {"TRANSPLANT_HALT": at}, stderr=subprocess.PIPE, text=True)
+        while not (pid := sh(f"pgrep -P {guard.pid} transplant", check=False)) or open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] != "T":
+            time.sleep(0.02)
+        agent = json.load(open(sh("ls /var/lib/transplant/*/journal.json")))["Machine"]["Agent"].rsplit(":", 1)[0]
+        sh(f"nft 'add table inet cut; add chain inet cut o {{ type filter hook output priority -400; }}; add rule inet cut o ip daddr {agent} drop'")
+        os.kill(int(pid), signal.SIGCONT)
+        began = time.monotonic()
+        time.sleep(17)
+        during = world.say("look")
+        sh("nft delete table inet cut")
+        said = guard.communicate()[1].strip().splitlines()
+        took = time.monotonic() - began
+        time.sleep(3)
+        run("recover")
+        last = world.end()
+        good = not last["wrong"] and (last["last"] != host) == copy and took < 90
+        left = "" if copy else leftovers()
+        waited = f"which waited {during['waiting_ms'] / 1000:.1f} s at that moment" if copy else f"longest wait {last['longest_ms'] / 1000:.1f} s"
+        check(good and not left, f"the network is cut for 17 s at {at}: the {'copy' if copy else 'original'} goes on, {last['answered']} requests, none lost, {waited}; ended after {took:.0f} s {'' if good else (guard.returncode, said[-6:], last['wrong'])} {left}")
+        gone()
+
+
+def slow_answer():
+    # The client has asked, and the answer takes longer than the move. Nobody may take that for a container with nothing to do.
+    program = "import socket, time; s = socket.create_server((\"\", 7000)); c, _ = s.accept(); f = c.makefile(\"r\"); [(time.sleep(float(x)), c.sendall(b\"done\\n\")) for x in f]"
+    sh(f"docker rm -f slow; docker run -d --name slow python:3.13-alpine python -u -c '{program}'", check=False)
+    time.sleep(1)
+    c = socket.create_connection((inspect("slow", ".NetworkSettings.Networks.bridge.IPAddress"), 7000), 5)
+    c.settimeout(60)
+    began = time.monotonic()
+    c.sendall(b"25\n")
+    r = run("move", "slow")
+    r.returncode and check(False, f"slow does not move: {r.said}")
+    moved = time.monotonic() - began
+    run("sleep", "slow", "--after", "2s")
+    time.sleep(6)
+    phase = json.loads(sh(f"vx machine get {status()[0]['MachineID']} --json"))["phase"]
+    r = run("sleep", "slow")
+    answer, took = c.recv(10), time.monotonic() - began
+    check(moved < 17 and phase == "running" and r.returncode == 1 and "client spoke last" in r.stderr and answer == b"done\n" and took < 27,
+          f"a client that asked before the move still waits after it, so it does not fall asleep: {r.said[-1:]} The answer that takes 25 s came after {took:.1f} s")
+    for _ in range(40):
+        time.sleep(0.5)
+        if (phase := json.loads(sh(f"vx machine get {status()[0]['MachineID']} --json"))["phase"]) == "hibernated":
+            break
+    began = time.monotonic()
+    c.sendall(b"0\n")
+    check(phase == "hibernated" and c.recv(10) == b"done\n", f"once it has answered it falls asleep, and wakes for the next question: {time.monotonic() - began:.2f} s")
+    gone()
+    sh("docker rm -f slow")
+
+
+def way_back():
+    # Somebody writes all the time while it goes back. Whatever was confirmed until then has to be in the point before.
+    world = World(workers=1)
+    world.end()
+    r = run("move", "ledger")
+    r.returncode and check(False, f"ledger does not move: {r.said}")
+    for _ in range(4):
+        run("point", "ledger", "there")
+        asker, confirmed, stop = Asker(outside=True), [0], threading.Event()
+
+        def writes():
+            while not stop.is_set() and "total" in (got := asker.ask()):
+                confirmed.append(got["total"])
+
+        thread = threading.Thread(target=writes)
+        thread.start()
+        time.sleep(1)
+        r = run("back", "ledger", "there")
+        stop.set()
+        thread.join()
+        safe = [p["name"] for p in json.loads(run("points", "ledger", "--json").stdout) if p["name"].startswith("before-back")][0]
+        at = Asker(outside=True).ask().get("total")
+        again = run("back", "ledger", safe)
+        now = Asker(outside=True).ask().get("total", 0)
+        check(r.returncode == again.returncode == 0 and at < max(confirmed) < now <= max(confirmed) + 2, f"back while a client writes: {max(confirmed)} confirmed, {at} at the point, and {now} at the moment before it, with this question {'' if r.returncode == 0 else r.said}")
+        run("drop", "ledger", *[p["name"] for p in json.loads(run("points", "ledger", "--json").stdout)])
+    gone()
+
+
+def forget_asks():
+    world = World(workers=1)
+    world.end()
+    run("move", "ledger")
+    r = run("forget", "ledger")
+    machine = status()[0]["MachineID"]
+    check(r.returncode == 1 and "lose it" in r.stderr and len(patient(host).split()) == 6, f"forget does nothing before somebody is sure: {r.said}")
+    # The machine is lost, while the container sleeps, and then what is here can still go.
+    run("sleep", "ledger", "--now")
+    drop(machine)
+    r = run("forget", "ledger")
+    sh("systemctl stop transplant", check=False)
+    check(r.returncode == 0 and not leftovers(), f"without its machine there is nothing to lose, and forget works {r.said} {leftovers()}")
+
+
+def old_copy():
+    # Its memory is given back while clients go on, and somebody makes a second one of it.
+    sh("docker volume create ledger-files")
+    world = World("--network shop -v ledger-files:/data", workers=1)
+    world.end()
+    inside = Asker(inspect("ledger", ".NetworkSettings.Networks.shop.IPAddress"))
+    through = Asker(outside=True)
+    here_too = Asker("127.0.0.1")  # by way of Docker's proxy
+    inside.ask(), through.ask(), here_too.ask()
+    run("move", "ledger")
+    run("watch", "--install")
+    address, cgroup = inspect("ledger", ".NetworkSettings.Networks.shop.IPAddress"), "/sys/fs/cgroup/system.slice/docker-" + inspect("ledger", ".Id") + ".scope/memory.current"
+    held = int(open(cgroup).read()) if os.path.exists(cgroup) else 0
+    began = time.monotonic()
+    r = run("free", "ledger")
+    answer = patient(host)
+    took = time.monotonic() - began
+    direct, outer, own = inside.ask(), through.ask(), here_too.ask()
+    check(r.returncode == 0 and inspect("ledger", ".State.Running") == "false" and len(answer.split()) == 6 and "total" in direct and "total" in outer,
+          f"free: the old copy has ended, {held >> 20} MiB are free again, new clients are answered after {took:.1f} s; connections on the container's network and through the published port go on; one from this host to its own published port: {own.get('error') or 'goes on'} {r.said}")
+    # The next one is made by somebody who does not know of the move, with the same files. Both ways it could come to Docker.
+    sh(f"docker rm ledger; docker run -d --name ledger --network shop -v ledger-files:/data -v {here}/ledger.py:/ledger.py:ro python:3.13-alpine python -u /ledger.py")
+    began = time.monotonic()
+    while inspect("ledger", ".State.Running") == "true" and time.monotonic() - began < 20:
+        time.sleep(0.2)
+    check(inspect("ledger", ".State.Running") == "false" and "total" in inside.ask() and len(patient(host).split()) == 6, f"a second one with the old files is stopped after {time.monotonic() - began:.0f} s, and the moved one goes on")
+    sh("docker rm -f ledger")
+    # Somebody else gets the address from Docker, and transplant is killed while that one is off its network.
+    sh("systemctl stop transplant; docker rm -f $(docker ps -aq --filter name=transplant-)")
+    sh("docker rm -f squatter; docker run -d --name squatter --network shop python:3.13-alpine sleep 9999", check=False)
+    had = inspect("squatter", ".NetworkSettings.Networks.shop.IPAddress")
+    subprocess.run([a.transplant, "recover"], env=os.environ | {"TRANSPLANT_DIE": "neighbour:after"}, capture_output=True)
+    off = sh("docker inspect squatter | jq '.[0].NetworkSettings.Networks | length'")
+    r = run("recover")
+    now, stand_in = inspect("squatter", ".NetworkSettings.Networks.shop.IPAddress"), sh("docker ps -q --filter name=transplant-")
+    check(had == address and off == "0" and now not in ("", address, "<no value>") and stand_in and "total" in inside.ask(),
+          f"a neighbour that had got its address {had} was off its network when transplant was killed, and is there again at {now} {r.said if now in ('', address) else ''}")
+    sh("systemctl disable --now transplant; rm -f /etc/systemd/system/transplant.service; systemctl daemon-reload; docker rm -f squatter")
+    gone()
+
+
+sh("docker network create shop; docker rm -f ledger slow squatter", check=False)
+outside()
+for part in failing_steps, cut_network, slow_answer, way_back, forget_asks, old_copy:
+    if a.only in part.__name__:
+        part()
+sh("docker rm -f ledger; docker network rm shop; docker volume rm ledger-files", check=False)
+print(json.dumps({"failed": len(wrong)}))
+sys.exit(1 if wrong else 0)

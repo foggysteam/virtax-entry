@@ -24,8 +24,8 @@ def free():
 
 def filler(name, count):
     """A machine that writes so many MiB to its disk, or until it cannot."""
-    disk = json.loads(sh(f"vx disk from-image docker.io/library/python:3.13-alpine --size 60G --name {name} --json"))["id"]
-    sh(f"vx disk wait {disk}")
+    disk = json.loads(sh(f"vx disk from-image docker.io/library/python:3.13-alpine --name {name} --json"))["id"]
+    sh(f"vx disk wait {disk}; vx disk grow {disk} 60G")
     machine = json.loads(sh(f"vx machine create {disk} --name {name} --json --wait -- sleep infinity"))["id"]
     sh(f"vx machine exec {machine} --no-terminal -- sh -c 'dd if=/dev/urandom of=/fill bs=1M count={count} >/dev/null 2>&1 &'")
     return machine, disk
@@ -60,7 +60,7 @@ took = time.monotonic() - began
 time.sleep(1)
 last = world.end()
 said = " | ".join(r.stderr.strip().splitlines()[-2:])
-check(r.returncode == 1 and "storage pool full" in said and took < 180, f"the move gives up after {took:.0f} s: {said}")
+check(r.returncode == 1 and ("storage pool full" in said or "did not start" in said) and took < 180, f"the move gives up after {took:.0f} s: {said}")
 check(not last["wrong"] and last["last"] == os.uname().release and last["longest_ms"] < 1500, f"the original goes on: {last['answered']} requests, longest wait {last['longest_ms']} ms, {last['wrong'] or 'none lost'}")
 
 sh(f"timeout 5 vx machine exec {full} --no-terminal -- pkill -9 dd", check=False)

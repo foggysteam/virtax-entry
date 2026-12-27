@@ -213,8 +213,9 @@ func carryOn(ctx context.Context, p *thing, name, address string, labels ...stri
 	if err := vx(ctx, &disk, append([]string{"disk", "copy", p.Disks[i].Disk}, labelled...)...); err != nil {
 		return nil, err
 	}
+	unneeded := func(err error) error { return errors.Join(err, vx(ctx, nil, "disk", "remove", disk.ID)) }
 	if err := vx(ctx, nil, "disk", "wait", disk.ID); err != nil {
-		return nil, err
+		return nil, unneeded(err)
 	}
 	at := "eth0=" + p.network()
 	if address != "" {
@@ -223,10 +224,13 @@ func carryOn(ctx context.Context, p *thing, name, address string, labels ...stri
 	x := &machine{Name: name}
 	id, err := create(ctx, append([]string{disk.ID, "--point", p.ID, "--net", at}, labelled...)...)
 	if err != nil {
-		return nil, err
+		return nil, unneeded(err)
 	}
 	x.ID = id
-	return x, x.started(ctx)
+	if err := x.started(ctx); err != nil {
+		return nil, errors.Join(err, scrap(ctx, id))
+	}
+	return x, nil
 }
 
 // create makes a machine. If there is no room, it waits a little: the memory of one that was just removed comes back later.
@@ -288,10 +292,10 @@ func abandon(ctx context.Context, label string) error {
 	return fmt.Errorf("something is left over in virtax, and transplant recover removes it once that is possible: %w", err)
 }
 
-// Tidy removes what could not be removed before.
+// Tidy ends what somebody else could not end, or was killed before.
 func Tidy(ctx context.Context, say func(string, ...any)) error {
+	errs := []error{online(ctx, say)}
 	notes, _ := filepath.Glob(filepath.Join(journals, "left", "*"))
-	var errs []error
 	for _, note := range notes {
 		if err := remove(ctx, filepath.Base(note)); err != nil {
 			errs = append(errs, err)
@@ -550,7 +554,7 @@ func forksOf(ctx context.Context, id string) ([]Fork, error) {
 type back struct {
 	Point string           // where it goes
 	Left  string           // the machine that it goes on without
-	Safe  string           // a point of the moment before
+	Safe  string           // a point of the moment before, with all that anybody was told until then
 	Now   []tcp.Connection // how far its connections had come by then, if the machine could say
 	Not   string           `json:",omitempty"` // why it could not go there, and went on from Safe
 }
@@ -574,12 +578,6 @@ func Back(ctx context.Context, container, name string, say func(string, ...any))
 		}
 	}
 	b := &back{Point: p.ID, Left: j.Machine.ID}
-	if kept, err := j.capture(ctx, "before-back-#"); err != nil {
-		say("the moment before cannot be kept as a point, so there is only its disk: %v", err)
-	} else {
-		b.Safe = kept.ID
-		say("kept as %s, in case this was a mistake", kept.Name)
-	}
 	j.Back = b
 	if err := j.write(); err != nil {
 		return err
@@ -589,16 +587,33 @@ func Back(ctx context.Context, container, name string, say func(string, ...any))
 	c := &j.Container
 	die("still", "before")
 	if err := c.hush(ctx); err != nil {
-		return err
+		return errors.Join(err, j.stay(ctx))
 	}
 	if err := j.Machine.client().Call(ctx, "connections", struct{}{}, &b.Now); err != nil {
 		say("the machine cannot say how far its connections have come, so all of them end: %v", err)
 	}
+	// Only now, when nobody can be told any more that something was done: this point has to hold all that anybody was told.
+	limited, cancel := context.WithTimeoutCause(ctx, 2*time.Minute, errors.New("virtax did not write it within two minutes"))
+	kept, err := j.capture(limited, "before-back-#")
+	if limited.Err() != nil {
+		err = context.Cause(limited)
+	}
+	cancel()
+	if err != nil {
+		return errors.Join(fmt.Errorf("%s goes on as it is, because the moment before cannot be kept: %w", container, err), j.stay(ctx))
+	}
+	b.Safe = kept.ID
+	say("kept as %s, in case this was a mistake", kept.Name)
 	if err := j.write(); err != nil {
-		return err
+		return errors.Join(err, j.stay(ctx))
 	}
 	die("still", "after")
 	on, err := j.goBack(ctx, say)
+	for try := 1; err != nil && !errors.Is(err, errNotBack) && try < 5; try++ {
+		say("this did not go through, and is tried again: %v", err)
+		time.Sleep(time.Duration(try) * time.Second)
+		on, err = j.goBack(ctx, say)
+	}
 	if errors.Is(err, errNotBack) {
 		return fmt.Errorf("%s: %w", container, err)
 	} else if err != nil {
@@ -629,71 +644,39 @@ func (j *journal) goBack(ctx context.Context, say func(string, ...any)) (int, er
 	if err != nil {
 		return 0, err
 	}
-	next := ""
+	next := "" // it was made by one who was cut off then
 	for _, m := range ours {
-		if m.ID == b.Left {
-			if err := stop(ctx, m.ID); err != nil {
-				return 0, err
-			}
-			remove := []string{"machine", "remove", m.ID}
-			if b.Safe != "" { // else its disk is all that is left of what happened since
-				remove = append(remove, "--disks", "all")
-			}
-			if err := vx(ctx, nil, remove...); err != nil {
-				return 0, err
-			}
-		} else {
+		if m.ID != b.Left {
 			next = m.ID
+		} else if err := scrap(ctx, m.ID); err != nil {
+			return 0, err
 		}
 	}
 	die("removed", "after")
-	if next == "" {
-		var made *machine
-		for _, id := range []string{b.Point, b.Safe} {
-			if id == "" {
-				continue
-			}
-			var p thing
-			if err = vx(ctx, &p, "point", "get", id); err == nil {
-				if made, err = carryOn(ctx, &p, x.Name, x.Address, x.label(), of(j.Container.ID)); err == nil {
-					break
-				}
-			}
-			if id == b.Point {
-				b.Not = err.Error()
-				if werr := j.write(); werr != nil {
-					return 0, werr
-				}
-			}
-		}
-		if err != nil {
-			return 0, err
-		}
-		next = made.ID
-	}
-	die("made", "after")
-	ports, err := list(ctx, "port", x.label())
-	if err != nil {
-		return 0, err
-	}
-	for _, p := range ports { // with the machine, virtax forgot where they lead. See reachable
-		to := p.Port
-		if p.Protocol == "tcp" {
-			to = wire.Port
-		}
-		if err := vx(ctx, nil, "port", "route", p.ID, "--to", fmt.Sprintf("%s:eth0:%d", next, to)); err != nil {
+	to := []string{b.Point, b.Safe}
+	if next != "" && b.Not != "" { // it was on its way to the second already
+		to = to[1:]
+	} else if b.Not != "" {
+		b.Not = ""
+		if err := j.write(); err != nil {
 			return 0, err
 		}
 	}
-	x.ID = next
 	var on []tcp.Connection
-	for end := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
-		if err = x.client().Call(ctx, "settle", b.Now, &on); err == nil {
+	for _, id := range to {
+		if on, err = j.goTo(ctx, id, next); err == nil {
 			break
 		}
-		if time.Now().After(end) {
-			return 0, err
+		next = ""
+		if id == b.Point {
+			b.Not = err.Error()
+			if err := j.write(); err != nil {
+				return 0, err
+			}
 		}
+	}
+	if err != nil {
+		return 0, err
 	}
 	die("settled", "after")
 	// This host speaks for the container once more: whoever talked with it since the point is told that this is over.
@@ -724,16 +707,76 @@ func (j *journal) goBack(ctx context.Context, say func(string, ...any)) (int, er
 	return len(on), nil
 }
 
+// goTo lets the container carry on from a point, in the machine next if that was made already. If it does not come up,
+// nothing of that machine is left.
+func (j *journal) goTo(ctx context.Context, point, next string) (on []tcp.Connection, err error) {
+	x := &j.Machine
+	if next != "" {
+		err = (&machine{ID: next}).started(ctx)
+	} else {
+		var p thing
+		if err := vx(ctx, &p, "point", "get", point); err != nil {
+			return nil, err
+		}
+		made, err := carryOn(ctx, &p, x.Name, x.Address, x.label(), of(j.Container.ID))
+		if err != nil {
+			return nil, err
+		}
+		next = made.ID
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, scrap(ctx, next))
+		}
+	}()
+	if err != nil {
+		return nil, err
+	}
+	die("made", "after")
+	ports, err := list(ctx, "port", x.label())
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range ports { // with the machine, virtax forgot where they lead. See reachable
+		to := p.Port
+		if p.Protocol == "tcp" {
+			to = wire.Port
+		}
+		if err := vx(ctx, nil, "port", "route", p.ID, "--to", fmt.Sprintf("%s:eth0:%d", next, to)); err != nil {
+			return nil, err
+		}
+	}
+	x.ID = next
+	for end := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if err = x.client().Call(ctx, "settle", j.Back.Now, &on); err == nil || time.Now().After(end) {
+			return on, err
+		}
+	}
+}
+
+// scrap removes a machine and its disk.
+func scrap(ctx context.Context, id string) error {
+	if err := stop(ctx, id); err != nil {
+		return err
+	}
+	return vx(ctx, nil, "machine", "remove", id, "--disks", "all")
+}
+
+// stay gives up a way back whose machine still runs.
+func (j *journal) stay(ctx context.Context) error {
+	if err := j.Container.speakAgain(ctx); err != nil {
+		return err
+	}
+	j.Back = nil
+	return j.write()
+}
+
 // goOnBack ends a way back that was cut off. If the machine is still there, it has not gone back yet, and does not.
 func (j *journal) goOnBack(ctx context.Context, say func(string, ...any)) error {
 	var now struct{ Phase string }
 	if j.Machine.ID == j.Back.Left && vx(ctx, &now, "machine", "get", j.Back.Left) == nil && now.Phase == "running" {
 		say("%s: it had not gone back to the point yet, and goes on as it is", j.Container.Name)
-		j.Back = nil
-		if err := j.Container.speakAgain(ctx); err != nil {
-			return err
-		}
-		return j.write()
+		return j.stay(ctx)
 	}
 	say("%s: it goes on back to the point", j.Container.Name)
 	_, err := j.goBack(ctx, say)

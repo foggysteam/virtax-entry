@@ -135,6 +135,13 @@ found = {n: get(f"find/{n}").get("found") for n in ("store", "STORE", "web", "no
 check(found["store"] and found["store"] == found["STORE"] == sh("docker inspect -f '{{.NetworkSettings.Networks.shop.IPAddress}}' store") and
       str(found["nobody.invalid"]).startswith("error") and found["example.com"][0].isdigit(), f"names within the machine: {found}")
 
+# A fork of web has the same open doors, and must not write to the original's store through any of them.
+forked = subprocess.run([a.transplant, "fork", "web", "--json"], capture_output=True, text=True)
+at = json.loads(forked.stdout)[0]["ports"]["80"] if forked.returncode == 0 else "nowhere"
+said, tried = sh(f"curl -s -m 20 http://{at}/find/store", check=False), sh(f"curl -s -m 20 http://{at}/count", check=False)
+check('"kernel"' in said and "count" not in tried, f"a fork of web answers by itself, and does not reach the original's store: {said} {tried or 'no count'} {forked.stderr if forked.returncode else ''}")
+subprocess.run([a.transplant, "drop", "web", *[f["name"] for f in json.loads(forked.stdout or "[]")]], capture_output=True)
+
 # The store is made anew, and somebody else has its address by then.
 sh("docker rm -f store; docker run -d --name other --network shop redis:8-alpine; docker run -d --name store --network shop redis:8-alpine --save '' --appendonly no")
 r = subprocess.run([a.transplant, "recover"], capture_output=True, text=True)
@@ -157,7 +164,7 @@ life = back(life, "its machine lost its power and started")
 
 visitor.kill()
 sh("docker rm -f visitor", check=False)
-r = subprocess.run([a.transplant, "forget", "web"], capture_output=True, text=True)
+r = subprocess.run([a.transplant, "forget", "web", "--yes"], capture_output=True, text=True)
 check(r.returncode == 0, f"forget {r.stderr}")
 drop(result["machine"])
 sh("docker rm -f web store other; docker network rm shop", check=False)

@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -87,13 +89,16 @@ func (c *container) buildGate(ctx context.Context, tunnel string) error {
 	first, _ := strconv.Atoi(port)
 	var links strings.Builder
 	script := fmt.Sprintf("add table netdev %[1]s\nadd chain netdev %[1]s original\n", c.table())
-	// Tunnel packets are taken from this one machine. A fork of it holds the same tunnel, and must not get through.
+	// Tunnel packets are taken from this one machine. A fork of it holds the same tunnel, and must not get through. If the
+	// machine is reached by its worker's address, that is the fork's too, but only the machine has the port.
 	outside := fmt.Sprintf("add table inet %[1]s\nadd chain inet %[1]s input { type filter hook input priority -300; }\n", c.table())
 	for i, l := range c.Links {
 		fmt.Fprintf(&links, "link add %s mtu %d type vxlan id %d local %s remote %s dstport %d srcport %d %d dev %s nolearning\n",
 			l.Tunnel, l.BridgeMTU, l.VNI, self, machine, first, first, first+1, device)
 		script += c.drop("new", l.Tunnel, i)
-		outside += fmt.Sprintf("add rule inet %s input udp dport %d @th,96,24 %d ip saddr != %s drop\n", c.table(), first, l.VNI, machine)
+		for _, not := range []string{"ip saddr != " + machine, "udp sport != " + port} {
+			outside += fmt.Sprintf("add rule inet %s input udp dport %d @th,96,24 %d %s counter drop\n", c.table(), first, l.VNI, not)
+		}
 	}
 	if len(c.Links) > 0 {
 		if _, err := run.In(ctx, links.String(), "ip", "-batch", "-"); err != nil {
@@ -351,6 +356,37 @@ func (c *container) heard(ctx context.Context) bool {
 // takeBack ends the copy's ownership, but does not give it to the original yet: undo does.
 func (c *container) takeBack(ctx context.Context) error {
 	return nft(ctx, fmt.Sprintf("delete chain netdev %[1]s moved\nadd chain netdev %[1]s nobody\n", c.table()))
+}
+
+// newBridges finds the bridges of networks that were removed and made again under their old names, as docker compose down and
+// up do. The container keeps its address, so that has to belong to the network still.
+func (c *container) newBridges(ctx context.Context) (again bool, err error) {
+	for i := range c.Links {
+		l := &c.Links[i]
+		if _, err := net.InterfaceByName(l.Bridge); err == nil {
+			continue
+		}
+		var network struct {
+			ID      string `json:"Id"`
+			Options map[string]string
+			IPAM    struct{ Config []struct{ Subnet string } }
+		}
+		if err := engine(ctx, "GET", "/networks/"+l.Network, nil, &network); err != nil {
+			return false, fmt.Errorf("its network %s: %w", l.Network, err)
+		}
+		at, _ := netip.ParseAddr(l.ip())
+		if !slices.ContainsFunc(network.IPAM.Config, func(p struct{ Subnet string }) bool {
+			subnet, err := netip.ParsePrefix(p.Subnet)
+			return err == nil && subnet.Contains(at)
+		}) {
+			return false, fmt.Errorf("its network %s was made again with other addresses, and its own is %s", l.Network, at)
+		}
+		if l.Bridge = network.Options["com.docker.network.bridge.name"]; l.Bridge == "" {
+			l.Bridge = "br-" + network.ID[:12]
+		}
+		again = true
+	}
+	return again, nil
 }
 
 // rebuild makes the gate and the tunnels of a finished move again, after something on this host wiped them.

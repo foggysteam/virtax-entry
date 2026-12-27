@@ -151,6 +151,24 @@ if a.part == "first":
     r = subprocess.run(f"{COMPOSE} up -d", shell=True, capture_output=True, text=True)
     print(f"      docker compose up -d says: {(r.stdout + r.stderr).strip()[-200:]!r}")
     buys(3, "after docker compose up -d")
+    # Somebody who does not know of the move lets docker compose make a new db: right in the old one's place, and then with
+    # its network gone meanwhile too.
+    def stopped():
+        for _ in range(100):
+            if sh("docker inspect -f '{{.State.Running}}' shop-db-1") == "false" and sh("docker ps -q --filter name=transplant-"):
+                return True
+            time.sleep(0.2)
+        return False
+
+    r = subprocess.run(f"{COMPOSE} up -d --force-recreate --no-deps db", shell=True, capture_output=True, text=True)
+    check(stopped(), f"docker compose makes a new db on the old files, and it is stopped: {(r.stdout + r.stderr).strip()[-150:]!r}")
+    buys(3, "and after that", broken=4)
+    sh("systemctl stop transplant; docker rm -f $(docker ps -aq --filter name=transplant-)")
+    was = sh("docker network inspect -f '{{.Id}}' shop_default")
+    r = subprocess.run(f"{COMPOSE} down; systemctl start transplant; {COMPOSE} up -d", shell=True, capture_output=True, text=True)
+    check(stopped() and sh("docker network inspect -f '{{.Id}}' shop_default") != was, f"docker compose down and up: another network, and a new db that is stopped {r.stderr[-150:] if r.returncode else ''}")
+    buys(3, "db goes on in its machine, on the new network", broken=8)
+
     kept = {"address": address, "orders": web()["orders"], "last": web()["last"]}
     restart()
 
@@ -191,13 +209,9 @@ r = subprocess.run(f"{COMPOSE} up -d --force-recreate --no-deps db", shell=True,
 said = (r.stdout + r.stderr).strip()
 check(r.returncode and "port is already allocated" in said, f"docker compose cannot make a new db in its place: {said[-150:]!r}")
 buys(3, "and after that", broken=4)
-sh(f"docker run -d --name new --network shop_default -l com.docker.compose.project=shop -l com.docker.compose.service=db -l com.docker.compose.container-number=1 redis:8-alpine")
-warning = transplant("status")[0].get("Warning", "")
-check(warning.endswith("place in Docker, with the files from before the move: new"), f"without a port of its own it could, and then status says so: {warning!r}")
-sh("docker rm -f new")
 sh("systemctl disable --now transplant; rm /etc/systemd/system/transplant.service; systemctl daemon-reload")
 machine = transplant("status")[0]["MachineID"]
-transplant("forget shop-db-1")
+transplant("forget shop-db-1 --yes")
 left = sh("nft list tables | grep transplant_; ip -o link | grep ' tp[0-9a-f]'; ip rule | grep fwmark; docker ps -aq --filter name=transplant-; ls /run/transplant", check=False)
 check(not left, f"forget leaves nothing behind {left}")
 sh(f"vx machine stop {machine} --force --wait; vx machine remove {machine} --disks all; for p in $(vx point list --json | jq -r '.points[].id'); do vx point remove $p; done; {COMPOSE} down -v; docker network rm shop_default", check=False)

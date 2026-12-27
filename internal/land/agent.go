@@ -34,6 +34,7 @@ type state struct {
 	Missing  []string
 	Released bool
 	Fork     bool
+	Waiting  []wire.Ends // connections on which the other side spoke last before the move
 }
 
 type agent struct {
@@ -443,6 +444,7 @@ func (a *agent) restore(ctx context.Context, args wire.Restore) (*wire.Restored,
 	if err != nil {
 		return nil, err
 	}
+	a.state.Waiting = args.Waiting
 	defer a.warmth.feed(func() int64 { return meminfo("MemFree") })()
 	victim("0") // CRIU does not set a score of 0, which most containers have: they would inherit the agent's
 	r := &wire.Restored{Changed: changed, FitMS: time.Since(began).Milliseconds()}
@@ -470,6 +472,11 @@ func (a *agent) restore(ctx context.Context, args wire.Restore) (*wire.Restored,
 	dropShmem() // only the names: what the processes have mapped is theirs now
 	if err := deliver(args.Unread); err != nil {
 		fmt.Fprintln(os.Stderr, "transplant: datagrams that were not read:", err)
+	}
+	if more, err := ckpt.Waiting(dir); err != nil {
+		fmt.Fprintln(os.Stderr, "transplant: whether a client waits for an answer:", err)
+	} else {
+		a.state.Waiting = append(a.state.Waiting, more...)
 	}
 	if err := <-synced; err != nil {
 		return nil, err

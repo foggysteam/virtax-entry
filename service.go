@@ -56,9 +56,27 @@ func watched() error {
 	return cmd.Start()
 }
 
+// install copies this program to where only root can change it, since root is going to run it again and again.
+func install() (string, error) {
+	const home = "/usr/local/lib/transplant"
+	self, err := os.ReadFile("/proc/self/exe")
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		return "", err
+	}
+	// The one that is there may be running. It cannot be written then, but another one can take its name.
+	path := filepath.Join(home, "transplant")
+	if err := os.WriteFile(path+".new", self, 0o755); err != nil {
+		return "", err
+	}
+	return path, os.Rename(path+".new", path)
+}
+
 // service lets systemd run transplant watch: until there is nothing left to watch, or for good.
 func service(dir string, stay bool) error {
-	self, err := os.Executable()
+	self, err := install()
 	if err != nil {
 		return err
 	}
@@ -76,8 +94,7 @@ func service(dir string, stay bool) error {
 	if err := os.WriteFile(environment, []byte(known.String()), 0o600); err != nil {
 		return err
 	}
-	// The colon keeps systemd from looking for variables in it.
-	command, restart, start := `":`+strings.NewReplacer(`\`, `\\`, `"`, `\"`, "%", "%%").Replace(self)+`" watch`, "on-failure", []string{"start", unit}
+	command, restart, start := self+" watch", "on-failure", []string{"start", unit}
 	if stay {
 		command, restart, start = command+" --stay", "always", []string{"enable", "--now", unit}
 	}

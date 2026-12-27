@@ -40,14 +40,14 @@ for rate in map(int, a.rates.split(",")):
                     failed += 1
                     print("FAIL", r.stderr, last["wrong"], flush=True)
                     if r.returncode == 0:
-                        sh(f"{a.transplant} forget ledger")
+                        sh(f"{a.transplant} forget ledger --yes")
                         drop(json.loads(r.stdout)["machine"])
                     continue
                 m = json.loads(r.stdout)
                 step = {s["name"]: s["ms"] for s in m["steps"]}
                 held.append(m["held_ms"]), waits.append(during["longest_ms"]), later.append(last["longest_ms"]), copies.append(step["copy"]), restores.append(step["restore"])
                 sent.append(m["rounds"][-1]["pages"] / 256)
-                sh(f"{a.transplant} forget ledger")
+                sh(f"{a.transplant} forget ledger --yes")
                 drop(m["machine"])
             if held:
                 mid = statistics.median

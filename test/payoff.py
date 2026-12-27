@@ -97,7 +97,9 @@ world.say("mark")
 fork("--point noon", first["kernel"])
 time.sleep(1)
 seen = world.say("look")
-check(not seen["wrong"] and seen["waiting_ms"] < 1000, f"the clients never noticed the forks: longest wait {seen['longest_ms']} ms")
+rules = [line.split() for line in sh("nft list ruleset | grep 'udp dport.*counter packets.*drop'").splitlines()]
+dropped = {"address" if "saddr" in r else "port": int(r[r.index("packets") + 1]) for r in rules}
+check(not seen["wrong"] and seen["waiting_ms"] < 1000 and len(rules) == 2, f"the clients never noticed the forks: longest wait {seen['longest_ms']} ms. Of the forks' tunnel packets, so many came here and were dropped: by address {dropped.get('address')}, by port {dropped.get('port')}")
 
 # Put to sleep in the middle of all the load, it has to wake at once.
 world.say("mark")
@@ -161,7 +163,7 @@ check(state[0]["Owner"] == "moved" and not state[0].get("CopyError") and not sta
 transplant("drop ledger " + " ".join(p["name"] for p in transplant("points ledger --json")))
 mark = f"--label transplant-of={sh('docker inspect -f {{.Id}} ledger')[:12]} --json"
 machine = state[0]["MachineID"]
-transplant("forget ledger")
+transplant("forget ledger --yes")
 sh(f"vx machine stop {machine} --force --wait; vx machine remove {machine} --disks all")
 left = {kind: n for kind in ("machine", "disk", "point", "port") if (n := len(json.loads(sh(f"vx {kind} list {mark}"))[kind + "s"]))}
 check(not left and "transplant_" not in sh("nft list tables") and not os.path.exists("/var/lib/transplant/" + mark[len("--label transplant-of="):][:12]), f"nothing is left of it: {left}")

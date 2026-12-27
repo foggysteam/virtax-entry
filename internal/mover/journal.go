@@ -95,7 +95,11 @@ func (j *journal) write() error {
 	if err != nil {
 		return err
 	}
-	path := filepath.Join(j.Container.dir(), "journal.json")
+	return writeSafely(filepath.Join(j.Container.dir(), "journal.json"), raw)
+}
+
+// writeSafely returns when the disk has it. Whenever this host ends, the file holds the old text or the new one.
+func writeSafely(path string, raw []byte) error {
 	f, err := os.OpenFile(path+".new", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err

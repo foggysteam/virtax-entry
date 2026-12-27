@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
@@ -102,14 +104,19 @@ func (c *container) takeAddress(ctx context.Context, l link, say func(string, ..
 		if end.IPAMConfig != nil && end.IPAMConfig.IPv4Address != "" {
 			return again, fmt.Errorf("the container %s has its address %s, and asks for it by its own settings", name, l.ip())
 		}
-		if err := engine(ctx, "POST", "/networks/"+l.Network+"/disconnect", map[string]any{"Container": id}, nil); err != nil {
+		// Nothing may keep it off its network, not even the end of this program. So it is written down first.
+		off := offline{Container: id, Name: name, Network: l.Network, By: os.Getpid(), Since: started(os.Getpid()),
+			Settings: map[string]any{"Aliases": end.Aliases, "Links": end.Links, "DriverOpts": end.DriverOpts, "GwPriority": end.GwPriority}}
+		if err := off.write(); err != nil {
 			return again, err
 		}
+		die("neighbour", "before")
+		if err := engine(ctx, "POST", "/networks/"+l.Network+"/disconnect", map[string]any{"Container": id}, nil); err != nil {
+			return again, errors.Join(err, os.Remove(off.note()))
+		}
+		die("neighbour", "after")
 		return func() {
-			// Nothing may keep it off its network, not even the end of this program.
-			err := engine(context.WithoutCancel(ctx), "POST", "/networks/"+l.Network+"/connect", map[string]any{"Container": id,
-				"EndpointConfig": map[string]any{"Aliases": end.Aliases, "Links": end.Links, "DriverOpts": end.DriverOpts, "GwPriority": end.GwPriority}}, nil)
-			if err != nil {
+			if err := off.end(context.WithoutCancel(ctx)); err != nil {
 				say("%s is off its network. Run: docker network connect %s %s. %v", name, l.Network, name, err)
 			} else {
 				say("%s had got the address of %s from Docker, %s, and has another one now", name, c.Name, l.ip())
@@ -117,6 +124,59 @@ func (c *container) takeAddress(ctx context.Context, l link, say func(string, ..
 		}, nil
 	}
 	return again, nil
+}
+
+// offline is a container that is off one of its networks for a moment.
+type offline struct {
+	Container, Name, Network string
+	Settings                 map[string]any
+	By                       int // who does it, and will end it
+	Since                    string
+}
+
+func (o *offline) note() string {
+	return filepath.Join(journals, "offline", o.Container[:12]+"-"+o.Network)
+}
+
+func (o *offline) write() error {
+	raw, err := json.Marshal(o)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(o.note()), 0o700); err != nil {
+		return err
+	}
+	return writeSafely(o.note(), raw)
+}
+
+// end connects it again. It may be repeated.
+func (o *offline) end(ctx context.Context) error {
+	i, err := inspect(ctx, o.Container)
+	if err == nil && i.on(o.Network).NetworkID == "" {
+		err = engine(ctx, "POST", "/networks/"+o.Network+"/connect", map[string]any{"Container": o.Container, "EndpointConfig": o.Settings}, nil)
+	}
+	if err != nil && !errors.Is(err, errNotThere) {
+		return err
+	}
+	return os.Remove(o.note())
+}
+
+// online connects those again that somebody left off their network who was killed in between.
+func online(ctx context.Context, say func(string, ...any)) error {
+	notes, _ := filepath.Glob(filepath.Join(journals, "offline", "*"))
+	var errs []error
+	for _, note := range notes {
+		var o offline
+		if raw, err := os.ReadFile(note); err != nil || json.Unmarshal(raw, &o) != nil || len(o.Container) < 12 || o.Since == started(o.By) {
+			continue
+		}
+		err := o.end(ctx)
+		if err == nil {
+			say("%s is on its network %s again", o.Name, o.Network)
+		}
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
 }
 
 // takePlace starts the stand-in where the original was.
@@ -226,24 +286,25 @@ func makeImage(ctx context.Context) (string, error) {
 	return name, nil
 }
 
-var errSecond = errors.New("another container runs in its place in Docker, with the files from before the move")
-
-// second finds a container that was made anew in this one's place although it has moved, by docker compose for example.
-func (c *container) second(ctx context.Context) string {
+// second finds a container that was made anew in this one's place although it has moved, by docker compose for example. The
+// name alone does not make it one: somebody may want to use it for something else.
+func (c *container) second(ctx context.Context) (id, name string) {
 	var all []struct {
 		ID     string `json:"Id"`
 		Names  []string
 		Labels map[string]string
+		Mounts []mount
 	}
 	if engine(ctx, "GET", "/containers/json", nil, &all) != nil {
-		return ""
+		return "", ""
 	}
 	for _, o := range all {
-		if o.ID != c.ID && (slices.Contains(o.Names, "/"+c.Name) || c.Service != "" && service(o.Labels) == c.Service) {
-			return strings.TrimPrefix(strings.Join(o.Names, " "), "/")
+		same := slices.ContainsFunc(o.Mounts, func(m mount) bool { return m.Source != "" && slices.Contains(c.Sources, m.Source) })
+		if o.ID != c.ID && (c.Service != "" && service(o.Labels) == c.Service || slices.Contains(o.Names, "/"+c.Name) && same) {
+			return o.ID, strings.TrimPrefix(strings.Join(o.Names, " "), "/")
 		}
 	}
-	return ""
+	return "", ""
 }
 
 // service is what docker compose knows a container by, if it made it.
@@ -256,7 +317,7 @@ func service(labels map[string]string) string {
 }
 
 // guardPlace is for a container that has moved: Docker keeps its place, and nobody else runs in it.
-func (c *container) guardPlace(ctx context.Context, say func(string, ...any)) error {
+func (c *container) guardPlace(ctx context.Context, machine string, say func(string, ...any)) error {
 	i, err := inspect(ctx, c.ID)
 	if err != nil && !errors.Is(err, errNotThere) {
 		return err
@@ -272,11 +333,14 @@ func (c *container) guardPlace(ctx context.Context, say func(string, ...any)) er
 		if err != nil {
 			return fmt.Errorf("the old copy runs again in Docker: %w", err)
 		}
-		say("%s: somebody let the old copy in Docker run again. It is stopped, because %s has moved. To be rid of it: transplant forget %s", c.Name, c.Name, c.Name)
+		say("%s: somebody let the old copy in Docker run again. It is stopped, because %s has moved to machine %s", c.Name, c.Name, machine)
 		return nil
 	}
-	if name := c.second(ctx); name != "" {
-		return fmt.Errorf("%w: %s", errSecond, name)
+	if id, name := c.second(ctx); id != "" { // whoever writes to it writes to the files from before the move
+		if err := engine(ctx, "POST", "/containers/"+id+"/stop?t=2", nil, nil); err != nil {
+			return fmt.Errorf("another container runs in its place in Docker: %s: %w", name, err)
+		}
+		say("%s: somebody made another container in its place, %s, with the files from before the move. It is stopped, because %s has moved to machine %s", c.Name, name, c.Name, machine)
 	}
 	if wait := triedBefore[c.ID]; time.Now().Before(wait) {
 		return nil
