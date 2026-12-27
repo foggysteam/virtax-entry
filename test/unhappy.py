@@ -114,6 +114,45 @@ def slow_answer():
     sh("docker rm -f slow")
 
 
+def mptcp():
+    # A server that listens with MPTCP, as those written in Go do. Ordinary clients come along, and one that speaks MPTCP holds it back.
+    program = """
+import os, socket, threading
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM, 262); s.bind(('', 7000)); s.listen()
+def serve(c):
+    for _ in c.makefile(): c.sendall(os.uname().release.encode() + b'\\n')
+while True: threading.Thread(target=serve, args=s.accept()[:1]).start()
+"""
+    sh("docker rm -f multi", check=False)
+    subprocess.run(["docker", "run", "-d", "--name", "multi", "python:3.13-alpine", "python", "-uc", program], check=True, stdout=subprocess.DEVNULL)
+    time.sleep(1)
+    address = inspect("multi", ".NetworkSettings.Networks.bridge.IPAddress")
+
+    def client(protocol):
+        c = socket.socket(socket.AF_INET, socket.SOCK_STREAM, protocol)
+        c.settimeout(20)
+        c.connect((address, 7000))
+        return c
+
+    def ask(c):
+        c.sendall(b"who\n")
+        return c.recv(100).decode().strip()
+
+    plain, special = client(6), client(262)
+    special.getsockopt(284, 1, 100)  # MPTCP_INFO: an error if it has fallen back to TCP
+    before = ask(plain), ask(special)
+    r = run("move", "multi")
+    after = ask(plain), ask(special)
+    check(r.returncode == 1 and before == after == (host, host), f"a client that speaks MPTCP holds its server back, and the original goes on for all: {[x for x in r.said if 'MPTCP' in x or 'proto' in x][:1] or r.said[-3:]}")
+    special.close()
+    time.sleep(1)
+    r = run("move", "multi")
+    now = [ask(plain), ask(client(6)), ask(client(262))]
+    check(r.returncode == 0 and host not in now and len(set(now)) == 1, f"without it the server moves, and the connection from before, a new one and one that would like MPTCP are answered: {now} {r.said if r.returncode else ''}")
+    gone()
+    sh("docker rm -f multi")
+
+
 def way_back():
     # Somebody writes all the time while it goes back. Whatever was confirmed until then has to be in the point before.
     world = World(workers=1)
@@ -201,7 +240,7 @@ def old_copy():
 
 sh("docker network create shop; docker rm -f ledger slow squatter", check=False)
 outside()
-for part in failing_steps, cut_network, slow_answer, way_back, forget_asks, old_copy:
+for part in failing_steps, cut_network, slow_answer, mptcp, way_back, forget_asks, old_copy:
     if a.only in part.__name__:
         part()
 sh("docker rm -f ledger; docker network rm shop; docker volume rm ledger-files", check=False)
