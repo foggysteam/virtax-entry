@@ -46,7 +46,7 @@ IMAGES = {
     "jenkins": ("jenkins/jenkins:lts-slim", 8080, "/login"),
     "nextcloud": ("nextcloud:apache", 80, "/status.php"),
     "jupyter": ("quay.io/jupyter/minimal-notebook:latest", 8888, "/api"),
-    "cassandra": ("cassandra:5", 9042, (b"\x04\0\0\0\x05\0\0\0\0", b"\x84\0")),
+    "cassandra": ("cassandra:5", 9042, (b"\x04\0\0\0\x05\0\0\0\0", b"\x84\0"), "-e MAX_HEAP_SIZE=512M -e HEAP_NEWSIZE=128M"),
 }
 ASKER = """
 import http.client, json, socket, sys, time

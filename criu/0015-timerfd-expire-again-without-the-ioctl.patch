@@ -1,0 +1,37 @@
+timerfd: a timer that has expired does so again if the kernel has no other way
+
+A timerfd that has expired, and that nobody has read yet, gets its count back by
+an ioctl which exists only with CONFIG_CHECKPOINT_RESTORE. Without that the
+restore failed with ENOTTY, now and then, for whatever program uses timerfd: it
+only takes a timer that expires just before the dump. Such a timer is set to
+expire at once instead. Its reader learns the same. If more than one interval
+had passed, the count is 1.
+
+diff --git a/criu/pie/restorer.c b/criu/pie/restorer.c
+index 286f2fc..39e1314 100644
+--- a/criu/pie/restorer.c
++++ b/criu/pie/restorer.c
+@@ -1325,8 +1325,21 @@ static int timerfd_arm(struct task_restore_args *args)
+ 		}
+ 
+ 		ret = sys_timerfd_settime(t->fd, t->settime_flags, &t->val, NULL);
+-		if (t->ticks)
+-			ret |= sys_ioctl(t->fd, TFD_IOC_SET_TICKS, (unsigned long)&t->ticks);
++		if (t->ticks) {
++			int set = sys_ioctl(t->fd, TFD_IOC_SET_TICKS, (unsigned long)&t->ticks);
++
++			/*
++			 * Without CONFIG_CHECKPOINT_RESTORE the kernel does not
++			 * let anybody say that a timer has expired. So it does
++			 * expire, now, and goes on with its interval from here.
++			 */
++			if (set == -ENOTTY) {
++				t->val.it_value.tv_sec = 0;
++				t->val.it_value.tv_nsec = 1;
++				set = sys_timerfd_settime(t->fd, 0, &t->val, NULL);
++			}
++			ret |= set;
++		}
+ 		if (ret) {
+ 			pr_err("Can't restore ticks/time for timerfd - %d\n", i);
+ 			return ret;
