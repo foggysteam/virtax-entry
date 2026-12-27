@@ -295,23 +295,43 @@ func (c *container) hush(ctx context.Context) error {
 		script += fmt.Sprintf("add chain netdev %[1]s new_quiet_%[2]d { type filter hook ingress device %[3]q priority -1; }\nadd rule netdev %[1]s new_quiet_%[2]d meta protocol arp drop\n", c.table(), i, l.Tunnel)
 		fmt.Fprintf(&links, "neigh flush to %s dev %s\n", l.ip(), l.Bridge)
 	}
+	script += c.knocks()
 	if err := nft(ctx, script); err != nil {
-		return err
+		// Perhaps a kernel that cannot show the packets to anybody. Then nothing wakes it by itself.
+		if err := nft(ctx, regexp.MustCompile("(?m)^add rule inet .* log .*$").ReplaceAllString(script, "")); err != nil {
+			return err
+		}
 	}
 	c.takeUp(ctx, "")
 	if _, err := run.In(ctx, links.String(), "ip", "-batch", "-"); err != nil {
 		return err
 	}
-	script = fmt.Sprintf("add table inet %[1]s\nadd chain inet %[1]s knocks { type filter hook postrouting priority 300; }\nflush chain inet %[1]s knocks\n", c.table())
+	script = ""
 	for i, l := range c.Links {
 		script += c.drop("new", l.Tunnel, i)
-		script += fmt.Sprintf("add rule inet %s knocks ip daddr %s log group %d snaplen 128\n", c.table(), l.ip(), c.group())
 	}
-	if err := nft(ctx, script); err == nil {
-		return nil
+	return nft(ctx, script)
+}
+
+// knocks shows packets for the container to whoever listens in its group, and counts those that may say something. A bare
+// confirmation does not: that is how somebody makes sure that the container is still there.
+func (c *container) knocks() string {
+	script := fmt.Sprintf("add table inet %[1]s\nadd chain inet %[1]s knocks { type filter hook postrouting priority 300; }\nflush chain inet %[1]s knocks\n", c.table())
+	for _, l := range c.Links {
+		script += fmt.Sprintf(`add rule inet %[1]s knocks ip daddr %[2]s log group %[3]d snaplen 128
+add rule inet %[1]s knocks ip daddr %[2]s tcp flags & (fin | syn | rst | psh | ack | urg) == ack meta length <= 60 accept
+add rule inet %[1]s knocks ip daddr %[2]s counter
+`, c.table(), l.ip(), c.group())
 	}
-	// A kernel that cannot show the packets to anybody. Then nothing wakes it by itself.
-	return nft(ctx, regexp.MustCompile("(?m)^add rule inet .* log .*$").ReplaceAllString(script, ""))
+	return script
+}
+
+// waitedFor says whether anything came for the container since it is quiet that may say something. If that cannot be told, it
+// says yes.
+func (c *container) waitedFor(ctx context.Context) bool {
+	out, err := run.Out(ctx, "nft", "list", "chain", "inet", c.table(), "knocks")
+	counts := strings.Count(out, "counter packets ")
+	return err != nil || counts == 0 || counts != strings.Count(out, "counter packets 0 ")
 }
 
 // group is where the kernel shows packets for the container while it is quiet.

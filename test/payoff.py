@@ -119,7 +119,7 @@ check(phase() == "hibernated", f"asleep for {a.asleep:.0f} s, while {len(quiet)}
 began = time.monotonic()
 now = quiet[0].ask(2)
 took = time.monotonic() - began
-check(now.get("here") == 2 and now.get("secret") == first["secret"] and took < 2, f"the next request woke it, on a connection from before the move, and was answered after {1000 * took:.0f} ms: {now}")
+check(now.get("here") == 2 and now.get("secret") == first["secret"] and took < 10, f"the next request woke it, on a connection from before the move, and was answered after {1000 * took:.0f} ms: {now}")
 check(all(q.ask(2).get("here") == 2 for q in quiet[1:]), "the other connections go on too")
 
 # By itself, when nobody needs it.

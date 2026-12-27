@@ -7,11 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
-	"transplant/internal/run"
 	"transplant/internal/tcp"
 	"transplant/internal/wire"
 )
@@ -242,14 +240,4 @@ func (w *watcher) night(ctx context.Context, j *journal) error {
 			}
 		}
 	}
-}
-
-// waitedFor says whether packets wait in this host for the container's hardware address.
-func (c *container) waitedFor(ctx context.Context) bool {
-	for _, l := range c.Links {
-		if out, _ := run.Out(ctx, "ip", "neigh", "show", l.ip(), "dev", l.Bridge); strings.Contains(out, "INCOMPLETE") {
-			return true
-		}
-	}
-	return false
 }

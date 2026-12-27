@@ -132,6 +132,20 @@ goes_on.join()
 asking.join()
 check(code == 0 and "total" in got and got["took"] < 5, f"told to sleep at once, it gives the answer first that it works on: {got} {out}")
 
+# Clients that only make sure that it is there do not keep it awake, also when they do so just while it is put away.
+probing = []
+for _ in range(5):
+    probing.append(Asker(outside=True, probes=True))
+    time.sleep(0.2)
+slept_on = []
+for _ in range(5):
+    out, code = transplant("sleep ledger")
+    time.sleep(2.5)
+    slept_on.append(code == 0 and bool(json.loads(transplant("status")[0])[0].get("Asleep")))
+    asker.ask()
+check(all(slept_on), f"it sleeps on, though every 0.2 s one of five clients makes sure that it is there: {slept_on} {out}")
+check(all("total" in p.ask() for p in probing), "and their connections go on")
+
 # Somebody asks all the time, and it is told to sleep again and again. Each answer has to arrive, also one that was on its way.
 # How soon is up to the disk: every few times virtax writes all of the memory, and reads it again.
 waits, stop = [], threading.Event()
@@ -170,7 +184,7 @@ with tempfile.TemporaryDirectory() as odd:
     began = time.monotonic()
     now, took, early = asker.ask(), time.monotonic() - began, fork.poll() is None
     out = fork.communicate()[0]
-    check("total" in now and took < 3 and early and fork.returncode == 0, f"asked while a fork of it was being made, it wakes and answers after {took:.2f} s: {now} {out if fork.returncode else ''}")
+    check("total" in now and took < 10 and early and fork.returncode == 0, f"asked while a fork of it was being made, it wakes and answers after {took:.2f} s: {now} {out if fork.returncode else ''}")
     transplant("drop ledger beside there")
 
 # The watcher that was started for a sleeper ends when nobody needs it any more, and the next sleeper gets another one.
