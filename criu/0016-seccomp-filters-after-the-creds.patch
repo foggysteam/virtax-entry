@@ -1,0 +1,90 @@
+seccomp: filters come after the creds if nobody needs a privilege for them
+
+The restorer installs the filters first and sets groups, ids and capabilities
+after that. A filter may forbid these calls. CRIU has the kernel suspend filters
+in the meantime, but that exists only with CONFIG_CHECKPOINT_RESTORE. Without it
+such a program was stopped by its own filter in the middle of the restore, and
+the restore waited for it without end.
+
+The filters come first because installing them takes CAP_SYS_ADMIN, but with
+no_new_privs it does not. So then they come last, when all threads have their
+creds: the filters of the leader may be meant for all threads.
+
+diff --git a/criu/include/restorer.h b/criu/include/restorer.h
+index 31ed35a..b3e9868 100644
+--- a/criu/include/restorer.h
++++ b/criu/include/restorer.h
+@@ -161,6 +161,7 @@ struct task_restore_args {
+ 
+ 	/* threads restoration */
+ 	int nr_threads;				 /* number of threads */
++	futex_t creds_restored;			 /* by how many threads beside the leader */
+ 	thread_restore_fcall_t clone_restore_fn; /* helper address for clone() call */
+ 	struct thread_restore_args *thread_args; /* array of thread arguments */
+ 	struct task_entries *task_entries;
+diff --git a/criu/pie/restorer.c b/criu/pie/restorer.c
+index 39e1314..36a9655 100644
+--- a/criu/pie/restorer.c
++++ b/criu/pie/restorer.c
+@@ -630,6 +630,19 @@ static int restore_seccomp(struct thread_restore_args *args)
+ 	return ret;
+ }
+ 
++/*
++ * A filter may forbid what restore_creds() does. The kernel can suspend filters
++ * while CRIU traces the task, but only with CONFIG_CHECKPOINT_RESTORE. With
++ * no_new_privs nobody needs a privilege to install a filter, so then it can wait
++ * until the creds are there.
++ */
++static bool seccomp_after_creds(struct thread_restore_args *args)
++{
++	CredsEntry *ce = &args->creds_args->creds;
++
++	return ce->has_no_new_privs && ce->no_new_privs;
++}
++
+ static int restore_robust_futex(struct thread_restore_args *args)
+ {
+ 	uint32_t futex_len = args->futex_rla_len;
+@@ -848,7 +861,7 @@ __visible long __export_restore_thread(struct thread_restore_args *args)
+ 	 * Make sure it's before creds, since it's privileged
+ 	 * operation bound to uid 0 in current user ns.
+ 	 */
+-	if (restore_seccomp(args))
++	if (!seccomp_after_creds(args) && restore_seccomp(args))
+ 		BUG();
+ 
+ 	ret = restore_creds(args->creds_args, args->ta->proc_fd, args->ta->lsm_type, args->ta->uid);
+@@ -857,6 +870,10 @@ __visible long __export_restore_thread(struct thread_restore_args *args)
+ 	ret = ret || restore_timerslack(args);
+ 	if (ret)
+ 		BUG();
++	futex_inc_and_wake(&args->ta->creds_restored);
++
++	if (seccomp_after_creds(args) && restore_seccomp(args))
++		BUG();
+ 
+ 	restore_finish_stage(task_entries_local, CR_STATE_RESTORE_CREDS);
+ 
+@@ -2818,7 +2835,7 @@ __visible long __export_restore_task(struct task_restore_args *args)
+ 	 * Make sure it's before creds, since it's privileged
+ 	 * operation bound to uid 0 in current user ns.
+ 	 */
+-	if (restore_seccomp(args->t))
++	if (!seccomp_after_creds(args->t) && restore_seccomp(args->t))
+ 		goto core_restore_end;
+ 
+ 	/*
+@@ -2832,6 +2849,12 @@ __visible long __export_restore_task(struct task_restore_args *args)
+ 	ret = ret || restore_timerslack(args->t);
+ 	ret = ret || restore_child_subreaper(args->child_subreaper);
+ 
++	if (!ret && seccomp_after_creds(args->t)) {
++		/* With TSYNC the filters of the leader hold for all threads at once. */
++		futex_wait_while_lt(&args->creds_restored, args->nr_threads - 1);
++		ret = restore_seccomp(args->t);
++	}
++
+ 	atomic_set(&thread_inprogress, args->nr_threads);
+ 	rst_mem = args->rst_mem;
+ 	rst_mem_size = args->rst_mem_size;
