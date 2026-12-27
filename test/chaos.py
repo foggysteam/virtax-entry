@@ -20,7 +20,6 @@ if not a.steps and not a.random:
     p.error("say --steps, or --random and how many")
 NAME, rng, began = "ledger", random.Random(a.seed), time.time()
 STEPS = ["machine", "prepare", "files", "memory", "sync", "hold", "pause", "close", "copy", "restore", "commit", "release"]
-virtax = "--to" not in a.flags
 
 
 def status():
@@ -64,9 +63,11 @@ def leftovers():
         found.append(f"restart policy and pause: {now}")
     if open("/proc/sys/net/ipv4/neigh/docker0/mcast_solicit").read().strip() != "3":
         found.append("a changed mcast_solicit")
+    if left := sh("ls -d /sys/kernel/tracing/instances/transplant_* /run/transplant/* /var/lib/transplant/[0-9a-f][0-9a-f][0-9a-f]*", check=False):
+        found.append(left)
     if "fwmark" in sh("ip rule"):
         found.append("a routing rule")
-    if virtax and (left := [m["name"] for m in json.loads(sh("vx machine list --json")).get("machines", []) if m["name"].startswith(NAME)]):
+    if (left := [m["name"] for m in json.loads(sh("vx machine list --json")).get("machines", []) if m["name"].startswith(NAME)]):
         found.append(f"machines {left}")
     return found
 
@@ -205,7 +206,7 @@ def trial(world, how, when, guard=True):
 trial.count, plan = 0, []
 if a.steps:
     plan += [("step", f"{s}:{w}", g) for s in STEPS for w in ("before", "after") for g in (True, False)]
-hows = ["worker", "mover and guard", "criu", "mid-dump", "mid-round", "all of it", "stop", "stop in a round", "stop in the last copy", "stop all of it"] + (["the machine", "the agent"] if virtax else [])
+hows = ["worker", "mover and guard", "criu", "mid-dump", "mid-round", "all of it", "stop", "stop in a round", "stop in the last copy", "stop all of it", "the machine", "the agent"]
 hows = [h for h in hows if h.startswith(a.only)]
 world = World(workers=a.workers)
 if a.random:
@@ -250,8 +251,7 @@ for i, (how, when, guard) in enumerate(plan):
         if owner == "moved":
             s = status()
             sh(f"{a.transplant} forget {NAME}")
-        if owner == "moved" or not virtax:
-            drop(a, s.get("MachineID") if owner == "moved" else None)
+            drop(s["MachineID"])
         if not over:
             world = World(workers=a.workers)
     if over:

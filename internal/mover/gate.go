@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -120,12 +121,12 @@ func (l link) waitingRoom() string { return fmt.Sprintf("169.254.%d.%d", 1+l.VNI
 // get the time to finish, and the first packet of any other waits in this host's queue, from where it goes to whoever has
 // the container's address in the end.
 func (c *container) holdNew(ctx context.Context) error {
+	if err := c.patience(true); err != nil {
+		return err
+	}
 	var links strings.Builder
 	script := fmt.Sprintf("add chain inet %[1]s new { type filter hook prerouting priority -99; }\nadd chain inet %[1]s new_here { type route hook output priority -99; }\n", c.table())
 	for i, l := range c.Links {
-		if err := os.WriteFile(solicit(l.Bridge), []byte("3600"), 0); err != nil {
-			return err
-		}
 		fmt.Fprintf(&links, "route add %s/32 via %s dev %s onlink table %d\nrule add fwmark %d to %s/32 lookup %d priority 100\n", l.ip(), l.waitingRoom(), l.Bridge, l.VNI, l.VNI, l.ip(), l.VNI)
 		for _, chain := range []string{"new", "new_here"} {
 			script += fmt.Sprintf("add rule inet %s %s ip daddr %s tcp flags & (syn | ack) == syn meta mark set %d\n", c.table(), chain, l.ip(), l.VNI)
@@ -187,7 +188,61 @@ func (c *container) letNewIn(ctx context.Context) {
 	}
 }
 
-func solicit(bridge string) string { return "/proc/sys/net/ipv4/neigh/" + bridge + "/mcast_solicit" }
+// patience says how long this host asks for hardware addresses on the container's bridges before it gives up what waits for
+// them: an hour, or as long as before. Other containers there may be waited for at the same time, so the last one sets it
+// back. What was before is in a file that is gone after a restart of this host, like the setting.
+func (c *container) patience(long bool) error {
+	const noted = "/run/transplant"
+	if err := os.MkdirAll(noted, 0o700); err != nil {
+		return err
+	}
+	held, err := os.Open(noted)
+	if err != nil {
+		return err
+	}
+	defer held.Close()
+	if err := unix.Flock(int(held.Fd()), unix.LOCK_EX); err != nil {
+		return err
+	}
+	for _, l := range c.Links {
+		setting, dir := "/proc/sys/net/ipv4/neigh/"+l.Bridge+"/mcast_solicit", filepath.Join(noted, l.Bridge)
+		before, mine := filepath.Join(dir, "before"), filepath.Join(dir, c.short())
+		if long {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				return err
+			}
+			if _, err := os.Stat(before); err != nil {
+				was, err := os.ReadFile(setting)
+				if err != nil {
+					return err
+				}
+				if err := os.WriteFile(before, was, 0o600); err != nil {
+					return err
+				}
+			}
+			if err := errors.Join(os.WriteFile(mine, nil, 0o600), os.WriteFile(setting, []byte("3600"), 0)); err != nil {
+				return err
+			}
+			continue
+		}
+		os.Remove(mine)
+		if waiting, _ := os.ReadDir(dir); len(waiting) != 1 {
+			continue // nobody has waited, or somebody still does
+		}
+		was, err := os.ReadFile(before)
+		if err != nil {
+			return err
+		}
+		// The whole network may be gone by now, for example after docker compose down.
+		if err := os.WriteFile(setting, was, 0); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if err := os.RemoveAll(dir); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 // closeGate silences the container. What arrives for it from now on waits in this host's queue for its hardware address,
 // instead of being lost, for as long as the kernel keeps asking for that address. So this host forgets the address first.
@@ -227,12 +282,12 @@ func (c *container) hush(ctx context.Context) error {
 	if who, err := c.holds(ctx); err != nil || who == quiet {
 		return err
 	}
+	if err := c.patience(true); err != nil {
+		return err
+	}
 	// That it is quiet is written down with the first change, so that whoever finds it half done undoes it.
 	script, links := fmt.Sprintf("delete chain netdev %[1]s moved\nadd chain netdev %[1]s quiet\n", c.table()), strings.Builder{}
 	for i, l := range c.Links {
-		if err := os.WriteFile(solicit(l.Bridge), []byte("3600"), 0); err != nil {
-			return err
-		}
 		// From here on nobody learns the container's hardware address anew, and then this host forgets it.
 		script += fmt.Sprintf("add chain netdev %[1]s new_quiet_%[2]d { type filter hook ingress device %[3]q priority -1; }\nadd rule netdev %[1]s new_quiet_%[2]d meta protocol arp drop\n", c.table(), i, l.Tunnel)
 		fmt.Fprintf(&links, "neigh flush to %s dev %s\n", l.ip(), l.Bridge)
@@ -350,7 +405,7 @@ func (c *container) lead(ctx context.Context) error {
 		return err
 	}
 	c.letNewIn(ctx)
-	return c.stopWaiting()
+	return c.patience(false)
 }
 
 // knock sends the first packet through the tunnels. virtax lets a machine only answer, so without it a container that speaks
@@ -397,16 +452,6 @@ func (c *container) endOriginal(ctx context.Context) {
 	nft(ctx, rivals) // a kernel without nftables for bridges does without
 }
 
-func (c *container) stopWaiting() error {
-	for _, l := range c.Links {
-		// The whole network may be gone by now, for example after docker compose down.
-		if err := os.WriteFile(solicit(l.Bridge), []byte("3"), 0); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-	}
-	return nil
-}
-
 // reopen gives the connection back to the original: the tunnels go first, then the gate. It may be repeated, and it may
 // find any part already gone.
 func (c *container) reopen(ctx context.Context) error {
@@ -423,5 +468,5 @@ func (c *container) reopen(ctx context.Context) error {
 	}
 	c.letNewIn(ctx)
 	run.Out(ctx, "nft", "delete", "table", "bridge", c.table())
-	return c.stopWaiting()
+	return c.patience(false)
 }

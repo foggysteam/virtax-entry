@@ -65,8 +65,8 @@ func service(dir string, stay bool) error {
 	// What vx has to know may be secret, and systemd shows a unit to everybody.
 	var known strings.Builder
 	for _, v := range os.Environ() {
-		if name, _, _ := strings.Cut(v, "="); strings.HasPrefix(name, "VIRTAX_") || name == "HOME" || name == "PATH" || strings.HasPrefix(name, "XDG_CONFIG") {
-			fmt.Fprintf(&known, "%s\n", v)
+		if name, value, _ := strings.Cut(v, "="); strings.HasPrefix(name, "VIRTAX_") || name == "HOME" || name == "PATH" || strings.HasPrefix(name, "XDG_CONFIG") {
+			fmt.Fprintf(&known, "%s=\"%s\"\n", name, strings.NewReplacer(`\`, `\\`, `"`, `\"`, "`", "\\`", "$", `\$`).Replace(value))
 		}
 	}
 	const environment = "/var/lib/transplant/environment"
@@ -76,7 +76,8 @@ func service(dir string, stay bool) error {
 	if err := os.WriteFile(environment, []byte(known.String()), 0o600); err != nil {
 		return err
 	}
-	command, restart, start := self+" watch", "on-failure", []string{"start", unit}
+	// The colon keeps systemd from looking for variables in it.
+	command, restart, start := `":`+strings.NewReplacer(`\`, `\\`, `"`, `\"`, "%", "%%").Replace(self)+`" watch`, "on-failure", []string{"start", unit}
 	if stay {
 		command, restart, start = command+" --stay", "always", []string{"enable", "--now", unit}
 	}

@@ -1,0 +1,27 @@
+# An ordinary stack of three. Whoever buys asks web, which writes the order into db and counts it in cache. Only db moves.
+name: shop
+services:
+  db:
+    image: postgres:18-alpine
+    restart: always
+    environment: {POSTGRES_PASSWORD: shop}
+    ports: ["54321:5432"]
+    volumes: ["data:/var/lib/postgresql"]
+    healthcheck: {test: pg_isready -h 127.0.0.1 -U postgres, interval: 5s, start_period: 60s, start_interval: 500ms}
+  cache:
+    image: redis:8-alpine
+    restart: always
+    command: --appendonly yes
+    volumes: ["counted:/data"]
+  web:
+    build:
+      dockerfile_inline: |
+        FROM python:3.13-alpine
+        RUN pip install -q --root-user-action ignore "psycopg[binary]" redis
+        COPY web.py /
+        CMD ["python", "-u", "/web.py"]
+    init: true
+    restart: always
+    ports: ["8081:80"]
+    depends_on: {db: {condition: service_healthy}, cache: {condition: service_started}}
+volumes: {data: , counted: }

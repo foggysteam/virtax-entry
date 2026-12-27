@@ -31,6 +31,8 @@ type journal struct {
 	Back   *back         `json:",omitempty"` // it is on its way back to a point
 	Asleep *asleep       `json:",omitempty"` // its machine sleeps, or is about to
 	Rest   time.Duration `json:",omitempty"` // it is to sleep whenever it had nothing to do for so long
+
+	runs time.Time // since when the original goes on, after undo
 }
 
 // started says when a process started, in the kernel's words, or nothing if there is none. With the number it makes sure
@@ -129,11 +131,8 @@ func readJournal(dir string) (*journal, error) {
 
 // lock keeps two movers from working on one container. Every program this one starts holds it too, because the descriptor
 // is left open for them. So when recovery gets the lock, not one part of the killed move is still running: no CRIU in the
-// middle of a dump, no nft with the commit in its hands.
+// middle of a dump, no nft with the commit in its hands. Without the directory there is nothing to lock.
 func lock(dir string, wait time.Duration) (*os.File, error) {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, err
-	}
 	path := filepath.Join(dir, "lock")
 	fd, err := unix.Open(path, unix.O_CREAT|unix.O_RDWR, 0o600)
 	if err != nil {
@@ -158,6 +157,19 @@ func lock(dir string, wait time.Duration) (*os.File, error) {
 			return nil, fmt.Errorf("another transplant works on this container (%s): %w", path, err)
 		}
 	}
+}
+
+// claim is a lock for whoever begins something new.
+func claim(dir string, wait time.Duration) (held *os.File, err error) {
+	for range 100 { // somebody else may be about to remove it
+		if err = os.MkdirAll(dir, 0o700); err != nil {
+			break
+		}
+		if held, err = lock(dir, wait); !errors.Is(err, os.ErrNotExist) {
+			break
+		}
+	}
+	return held, err
 }
 
 // remove takes away all that this host keeps in writing, and the lock, which is still held.
@@ -205,7 +217,7 @@ func (j *journal) neverSpoke(ctx context.Context) bool {
 		}
 	} else {
 		var now struct{ Phase string }
-		if !j.Machine.Made || j.Machine.ID == "" || vx(ctx, &now, "machine", "get", j.Machine.ID) != nil || now.Phase != "stopped" {
+		if j.Machine.ID == "" || vx(ctx, &now, "machine", "get", j.Machine.ID) != nil || now.Phase != "stopped" {
 			return false
 		}
 	}

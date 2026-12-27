@@ -50,6 +50,10 @@ def everywhere(what, secret, at_least, seconds=30):
     return at_least
 
 
+def kept_out():
+    return "timed out" in sh("ip netns exec outside python3 -c 'import socket; socket.create_connection((\"192.0.2.1\", 7000), 2, (\"192.0.2.3\", 0))' 2>&1", check=False)
+
+
 def restart(total):
     kept["total"] = total
     with open(KEPT, "w") as f:
@@ -62,8 +66,15 @@ def restart(total):
 
 
 if a.part == "services":
+    # On Docker's own bridge each container gets the lowest address that is free. This one shall not get the first ones back.
+    sh("docker rm -f low lower neighbour", check=False)
+    sh("for n in low lower; do docker run -d --name $n python:3.13-alpine sleep 9999; done")
     world = World()
     world.end()
+    sh("docker run -d --name neighbour --restart always python:3.13-alpine sleep 9999; docker rm -f low lower")
+    # The administrator keeps somebody out. Docker leaves that chain to them.
+    sh("ip -n outside addr add 192.0.2.3/24 dev eth0; iptables -F DOCKER-USER; iptables -A DOCKER-USER -s 192.0.2.3 -j DROP")
+    check(kept_out(), "the firewall's own rules keep somebody out")
     asker = Asker(outside=True)
     first = asker.ask()
     address = sh("docker inspect -f '{{.NetworkSettings.Networks.bridge.IPAddress}}' ledger")
@@ -76,6 +87,7 @@ if a.part == "services":
 
     sh("systemctl restart docker")
     total = everywhere("after Docker has started again", first["secret"], total)
+    check(kept_out(), "the firewall's own rules still keep somebody out")
     now = asker.ask(3)
     check(now.get("here") == 3 and now["secret"] == first["secret"], f"a connection from before the move goes on: {now}")
 
@@ -98,6 +110,7 @@ if a.part == "asleep":
     restart(total)
 sh("systemctl disable --now transplant; rm /etc/systemd/system/transplant.service; systemctl daemon-reload")
 transplant("forget ledger")
-drop(a, kept["machine"])
+sh("docker rm -f neighbour; iptables -F DOCKER-USER", check=False)
+drop(kept["machine"])
 print(json.dumps({"failed": len(wrong)}))
 sys.exit(1 if wrong else 0)

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -23,10 +24,10 @@ func Watch(ctx context.Context, stay bool, say func(string, ...any)) error {
 	if err != nil {
 		return err
 	}
-	defer held.Close()
+	defer func() { held.Close() }()
+	ctx, stop := context.WithCancel(ctx)
 	var mu sync.Mutex
 	watched, all := map[string]bool{}, sync.WaitGroup{}
-	proxies := map[string]context.CancelFunc{}
 	said := map[string]time.Time{}
 	once := func(format string, args ...any) { // it looks every few seconds, and finds the same each time
 		text := fmt.Sprintf(format, args...)
@@ -36,6 +37,7 @@ func Watch(ctx context.Context, stay bool, say func(string, ...any)) error {
 		}
 	}
 	defer all.Wait()
+	defer stop()
 	for idle := 0; ctx.Err() == nil; {
 		reasons := 0
 		for _, dir := range Journals() {
@@ -48,21 +50,8 @@ func Watch(ctx context.Context, stay bool, say func(string, ...any)) error {
 				once("%s: %v", j.Container.Name, err)
 				continue
 			}
-			if j.Asleep != nil || j.Rest > 0 {
+			if needsWatch(dir) {
 				reasons++
-			}
-			mu.Lock()
-			proxied := proxies[dir] != nil
-			mu.Unlock()
-			if j.Step == "done" && !proxied && len(j.Container.Opened) > 0 && j.Container.published(ctx) {
-				if j, err = readJournal(dir); err != nil {
-					continue
-				}
-				own, stop := context.WithCancel(ctx)
-				mu.Lock()
-				proxies[dir] = stop
-				mu.Unlock()
-				j.Container.proxy(own)
 			}
 			mu.Lock()
 			if !watched[dir] {
@@ -72,10 +61,6 @@ func Watch(ctx context.Context, stay bool, say func(string, ...any)) error {
 					w.run(ctx)
 					mu.Lock()
 					delete(watched, dir)
-					if stop := proxies[dir]; stop != nil {
-						stop()
-						delete(proxies, dir)
-					}
 					mu.Unlock()
 				})
 			}
@@ -85,7 +70,15 @@ func Watch(ctx context.Context, stay bool, say func(string, ...any)) error {
 			idle = 0
 		}
 		if idle > 2 && !stay {
-			return nil
+			// Whoever puts one to sleep now finds that nobody watches, or it is found here.
+			held.Close()
+			if !slices.ContainsFunc(Journals(), needsWatch) {
+				return nil
+			}
+			if held, err = watching(0); err != nil {
+				return nil // another one watches by now
+			}
+			idle = 0
 		}
 		select {
 		case <-ctx.Done():
@@ -95,9 +88,14 @@ func Watch(ctx context.Context, stay bool, say func(string, ...any)) error {
 	return nil
 }
 
+func needsWatch(dir string) bool {
+	j, err := readJournal(dir)
+	return err == nil && (j.Asleep != nil || j.Rest > 0)
+}
+
 // watching makes sure that there is one Watch only.
 func watching(wait time.Duration) (*os.File, error) {
-	held, err := lock(filepath.Join(journals, "watch"), wait)
+	held, err := claim(filepath.Join(journals, "watch"), wait)
 	if err != nil {
 		return nil, errors.New("another transplant watch runs already")
 	}
@@ -160,7 +158,9 @@ func (w *watcher) wait(ctx context.Context, d time.Duration) {
 
 func (w *watcher) locked(do func(j *journal) error) error {
 	held, err := lock(w.dir, 10*time.Second)
-	if err != nil {
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
 		return err
 	}
 	defer held.Close()
@@ -186,7 +186,7 @@ func (w *watcher) sleep(ctx context.Context, rest time.Duration) bool {
 		w.say("%s: nothing to do for %s, so it sleeps now, after %.1f s, with %s open", j.Container.Name, rest, time.Since(began).Seconds(), connections(len(j.Asleep.Connections)))
 		return nil
 	})
-	if err != nil && !errors.Is(err, errBusy) {
+	if err != nil && !errors.Is(err, errBusy) && !errors.Is(err, errUnsaid) {
 		w.say("it does not fall asleep: %v", err)
 	}
 	return err == nil
@@ -210,7 +210,7 @@ func (w *watcher) night(ctx context.Context, j *journal) error {
 				return err
 			}
 			w.say("%s: awake after %s of sleep, %.0f ms after %s", j.Container.Name, began.Sub(since).Round(time.Second), ms(time.Since(began)), why)
-			return nil
+			return j.rename(ctx, w.say) // they may have changed while it slept
 		})
 	}
 	if j.Container.waitedFor(ctx) { // it came before anybody listened

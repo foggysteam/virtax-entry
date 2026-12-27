@@ -71,6 +71,9 @@ func TestLook(t *testing.T) {
 	if now = look(t, server); now.Asked || now.Next != b.Next+6 {
 		t.Fatalf("after the answer: %+v", now)
 	}
+	if now.Unsaid != 0 {
+		t.Fatalf("all of it has arrived: %+v", now)
+	}
 	// Having been looked into, it works as before.
 	say(t, client, server, "again")
 }
@@ -124,7 +127,7 @@ func TestSays(t *testing.T) {
 	}
 	for name, change := range map[string]func(*Segment){
 		"data": func(q *Segment) { q.Data = 1 }, "the end": func(q *Segment) { q.Flags |= FIN }, "a reset": func(q *Segment) { q.Flags = RST },
-		"data after a gap": func(q *Segment) { q.Seq += 9; q.Data = 1 },
+		"data after a gap": func(q *Segment) { q.Seq += 9; q.Data = 1 }, "data that it has, but the other side did not hear so": func(q *Segment) { q.Seq -= 5; q.Data = 5 },
 	} {
 		q := q
 		change(&q)
@@ -133,6 +136,16 @@ func TestSays(t *testing.T) {
 		}
 	}
 	client.Close()
+}
+
+// What the other side has not confirmed must show, whether it was sent or waits for room.
+func TestUnsaid(t *testing.T) {
+	_, server := pair(t)
+	server.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+	n, _ := server.Write(make([]byte, 32<<20)) // the client reads nothing
+	if s := look(t, server); s.Unsaid == 0 || s.Unsaid > n {
+		t.Fatalf("of %d bytes that were written, %d are unconfirmed", n, s.Unsaid)
+	}
 }
 
 // Resets have to reach a client that waits for an answer, and one that has data on its way to it.

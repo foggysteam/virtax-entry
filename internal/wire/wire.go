@@ -112,7 +112,6 @@ type Prepare struct {
 	Restart    string              // Docker's restart policy
 	Retries    int
 	StopSignal int
-	Keep       bool // the machine was here before the move, and may be told to drop the container again
 }
 
 type Files struct {
@@ -149,7 +148,7 @@ type Restored struct {
 	DiskMS    int64 // how much longer its files took to reach the disk
 }
 
-// Which names the move that a release or a drop is about.
+// Which names the move that a release is about.
 type Which struct{ Move string }
 
 type Status struct {
@@ -159,6 +158,7 @@ type Status struct {
 	Released bool
 	Fork     bool
 	PID      int
+	Stuck    time.Duration // for so long the machine's disk has finished nothing, though something waits for it
 }
 
 // Idle is what a container that moved has been doing. Its processes may wait for a clock, so none of this says that it

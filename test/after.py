@@ -1,7 +1,7 @@
 # What must hold after a move, when nobody thinks of it any more: a firewall that is loaded anew, an original that somebody
-# starts again, a recover while something else moves, and machines that this tool did not make.
+# starts again, a recover while something else moves, and a virtax that fails.
 #   after.py [--transplant PATH] -- FLAGS FOR transplant move
-import argparse, json, os, signal, socket, struct, subprocess, sys, time
+import argparse, json, os, signal, subprocess, sys, tempfile, time
 
 from moves import World, drop, patient, sh
 
@@ -10,7 +10,7 @@ p = argparse.ArgumentParser()
 p.add_argument("--transplant", default=os.path.join(here, "..", "out", "transplant"))
 p.add_argument("flags", nargs="*")
 a = p.parse_args()
-virtax, wrong = "--to" not in a.flags, []
+wrong = []
 
 
 def check(good, text):
@@ -33,16 +33,15 @@ def well(what):
 
 
 world = World()
-if virtax:
-    # Somebody else's machine, with the very name that the move is asked to use.
-    network = sh("vx network list --json | jq -r '.networks[]|select(.name==\"transplant\").id'") or json.loads(sh("vx network create --name transplant --json"))["id"]
-    disk = json.loads(sh("vx disk from-image docker.io/library/busybox:1.37 --name theirs --json"))["id"]
-    sh(f"vx disk wait {disk}")
-    theirs = json.loads(sh(f"vx machine create {disk} --name theirs --cpus 1 --memory 512M --net eth0={network} --wait --json -- sleep 99999"))["id"]
-    r = run("move", "ledger", "--name", "theirs", "--rehearse")
-    phase = json.loads(sh(f"vx machine get {theirs} --json"))
-    check(r.returncode == 0 and "running" in json.dumps(phase), f"a rehearsal under a name that is taken leaves the other machine alone {r.stderr[-300:] if r.returncode else ''}")
-    drop(a, theirs)
+# Somebody else's machine, with the very name that the move is asked to use.
+network = sh("vx network list --json | jq -r '.networks[]|select(.name==\"transplant\").id'") or json.loads(sh("vx network create --name transplant --json"))["id"]
+disk = json.loads(sh("vx disk from-image docker.io/library/busybox:1.37 --name theirs --json"))["id"]
+sh(f"vx disk wait {disk}")
+theirs = json.loads(sh(f"vx machine create {disk} --name theirs --cpus 1 --memory 512M --net eth0={network} --wait --json -- sleep 99999"))["id"]
+r = run("move", "ledger", "--name", "theirs", "--rehearse")
+phase = json.loads(sh(f"vx machine get {theirs} --json"))
+check(r.returncode == 0 and "running" in json.dumps(phase), f"a rehearsal under a name that is taken leaves the other machine alone {r.stderr[-300:] if r.returncode else ''}")
+drop(theirs)
 
 sh("docker volume create both; docker rm -f one two", check=False)
 sh("for n in one two; do docker run -d --name $n -v both:/both python:3.13-alpine sleep 9999; done")
@@ -108,29 +107,14 @@ well("with the original unpaused by hand")
 sh("docker pause ledger")
 
 # A second container moves while somebody runs recover for the first.
-key = open(a.flags[a.flags.index("--token-file") + 1]).read().strip() if not virtax else ""
-if virtax:
-    sh("docker rm -f other", check=False)
-    sh("docker run -d --name other python:3.13-alpine python -c 'import time; time.sleep(9999)'")
-    other = subprocess.Popen([a.transplant, "move", "other", "--rehearse"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-    time.sleep(3)
-    r = run("recover")
-    said = other.communicate()[1]
-    check("under way" in r.stderr and other.returncode == 0, f"recover leaves a move alone that is under way: {r.stderr.strip()} {said[-200:] if other.returncode else ''}")
-    sh("docker rm -f other")
-else:
-    # A move into a machine that is taken is refused, and its clean-up must not touch who lives there.
-    sh("docker rm -f other", check=False)
-    sh("docker run -d --name other python:3.13-alpine sleep 9999")
-    r = run("move", "other", *a.flags)
-    check(r.returncode == 1 and sh("docker inspect -f '{{.State.Running}} {{.State.Paused}}' other") == "true false", f"a machine that is taken refuses a second container: {r.stderr.strip().splitlines()[-1]}")
-    well("after that refusal")
-    sh("docker rm -f other")
-    body = json.dumps({"Token": key, "Op": "files", "Args": {}}).encode()
-    with socket.create_connection((address, 4787), 10) as s:
-        s.sendall(struct.pack(">I", len(body)) + body)
-        answer = s.recv(4096).decode(errors="replace")
-    check("no more orders" in answer, f"the machine takes no more files, even with the token: {answer[4:]}")
+sh("docker rm -f other", check=False)
+sh("docker run -d --name other python:3.13-alpine python -c 'import time; time.sleep(9999)'")
+other = subprocess.Popen([a.transplant, "move", "other", "--rehearse"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+time.sleep(3)
+r = run("recover")
+said = other.communicate()[1]
+check("under way" in r.stderr and other.returncode == 0, f"recover leaves a move alone that is under way: {r.stderr.strip()} {said[-200:] if other.returncode else ''}")
+sh("docker rm -f other")
 
 last = world.end()
 check(not last["wrong"], f"{last['answered']} requests answered, none lost or repeated {last['wrong'] or ''}")
@@ -146,7 +130,7 @@ check(runs == "true" and len(good) == 30, f"with the original restarted by hand,
 r = run("forget", "ledger")
 left = sh("nft list tables | grep transplant_; ip -o link | grep ' tp[0-9a-f]'; ip rule | grep fwmark; docker ps -aq --filter name=ledger", check=False)
 check(r.returncode == 0 and not left, f"forget leaves nothing behind {r.stderr} {left}")
-drop(a, machine)
+drop(machine)
 
 # The original ends by itself while it is paused for the move, when its restart policy is set aside.
 world = World()
@@ -163,35 +147,56 @@ answer, policy = patient(), sh("docker inspect -f '{{.HostConfig.RestartPolicy.N
 check(halted.returncode == 1 and "is started again" in said and answer.split()[3:4] not in ([], was.split()[3:4]) and answer.split()[4:5] == [os.uname().release] and policy == "unless-stopped false" and run("status").stdout.strip() == "[]",
       f"the original ended during the pause: it is started again, as its restart policy wants ({answer}) {policy} {said if 'is started again' not in said else ''}")
 
-if virtax:
-    # The machine ends exactly between the commit and the release. The copy never spoke, so the original goes on by itself.
-    world = World()
-    halted = subprocess.Popen([a.transplant, "move", "ledger"], env=dict(os.environ, TRANSPLANT_WORKER="1", TRANSPLANT_HALT="commit:before"), stderr=subprocess.PIPE, text=True)
-    while open(f"/proc/{halted.pid}/stat").read().rsplit(")", 1)[1].split()[0] != "T":
-        time.sleep(0.02)
-    sh(f"vx machine stop {json.loads(run('status').stdout)[0]['MachineID']} --force --wait")
-    os.kill(halted.pid, signal.SIGCONT)
-    said = halted.communicate()[1].strip().splitlines()
-    time.sleep(1)
-    last = world.end()
-    left = sh("nft list tables | grep transplant_; ip -o link | grep ' tp[0-9a-f]'; ls /var/lib/transplant/*/journal.json 2>/dev/null; vx machine list --json | jq -r '.machines[].name'", check=False)
-    check(halted.returncode == 1 and not last["wrong"] and last["last"] == os.uname().release and last["secrets"] == 1 and not left,
-          f"the machine ended between commit and release: the original goes on, {last['answered']} requests, none lost, longest wait {last['longest_ms']} ms {said[-2:] if last['wrong'] or left else ''} {last['wrong'] or ''} {left}")
+# The machine ends exactly between the commit and the release. The copy never spoke, so the original goes on by itself.
+world = World()
+halted = subprocess.Popen([a.transplant, "move", "ledger"], env=dict(os.environ, TRANSPLANT_WORKER="1", TRANSPLANT_HALT="commit:before"), stderr=subprocess.PIPE, text=True)
+while open(f"/proc/{halted.pid}/stat").read().rsplit(")", 1)[1].split()[0] != "T":
+    time.sleep(0.02)
+sh(f"vx machine stop {json.loads(run('status').stdout)[0]['MachineID']} --force --wait")
+os.kill(halted.pid, signal.SIGCONT)
+said = halted.communicate()[1].strip().splitlines()
+time.sleep(1)
+last = world.end()
+left = sh("nft list tables | grep transplant_; ip -o link | grep ' tp[0-9a-f]'; ls /var/lib/transplant/*/journal.json 2>/dev/null; vx machine list --json | jq -r '.machines[].name'", check=False)
+check(halted.returncode == 1 and not last["wrong"] and last["last"] == os.uname().release and last["secrets"] == 1 and not left,
+      f"the machine ended between commit and release: the original goes on, {last['answered']} requests, none lost, longest wait {last['longest_ms']} ms {said[-2:] if last['wrong'] or left else ''} {last['wrong'] or ''} {left}")
 
-    # The same after the copy has spoken. Now the original must stay silent, and the machine brings the copy back.
-    world = World()
-    subprocess.run([a.transplant, "move", "ledger"], env=dict(os.environ, TRANSPLANT_WORKER="1", TRANSPLANT_DIE="release:after"), capture_output=True)
-    m = json.loads(run("status").stdout)[0]["MachineID"]
-    sh(f"vx machine stop {m} --force --wait")
-    r = run("recover")
-    world.clients.kill()
-    silent = sh(f"ip netns exec outside python3 {here}/ask.py 192.0.2.1")
-    sh(f"vx machine start {m} --wait")
-    again = run("recover")
-    answer = patient()
-    check(r.returncode == 1 and "cannot go on" in r.stderr and silent.startswith("nobody") and again.returncode == 0 and len(answer.split()) == 6 and answer.split()[4] != os.uname().release,
-          f"the machine ended after the copy spoke: the original keeps silent ({silent}), and the machine started again answers ({answer}) {again.stderr if again.returncode else ''}")
-    run("forget", "ledger")
-    drop(a, m)
+# The same after the copy has spoken. Now the original must stay silent, and the machine brings the copy back.
+world = World()
+subprocess.run([a.transplant, "move", "ledger"], env=dict(os.environ, TRANSPLANT_WORKER="1", TRANSPLANT_DIE="release:after"), capture_output=True)
+m = json.loads(run("status").stdout)[0]["MachineID"]
+sh(f"vx machine stop {m} --force --wait")
+r = run("recover")
+world.clients.kill()
+silent = sh(f"ip netns exec outside python3 {here}/ask.py 192.0.2.1")
+sh(f"vx machine start {m} --wait")
+again = run("recover")
+answer = patient()
+check(r.returncode == 1 and "cannot go on" in r.stderr and silent.startswith("nobody") and again.returncode == 0 and len(answer.split()) == 6 and answer.split()[4] != os.uname().release,
+      f"the machine ended after the copy spoke: the original keeps silent ({silent}), and the machine started again answers ({answer}) {again.stderr if again.returncode else ''}")
+run("forget", "ledger")
+drop(m)
+
+# A fork that is killed when it is done, and then this host loses its gate, as in a restart. The address stays with the original.
+world = World()
+subprocess.run([a.transplant, "fork", "ledger"], env=dict(os.environ, TRANSPLANT_WORKER="1", TRANSPLANT_DIE="fork:after"), capture_output=True)
+owner = json.loads(run("status").stdout)[0]["Owner"]
+sh("for f in netdev inet bridge; do nft delete table $f transplant_$(docker inspect -f '{{.Id}}' ledger | cut -c-12); done", check=False)
+r = run("recover")
+last = world.end()
+check(owner == "nobody" and r.returncode == 0 and not last["wrong"] and last["last"] == os.uname().release and "[]" in run("status").stdout,
+      f"a fork that was killed and lost its gate leaves the address with the original: {last['answered']} requests, {last['wrong'] or 'none lost'} {r.stderr if r.returncode else ''}")
+
+# virtax fails while the disk is made that machines start from. A CRIU with one byte more counts as another version of it.
+def names():
+    return sorted(sh(f"vx {kind} list --json | jq -r '.{kind}s[].name'") for kind in ("disk", "machine"))
+
+
+with tempfile.TemporaryDirectory() as odd:
+    sh(f"cp {os.path.dirname(a.transplant)}/criu {odd}/criu; echo >> {odd}/criu; printf '#!/bin/sh\\ncase \"$1 $2\" in \"machine exec\") echo no luck >&2; exit 1;; esac; exec {sh('command -v vx')} \"$@\"\\n' > {odd}/vx; chmod +x {odd}/vx")
+    before = names()
+    r = subprocess.run([a.transplant, "move", "ledger", "--criu", f"{odd}/criu"], capture_output=True, text=True, env=dict(os.environ, PATH=f"{odd}:{os.environ['PATH']}"))
+    check(r.returncode == 1 and "no luck" in r.stderr and names() == before, f"a first move that fails leaves nothing in virtax: {r.stderr.strip().splitlines()[-1]} {names() if names() != before else ''}")
+sh("docker rm -f ledger")
 print(json.dumps({"failed": len(wrong)}))
 sys.exit(1 if wrong else 0)

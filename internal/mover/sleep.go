@@ -27,10 +27,25 @@ func connections(n int) string {
 	return fmt.Sprintf("%d connections", n)
 }
 
-var errBusy = errors.New("somebody waits for an answer from it")
+var (
+	errBusy   = errors.New("somebody waits for an answer from it")
+	errUnsaid = errors.New("what it said last has not arrived everywhere")
+)
 
-// fallAsleep puts the container's machine to sleep. If it turns out that somebody waits for an answer, it does not, unless it must.
+// fallAsleep puts the container's machine to sleep. If it turns out that somebody waits for an answer, it does not, unless it
+// must. The gate may have closed on an answer that was on its way. A machine that sleeps cannot send it again, so then the
+// gate opens for a moment, and it is tried again.
 func (j *journal) fallAsleep(ctx context.Context, must bool) error {
+	for try := 1; ; try++ {
+		err := j.fallAsleepNow(ctx, must, try == 10 && must)
+		if !errors.Is(err, errUnsaid) || try == 10 {
+			return err
+		}
+		time.Sleep(300 * time.Millisecond) // TCP sends it again after a fifth of a second
+	}
+}
+
+func (j *journal) fallAsleepNow(ctx context.Context, must, whatever bool) error {
 	c := &j.Container
 	die("hush", "before")
 	if err := c.hush(ctx); err != nil {
@@ -38,10 +53,11 @@ func (j *journal) fallAsleep(ctx context.Context, must bool) error {
 	}
 	var all []tcp.Connection
 	err := j.Machine.client().Call(ctx, "connections", struct{}{}, &all)
-	if err == nil && !must {
-		if n := len(slices.DeleteFunc(slices.Clone(all), func(c tcp.Connection) bool { return !c.Asked })); n > 0 {
-			err = fmt.Errorf("%w: on %d of its %d connections the client spoke last", errBusy, n, len(all))
-		}
+	if n := count(all, func(c tcp.Connection) bool { return c.Unsaid > 0 }); err == nil && n > 0 && !whatever {
+		err = fmt.Errorf("%w: on %d of its %d connections", errUnsaid, n, len(all))
+	}
+	if n := count(all, func(c tcp.Connection) bool { return c.Asked }); err == nil && n > 0 && !must {
+		err = fmt.Errorf("%w: on %d of its %d connections the client spoke last", errBusy, n, len(all))
 	}
 	if err == nil {
 		j.Asleep = &asleep{Since: time.Now(), Connections: all}
@@ -49,13 +65,27 @@ func (j *journal) fallAsleep(ctx context.Context, must bool) error {
 	}
 	die("hush", "after")
 	if err == nil {
-		err = vx(ctx, nil, "machine", "hibernate", j.Machine.ID, "--wait")
+		// Whoever wants something from it waits meanwhile. If virtax cannot do it soon, it stays awake.
+		limited, cancel := context.WithTimeoutCause(ctx, time.Minute, errors.New("virtax did not put it away within a minute"))
+		if err = vx(limited, nil, "machine", "hibernate", j.Machine.ID, "--wait"); err != nil && limited.Err() != nil {
+			err = context.Cause(limited)
+		}
+		cancel()
 	}
 	die("hibernate", "after")
 	if err != nil {
 		return errors.Join(err, j.wake(context.WithoutCancel(ctx)))
 	}
 	return nil
+}
+
+func count(all []tcp.Connection, is func(tcp.Connection) bool) (n int) {
+	for _, c := range all {
+		if is(c) {
+			n++
+		}
+	}
+	return n
 }
 
 // wake makes the container go on, wherever it was on its way to sleep or back. It may be repeated.
@@ -65,7 +95,9 @@ func (j *journal) wake(ctx context.Context) error {
 		return err
 	}
 	if now.Phase == "hibernated" || now.Wanted == "hibernated" {
-		if err := vx(ctx, nil, "machine", "wake", j.Machine.ID, "--wait"); err != nil {
+		limited, cancel := context.WithTimeout(ctx, time.Minute) // and then again, see watcher
+		defer cancel()
+		if err := vx(limited, nil, "machine", "wake", j.Machine.ID, "--wait"); err != nil {
 			return err
 		}
 	}
@@ -95,7 +127,7 @@ func Sleep(ctx context.Context, name string, after time.Duration, must bool, say
 		return nil
 	}
 	began := time.Now()
-	if err := j.fallAsleep(ctx, must); errors.Is(err, errBusy) {
+	if err := j.fallAsleep(ctx, must); errors.Is(err, errBusy) || errors.Is(err, errUnsaid) {
 		return fmt.Errorf("%s stays awake: %w. To put it to sleep all the same, say --now", name, err)
 	} else if err != nil {
 		return err

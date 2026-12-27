@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -24,8 +25,6 @@ import (
 
 type Options struct {
 	Container  string
-	To         string // the address of a machine whose agent runs already. Empty: make a virtax machine
-	TokenFile  string
 	Machine    string // the new machine's name
 	Network    string // the virtax network it joins
 	Range      string // of public ports, for a host that is no virtax worker. Empty: the first
@@ -55,6 +54,8 @@ type Result struct {
 	Processes  int     `json:"processes"`
 	Rounds     []Round `json:"rounds"`
 	FilesBytes []int64 `json:"files_bytes"` // each pass, the last one while the container stood still
+	FilesRead  []int64 `json:"files_read"`  // the same, to find out what has changed
+	FilesWhole int64   `json:"-"`
 	Steps      []Step  `json:"steps"`
 	Retries    int     `json:"retries,omitempty"`
 	// What the step "copy" was made of. The files go beside the memory, and the small images after it.
@@ -92,7 +93,8 @@ type move struct {
 	agent  wire.Client
 	files  *mirror.Sender
 	mapped map[mirror.Place]bool
-	still  bool // the container stands still, or soon will
+	still  bool      // the container stands still, or soon will
+	held   time.Time // since when it does
 	r      Result
 }
 
@@ -130,7 +132,7 @@ func Move(ctx context.Context, o Options) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	held, err := lock(c.dir(), 0)
+	held, err := claim(c.dir(), 0)
 	if err != nil {
 		return nil, err
 	}
@@ -139,13 +141,17 @@ func Move(ctx context.Context, o Options) (*Result, error) {
 		return nil, fmt.Errorf("an earlier move of %s did not end. Run: transplant recover", c.Name)
 	}
 	if err := c.addressIsFree(ctx); err != nil {
-		return nil, err
+		return nil, errors.Join(err, c.remove())
 	}
 	trees, err := c.open()
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", c.Name, err)
+		return nil, errors.Join(fmt.Errorf("%s: %w", c.Name, err), c.remove())
 	}
 	m := &move{Options: o, c: c, files: mirror.NewSender(trees...), mapped: map[mirror.Place]bool{}}
+	if seen, err := mirror.Follow(c.table()); err == nil {
+		defer seen.Close()
+		m.files.Seen = seen
+	}
 	m.j = &journal{Container: *c, Boot: bootID(), Mover: os.Getpid(), Since: started(os.Getpid())}
 	m.r = Result{Container: c.Name, Rehearsal: o.Rehearse, container: c}
 	if err := os.RemoveAll(c.scratch()); err != nil {
@@ -178,9 +184,10 @@ func Move(ctx context.Context, o Options) (*Result, error) {
 		return nil, errors.Join(err, fmt.Errorf("undo: %w. Run: transplant recover", uerr))
 	}
 	if err == nil && o.Fork {
+		m.r.HeldMS = ms(m.j.runs.Sub(m.held))
 		m.r.by = x
 		if m.r.Fork, err = open(ctx, c, x, &x, x.Mark); err != nil {
-			return nil, errors.Join(err, remove(context.WithoutCancel(ctx), x.label()), remove(context.WithoutCancel(ctx), "transplant-fork="+x.Mark))
+			return nil, errors.Join(err, abandon(ctx, x.label()), abandon(ctx, "transplant-fork="+x.Mark))
 		}
 		return &m.r, remove(ctx, x.label(), "port") // those were for the move
 	}
@@ -221,7 +228,7 @@ func (m *move) run(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		p := wire.Prepare{Move: m.j.Machine.Mark, Name: c.Name, Spec: c.Spec, Cgroup: c.Cgroup, Trees: c.Trees, Ports: c.Ports, Private: c.Private, Names: c.Names, Restart: c.Restart.Name, Retries: c.Restart.MaximumRetryCount, StopSignal: c.Stop, OldHost: m.j.Machine.Host, Machine: m.j.Machine.Address, Keep: !m.j.Machine.Made}
+		p := wire.Prepare{Move: m.j.Machine.Mark, Name: c.Name, Spec: c.Spec, Cgroup: c.Cgroup, Trees: c.Trees, Ports: c.Ports, Private: c.Private, Names: c.Names, Restart: c.Restart.Name, Retries: c.Restart.MaximumRetryCount, StopSignal: c.Stop, OldHost: m.j.Machine.Host, Machine: m.j.Machine.Address}
 		p.Tunnel, _ = strconv.Atoi(port)
 		for _, l := range c.Links {
 			p.Nets = append(p.Nets, l.Net)
@@ -235,6 +242,8 @@ func (m *move) run(ctx context.Context) error {
 		return err
 	}
 
+	ctx, enough := m.watch(ctx)
+	defer enough()
 	// What the restore will need, the machine fetches from its host while files come in.
 	warmed := make(chan error, 1)
 	go func() {
@@ -260,6 +269,9 @@ func (m *move) run(ctx context.Context) error {
 		return err
 	}
 	say("files: %s while it runs", size(m.r.FilesBytes[0]))
+	if m.r.FilesWhole > 256<<20 {
+		say("  %s of them in large files, which have to be read again while it stands still, because this host cannot tell what is written to them", size(m.r.FilesWhole))
+	}
 
 	last := 0
 	if !m.NoPrecopy {
@@ -299,6 +311,7 @@ func (m *move) run(ctx context.Context) error {
 			return err
 		}
 	}
+	enough() // from here on there is a limit to all of it
 	if err = m.step("hold", func() error { return c.holdNew(limited) }); err != nil {
 		return err
 	}
@@ -324,6 +337,7 @@ func (m *move) run(ctx context.Context) error {
 		}
 		time.Sleep(wait)
 	}
+	m.held = began
 	// The gate closes after the container has stopped, not before. What it had already written still gets out and is
 	// acknowledged. Lost here, it would be sent again only a full second after the restore: a restored connection does not
 	// know yet how fast the other side answers.
@@ -341,7 +355,7 @@ func (m *move) run(ctx context.Context) error {
 		next := *m.j
 		next.Step = "commit"
 		go func() {
-			if m.Rehearse {
+			if m.Rehearse || m.Fork { // nothing is committed
 				written <- nil
 				return
 			}
@@ -366,18 +380,15 @@ func (m *move) run(ctx context.Context) error {
 	if limited.Err() != nil {
 		return context.Cause(limited)
 	}
+	m.r.HeldMS = ms(time.Since(began))
 	if m.Rehearse {
-		m.r.HeldMS = ms(time.Since(began))
 		say("rehearsal: the copy runs in the machine with %s, after %.0f ms. Now it is given up", processes(back.Processes), m.r.HeldMS)
 		return nil
 	}
-
 	if m.Fork {
-		if err := m.agent.Call(limited, "fork", wire.Which{Move: m.j.Machine.Mark}, nil); err != nil {
-			return err
-		}
-		m.r.HeldMS = ms(time.Since(began))
-		return nil
+		err := m.agent.Call(limited, "fork", wire.Which{Move: m.j.Machine.Mark}, nil)
+		die("fork", "after")
+		return err
 	}
 
 	// Nothing may interrupt what follows, not even the user.
@@ -407,25 +418,8 @@ func pathTo(ctx context.Context, address string) (self, device string, err error
 }
 
 func (m *move) reachMachine(ctx context.Context) error {
-	token := ""
-	if m.To == "" {
-		if err := m.makeMachine(ctx); err != nil {
-			return err
-		}
-		token = m.j.Machine.Token
-	} else {
-		raw, err := os.ReadFile(m.TokenFile)
-		if err != nil {
-			return err
-		}
-		token = strings.TrimSpace(string(raw))
-		m.j.Machine = machine{Name: m.To, Address: m.To, Token: token, Mark: newToken()[:16]}
-		if err := m.reachable(ctx); err != nil {
-			return err
-		}
-		if err := m.j.write(); err != nil {
-			return err
-		}
+	if err := m.makeMachine(ctx); err != nil {
+		return err
 	}
 	m.agent = m.j.Machine.client()
 	// The machine runs. Its agent may need a moment more.
@@ -447,23 +441,37 @@ func size(bytes int64) string {
 	return fmt.Sprintf("%d MiB", bytes>>20)
 }
 
+// watch makes sure, until it is told to stop, that the machine lives and that its disk still does what it is asked. virtax
+// lets writes wait without an end while its storage pool has no room.
+func (m *move) watch(ctx context.Context) (watched context.Context, stop func()) {
+	watched, dead := context.WithCancelCause(ctx)
+	asking, enough := context.WithCancel(watched)
+	var all sync.WaitGroup
+	all.Go(func() {
+		for asking.Err() == nil {
+			var now wire.Status
+			if err := m.agent.Call(asking, "status", struct{}{}, &now); err != nil && asking.Err() == nil {
+				dead(err)
+			} else if now.Stuck > time.Minute {
+				dead(fmt.Errorf("the machine's disk has not finished anything for %s. Is virtax's storage pool full? vx node list --json shows poolFree", now.Stuck.Round(time.Second)))
+			}
+			select {
+			case <-asking.Done():
+			case <-time.After(time.Second):
+			}
+		}
+	})
+	return watched, func() {
+		enough()
+		all.Wait()
+	}
+}
+
 // stream sends a pass of files over a connection of its own and waits until the machine has all of it.
 func (m *move) stream(ctx context.Context, what wire.Files, send func(io.Writer) error) error {
 	agent := m.agent
 	if !m.still {
-		// While the program runs, a slow disk over there may take its time. So whether the machine lives has to be asked.
-		agent.Patient = true
-		watched, dead := context.WithCancelCause(ctx)
-		defer dead(nil)
-		ctx = watched
-		go func() {
-			for watched.Err() == nil {
-				if err := m.agent.Call(watched, "status", struct{}{}, nil); err != nil {
-					dead(err)
-				}
-				time.Sleep(time.Second)
-			}
-		}()
+		agent.Patient = true // while the program runs, a slow disk over there may take its time. See watch
 	}
 	conn, err := agent.Stream(ctx, "files", what)
 	if err != nil {
@@ -513,6 +521,7 @@ func (m *move) sendFiles(ctx context.Context) error {
 	}()
 	var sent mirror.Sent
 	err := m.stream(ctx, wire.Files{}, func(w io.Writer) (err error) {
+		m.files.Still = m.still
 		sent, err = m.files.Pass(w, suspect)
 		return err
 	})
@@ -520,7 +529,7 @@ func (m *move) sendFiles(ctx context.Context) error {
 	if err = errors.Join(err, <-looked); err != nil {
 		return err
 	}
-	m.r.FilesBytes = append(m.r.FilesBytes, sent.Bytes)
+	m.r.FilesBytes, m.r.FilesRead, m.r.FilesWhole = append(m.r.FilesBytes, sent.Bytes), append(m.r.FilesRead, sent.Read), sent.Whole
 	return nil
 }
 
@@ -590,6 +599,7 @@ func (m *move) pause(ctx context.Context) (since time.Time, err error) {
 
 // goodMoment waits until all processes can be stopped at once. One that waits for the disk cannot be stopped before the disk is
 // done, and all others would stand still for it meanwhile. So this tries it, for 20 ms at most, and lets them run again.
+// Here it is Docker that stops them. When CRIU does, before each round of copying, it goes about it the same way: patch 0009.
 func (c *container) goodMoment(ctx context.Context, patience time.Duration) error {
 	dir, rest := filepath.Join("/sys/fs/cgroup", c.Cgroup), 30*time.Millisecond
 	for end := time.Now().Add(patience); time.Now().Before(end); rest = min(2*rest, 500*time.Millisecond) {

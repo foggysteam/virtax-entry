@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net"
 	"os"
 	"os/exec"
@@ -16,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -42,8 +42,10 @@ type agent struct {
 	pages map[int]chan error
 	ports map[int]net.Listener
 	names []io.Closer
-	left  *state // of a copy whose machine ended before it was released
+	known atomic.Pointer[map[string][]string] // the containers that it finds by name, and where
+	left  *state                              // of a copy whose machine ended before it was released
 	leapt time.Duration
+	disks disks
 	warmth
 }
 
@@ -52,7 +54,7 @@ func images(round int) string   { return at("images", strconv.Itoa(round)) }
 
 // Agent serves the mover until it is killed.
 func Agent() error {
-	a := &agent{pages: map[int]chan error{}, ports: map[int]net.Listener{}}
+	a := &agent{pages: map[int]chan error{}, ports: map[int]net.Listener{}, disks: disks{}}
 	if raw, err := os.ReadFile(at("state.json")); err == nil {
 		var s state
 		runs := containerPID() > 0
@@ -182,7 +184,7 @@ func (a *agent) do(conn *net.TCPConn, q wire.Request) (any, error) {
 	ready := func() error { return wire.Write(conn, wire.Reply{}) }
 	a.mu.Lock()
 	s := a.state
-	over := s != nil && s.Released && !slices.Contains([]string{"status", "release", "idle", "connections", "settle"}, q.Op) && !(q.Op == "drop" && s.Keep && !s.Fork)
+	over := s != nil && s.Released && !slices.Contains([]string{"status", "release", "idle", "connections", "settle", "names"}, q.Op)
 	a.mu.Unlock()
 	if over {
 		return nil, errors.New("the container lives here now, and this machine takes no more orders")
@@ -266,14 +268,14 @@ func (a *agent) do(conn *net.TCPConn, q wire.Request) (any, error) {
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		return nil, a.startFork(ctx, args)
-	case "drop":
-		args, err := decode[wire.Which](q.Args)
+	case "status":
+		return a.status(ctx)
+	case "names":
+		args, err := decode[map[string][]string](q.Args)
 		if err != nil {
 			return nil, err
 		}
-		return nil, a.drop(ctx, args)
-	case "status":
-		return a.status(ctx)
+		return nil, a.rename(args)
 	case "idle", "connections", "settle":
 		a.mu.Lock()
 		defer a.mu.Unlock()
@@ -533,36 +535,42 @@ func processes(cgroup string) ([]string, error) {
 	return pids, err
 }
 
+// disks keeps in mind when each disk was last seen to have finished something, or to have nothing to do.
+type disks map[string]struct {
+	finished string
+	at       time.Time
+}
+
+// stuck says for how long there is a disk that finishes nothing, although it was asked to.
+func (d disks) stuck(diskstats string, now time.Time) (longest time.Duration) {
+	for line := range strings.Lines(diskstats) {
+		f := strings.Fields(line)
+		if len(f) < 12 {
+			continue
+		}
+		name, finished, waiting := f[2], f[3]+" "+f[7], f[11]
+		last := d[name]
+		if waiting == "0" || finished != last.finished {
+			last.finished, last.at = finished, now
+			d[name] = last
+		}
+		longest = max(longest, now.Sub(last.at))
+	}
+	return longest
+}
+
 func (a *agent) status(ctx context.Context) (*wire.Status, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	s := &wire.Status{}
+	if raw, err := os.ReadFile("/proc/diskstats"); err == nil {
+		s.Stuck = a.disks.stuck(string(raw), time.Now())
+	}
 	if a.state != nil {
 		s.Move, s.Name, s.Released, s.Fork, s.PID = a.state.Move, a.state.Name, a.state.Released, a.state.Fork, containerPID()
 		s.Running = s.PID > 0 && unix.Kill(s.PID, 0) == nil
 	}
 	return s, nil
-}
-
-// drop removes the copy. The mover asks for it when it gives a move up in a machine it did not make itself.
-func (a *agent) drop(ctx context.Context, args wire.Which) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.state == nil || a.state.Move != args.Move {
-		return nil // nothing of that move is here. What another one brought stays
-	}
-	os.Remove(pidFile) // first: the machine must not end with the copy
-	run.Out(ctx, "runc", "delete", "--force", a.state.Name)
-	a.stopNames()
-	a.disconnect(ctx)
-	for port, l := range a.ports {
-		l.Close()
-		delete(a.ports, port)
-	}
-	a.warmth.spend(math.MaxInt64)
-	a.state = nil
-	os.Remove(at("state.json"))
-	return clean()
 }
 
 // disconnect takes the container's network away.

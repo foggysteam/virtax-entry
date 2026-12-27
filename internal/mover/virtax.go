@@ -34,7 +34,6 @@ type machine struct {
 	Name    string
 	Address string
 	Token   string
-	Made    bool   // by this move, so it goes with it
 	Mark    string // the move's own mark on what it brings. It is a label in virtax, where names need not be unique
 	Agent   string // host:port where this host reaches its agent
 	Tunnel  string // host:port where the tunnels lead. Both ends use the same port
@@ -56,7 +55,7 @@ func (m *move) reachable(ctx context.Context) error {
 	x.Agent, x.Tunnel = fmt.Sprintf("%s:%d", x.Address, wire.Port), fmt.Sprintf("%s:%d", x.Address, wire.Tunnel)
 	self, device, err := pathTo(ctx, x.Address)
 	x.Host = self
-	if err != nil || !x.Made || strings.HasPrefix(device, "virtax") {
+	if err != nil || strings.HasPrefix(device, "virtax") {
 		return err
 	}
 	var all struct {
@@ -131,8 +130,9 @@ func (m *move) network(ctx context.Context) (string, error) {
 	return n.ID, vx(ctx, &n, "network", "create", "--name", m.Network)
 }
 
-// landingDisk finds the prepared disk for these versions of the two programs, or makes it. It is made once.
-func (m *move) landingDisk(ctx context.Context, network string) (string, error) {
+// landingDisk finds the prepared disk for these versions of the two programs, or makes it. It is made once, and of two moves
+// that need it at the same time, one waits for the other.
+func (m *move) landingDisk(ctx context.Context, network string) (_ string, err error) {
 	self, err := os.Executable()
 	if err != nil {
 		return "", err
@@ -151,6 +151,11 @@ func (m *move) landingDisk(ctx context.Context, network string) (string, error) 
 		}
 	}
 	name := "transplant-" + hex.EncodeToString(sum.Sum(nil))[:12]
+	held, err := claim(filepath.Join(journals, "disk"), 10*time.Minute)
+	if err != nil {
+		return "", err
+	}
+	defer held.Close()
 	var all struct{ Disks []named }
 	if err := vx(ctx, &all, "disk", "list"); err != nil {
 		return "", err
@@ -161,14 +166,30 @@ func (m *move) landingDisk(ctx context.Context, network string) (string, error) 
 		}
 	}
 	m.Say("making the disk that machines start from, once")
+	label := "transplant-disk=" + newToken()[:16]
+	note := filepath.Join(journals, "disk", "unfinished")
+	if left, err := os.ReadFile(note); err == nil { // by one that was killed
+		if err := remove(ctx, string(left)); err != nil {
+			return "", err
+		}
+	}
+	if err := os.WriteFile(note, []byte(label), 0o600); err != nil {
+		return "", err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, abandon(ctx, label))
+		}
+		os.Remove(note)
+	}()
 	var disk, builder named
-	if err := vx(ctx, &disk, "disk", "from-image", baseImage, "--name", name+"-unfinished"); err != nil {
+	if err := vx(ctx, &disk, "disk", "from-image", baseImage, "--name", name+"-unfinished", "--label", label); err != nil {
 		return "", err
 	}
 	if err := vx(ctx, nil, "disk", "wait", disk.ID); err != nil {
 		return "", err
 	}
-	if err := vx(ctx, &builder, "machine", "create", disk.ID, "--name", name+"-builder", "--cpus", "2", "--memory", "1G", "--net", "eth0="+network, "--wait", "--", "sleep", "infinity"); err != nil {
+	if err := vx(ctx, &builder, "machine", "create", disk.ID, "--name", name+"-builder", "--label", label, "--cpus", "2", "--memory", "1G", "--net", "eth0="+network, "--wait", "--", "sleep", "infinity"); err != nil {
 		return "", err
 	}
 	// Its writes need not reach the disk one by one, because until the machine has stopped nobody uses it. Others wait less then.
@@ -189,7 +210,15 @@ func (m *move) landingDisk(ctx context.Context, network string) (string, error) 
 		return "", err
 	}
 	// The name says that it is complete, so it comes last.
-	return disk.ID, vx(ctx, nil, "disk", "update", disk.ID, "--name", name)
+	if err := vx(ctx, nil, "disk", "update", disk.ID, "--name", name); err != nil {
+		return "", err
+	}
+	// The one that this host had made for an earlier version is of no use any more.
+	made := filepath.Join(journals, "disk", "made")
+	if old, err := os.ReadFile(made); err == nil {
+		vx(ctx, nil, "disk", "remove", string(old))
+	}
+	return disk.ID, os.WriteFile(made, []byte(disk.ID), 0o600)
 }
 
 func (m *move) makeMachine(ctx context.Context) error {
@@ -205,7 +234,7 @@ func (m *move) makeMachine(ctx context.Context) error {
 	if x.Name = m.Machine; x.Name == "" {
 		x.Name = m.c.Name + "-" + newToken()[:6]
 	}
-	x.Token, x.Made, x.Mark = newToken(), true, newToken()[:16]
+	x.Token, x.Mark = newToken(), newToken()[:16]
 	// The journal first: if this process dies while the machine is made, recovery finds the machine by its mark.
 	if err := m.j.write(); err != nil {
 		return err
@@ -324,13 +353,10 @@ func (x *machine) started(ctx context.Context) error {
 
 func (x machine) label() string { return "transplant=" + x.Mark }
 
-// giveUp removes the copy, and the machine too if the move made it.
+// giveUp removes all that a move made in virtax.
 func (x machine) giveUp(ctx context.Context) error {
-	if x.Name == "" || x.Made && x.Mark == "" {
+	if x.Mark == "" {
 		return nil
 	}
-	if !x.Made {
-		return x.client().Call(ctx, "drop", wire.Which{Move: x.Mark}, nil)
-	}
-	return remove(ctx, x.label())
+	return abandon(ctx, x.label())
 }

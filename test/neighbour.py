@@ -58,7 +58,7 @@ for name, program, flags in [("the disk, and a rehearsal", w[1], None) for w in 
         print("      payments in each second:", " ".join(str(paid.get(s, 0)) for s in range(-3, int(ended - began) + 4)), flush=True)
         print("      steps in ms:", steps, flush=True)
     if flags is not None:
-        drop(a, m["machine"])
+        drop(m["machine"])
         sh(f"{a.transplant} forget {db}")
     sh(f"{compose} down -v --timeout 1")
 print(json.dumps({"failed": failed}))

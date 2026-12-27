@@ -16,6 +16,7 @@ type Connection struct {
 	Here, There netip.AddrPort
 	Acked       uint32 // up to here the other side has confirmed what it was sent
 	Next        uint32 // the next byte to send has this number
+	Unsaid      int    // so many bytes were written that the other side has not confirmed, sent or not
 	Expects     uint32 // and the next one to receive this
 	Window      uint16 // how much more it takes, in the form that packets say it
 	Asked       bool   // the other side spoke last, so it may wait for an answer
@@ -88,7 +89,7 @@ func Look(fd int) (*Connection, error) {
 		if err != nil {
 			return err
 		}
-		c.Acked, c.Next, c.Expects = ends[0]-uint32(unacked), ends[0]-uint32(unsent), ends[1]
+		c.Acked, c.Next, c.Expects, c.Unsaid = ends[0]-uint32(unacked), ends[0]-uint32(unsent), ends[1], unacked
 		var window struct{ SndWl1, SndWnd, MaxWindow, Takes, Since uint32 } // struct tcp_repair_window
 		size := uint32(unsafe.Sizeof(window))
 		if _, _, e := unix.Syscall6(unix.SYS_GETSOCKOPT, uintptr(fd), unix.IPPROTO_TCP, unix.TCP_REPAIR_WINDOW, uintptr(unsafe.Pointer(&window)), uintptr(unsafe.Pointer(&size)), 0); e != 0 {
@@ -239,8 +240,10 @@ func (c Connection) Answer(probe Segment) (Segment, bool) {
 	return Segment{From: c.Here, To: c.There, Seq: c.Next, Ack: c.Expects, Flags: ACK, Window: c.Window, Stamped: probe.Stamped, Sent: probe.Saw, Saw: probe.Sent}, true
 }
 
-// Says is whether a segment tells this side anything that it does not know yet.
+// Says is whether a segment tells this side anything that it does not know yet, or asks for more than Answer can give. Who
+// sends old data again has not heard that it arrived.
 func (c Connection) Says(s Segment) bool {
 	old := int32(s.Seq+uint32(s.Data)-c.Expects) <= 0 // all that it carries was received before
-	return s.Flags&(SYN|FIN|RST) != 0 || !old || int32(s.Ack-c.Acked) > 0
+	probe := s.Data == 0 || s.Data == 1 && s.Seq == c.Expects-1
+	return s.Flags&(SYN|FIN|RST) != 0 || !old || !probe || int32(s.Ack-c.Acked) > 0
 }

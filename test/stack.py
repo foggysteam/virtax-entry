@@ -9,7 +9,7 @@ p = argparse.ArgumentParser()
 p.add_argument("--transplant", default=os.path.join(here, "..", "out", "transplant"))
 p.add_argument("flags", nargs="*")
 a = p.parse_args()
-virtax, wrong = "--to" not in a.flags, []
+wrong = []
 
 # In a container of the same stack: asks web by name, one visitor on a new connection each time and one on a connection that it
 # keeps, and prints what they saw when told to. The longest wait counts a visit that still waits.
@@ -69,7 +69,7 @@ def look():
 def get(path):
     """From this host, through the published port."""
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:8080/{path}", timeout=5 if virtax else 15) as r:
+        with urllib.request.urlopen(f"http://127.0.0.1:8080/{path}", timeout=5) as r:
             return json.loads(r.read())
     except (OSError, http.client.HTTPException):
         return {}
@@ -97,7 +97,7 @@ def back(old, what, limit=60):
     raise SystemExit(1)
 
 
-sh("docker rm -f web store visitor; docker network rm shop", check=False)
+sh("docker rm -f web store other visitor; docker network rm shop", check=False)
 sh("docker network create shop")
 sh("docker run -d --name store --network shop redis:8-alpine --save '' --appendonly no")
 sh(f"docker run -d --name web --network shop --restart always -p 8080:80 -v {here}/apps/web.py:/web.py:ro python:3.13-alpine python -u /web.py")
@@ -133,27 +133,33 @@ seen = visits(1.5)
 check(seen["answers"] > 20 and not seen["errors"], f"after it: {seen['answers']} answers in 1.5 s, web finds the store and the visitor finds web {seen['errors'][:3]}")
 found = {n: get(f"find/{n}").get("found") for n in ("store", "STORE", "web", "nobody.invalid", "example.com")}
 check(found["store"] and found["store"] == found["STORE"] == sh("docker inspect -f '{{.NetworkSettings.Networks.shop.IPAddress}}' store") and
-      str(found["nobody.invalid"]).startswith("error") and (not virtax or found["example.com"][0].isdigit()), f"names within the machine: {found}")
+      str(found["nobody.invalid"]).startswith("error") and found["example.com"][0].isdigit(), f"names within the machine: {found}")
+
+# The store is made anew, and somebody else has its address by then.
+sh("docker rm -f store; docker run -d --name other --network shop redis:8-alpine; docker run -d --name store --network shop redis:8-alpine --save '' --appendonly no")
+r = subprocess.run([a.transplant, "recover"], capture_output=True, text=True)
+moved_to, got, count = sh("docker inspect -f '{{.NetworkSettings.Networks.shop.IPAddress}}' store"), get("find/store").get("found"), get("count")
+check(got == moved_to != found["store"] and count.get("count") == 1, f"its store was made anew at {moved_to} and not {found['store']}, and it finds the new one: {got} {count} {r.stderr.strip()}")
+visits()
 
 life = now["life"]
 get("end/3")
 life = back(life, "web ended by itself")
-if virtax:
-    m = result["machine"]
-    get("keep/stop")
-    notes.append("stop")
-    sh(f"vx machine stop {m} --wait && vx machine start {m} --wait")
-    life = back(life, "its machine stopped and started")
-    get("keep/power")
-    notes.append("power")
-    sh(f"vx machine stop {m} --force --wait && vx machine start {m} --wait")
-    life = back(life, "its machine lost its power and started")
+m = result["machine"]
+get("keep/stop")
+notes.append("stop")
+sh(f"vx machine stop {m} --wait && vx machine start {m} --wait")
+life = back(life, "its machine stopped and started")
+get("keep/power")
+notes.append("power")
+sh(f"vx machine stop {m} --force --wait && vx machine start {m} --wait")
+life = back(life, "its machine lost its power and started")
 
 visitor.kill()
 sh("docker rm -f visitor", check=False)
 r = subprocess.run([a.transplant, "forget", "web"], capture_output=True, text=True)
 check(r.returncode == 0, f"forget {r.stderr}")
-drop(a, result["machine"])
-sh("docker rm -f web store; docker network rm shop", check=False)
+drop(result["machine"])
+sh("docker rm -f web store other; docker network rm shop", check=False)
 print(json.dumps({"failed": len(wrong)}))
 sys.exit(1 if wrong else 0)

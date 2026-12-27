@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -27,6 +28,8 @@ type link struct {
 	Bridge    string
 	BridgeMTU int
 	Tunnel    string // the tunnel that takes the veth's place on the bridge
+	Network   string // what Docker calls the network, and the container on it
+	Names     []string
 }
 
 func (l link) ip() string { ip, _, _ := strings.Cut(l.Address, "/"); return ip }
@@ -39,9 +42,10 @@ type container struct {
 	Trees    []wire.Tree
 	Sources  []string // where Trees are on this host
 	Links    []link
-	Ports    []int    // published to the outside
-	Private  []int    // exposed only, or published to this host alone
-	Opened   []opened // where this host's own ports lead to it
+	Ports    []int                // published to the outside
+	Private  []int                // exposed only, or published to this host alone
+	Opened   map[string][]binding // this host's ports that lead to it
+	Service  string               // what docker compose knows it by
 	Masked   []string
 	Stdio    []string
 	Restart  restartPolicy
@@ -106,6 +110,15 @@ func examine(ctx context.Context, name string, copyShared bool) (*container, err
 	if err := c.readLinks(ctx); err != nil {
 		return nil, fmt.Errorf("%s: %w", name, err)
 	}
+	for network, on := range i.NetworkSettings.Networks {
+		for n := range c.Links {
+			if l := &c.Links[n]; l.ip() == on.IPAddress {
+				l.Network, l.Names = network, slices.Concat(on.Aliases, on.DNSNames)
+				slices.Sort(l.Names)
+				l.Names = slices.Compact(l.Names)
+			}
+		}
+	}
 	if err := c.readNames(ctx, i); err != nil {
 		return nil, fmt.Errorf("%s: %w", name, err)
 	}
@@ -131,14 +144,10 @@ func examine(ctx context.Context, name string, copyShared bool) (*container, err
 			c.Private = append(c.Private, port)
 		}
 	}
-	for port, bindings := range i.NetworkSettings.Ports {
-		number, protocol, _ := strings.Cut(port, "/")
-		for _, b := range bindings {
-			if ip := net.ParseIP(b.HostIp); ip == nil || ip.To4() != nil {
-				c.Opened = append(c.Opened, opened{Protocol: protocol, At: b.HostIp, HostPort: b.HostPort, Port: number})
-			}
-		}
-	}
+	c.Opened = maps.Clone(i.NetworkSettings.Ports)
+	maps.DeleteFunc(c.Opened, func(_ string, at []binding) bool { return len(at) == 0 })
+	c.Service = service(i.Config.Labels)
+
 	slices.Sort(c.Ports)
 	slices.Sort(c.Private)
 	for fd := range 3 {
@@ -261,14 +270,28 @@ func sharesFiles(ctx context.Context, i *inspected) error {
 // by naming itself as the name server.
 func (c *container) readNames(ctx context.Context, i *inspected) error {
 	raw, err := os.ReadFile(i.ResolvConfPath)
-	if err != nil || !strings.Contains(string(raw), "127.0.0.11") {
-		return nil
+	if err == nil && strings.Contains(string(raw), "127.0.0.11") {
+		c.Names, err = c.neighbours(ctx)
+		return err
 	}
-	c.Names = map[string][]string{}
-	for _, on := range i.NetworkSettings.Networks {
+	return nil
+}
+
+// neighbours are the containers on the same networks now, this one included, by all names that Docker knows for them.
+func (c *container) neighbours(ctx context.Context) (map[string][]string, error) {
+	found := map[string][]string{}
+	add := func(ip string, names ...string) {
+		for _, name := range names {
+			if name = strings.ToLower(name); ip != "" && !slices.Contains(found[name], ip) {
+				found[name] = append(found[name], ip)
+			}
+		}
+	}
+	for _, l := range c.Links {
+		add(l.ip(), l.Names...)
 		var network struct{ Containers map[string]struct{} }
-		if err := engine(ctx, "GET", "/networks/"+on.NetworkID, nil, &network); err != nil {
-			return err
+		if err := engine(ctx, "GET", "/networks/"+l.Network, nil, &network); err != nil {
+			return nil, err
 		}
 		for id := range network.Containers {
 			peer, err := inspect(ctx, id)
@@ -276,21 +299,16 @@ func (c *container) readNames(ctx context.Context, i *inspected) error {
 				continue
 			}
 			if err != nil {
-				return err
+				return nil, err
 			}
-			for _, e := range peer.NetworkSettings.Networks {
-				if e.NetworkID != on.NetworkID || e.IPAddress == "" {
-					continue
-				}
-				for _, name := range slices.Concat([]string{strings.TrimPrefix(peer.Name, "/"), peer.ID[:12]}, e.Aliases, e.DNSNames) {
-					if name = strings.ToLower(name); !slices.Contains(c.Names[name], e.IPAddress) {
-						c.Names[name] = append(c.Names[name], e.IPAddress)
-					}
-				}
-			}
+			e := peer.on(l.Network)
+			add(e.IPAddress, slices.Concat([]string{strings.TrimPrefix(peer.Name, "/"), peer.ID[:12]}, e.Aliases, e.DNSNames)...)
 		}
 	}
-	return nil
+	for _, addresses := range found {
+		slices.Sort(addresses)
+	}
+	return found, nil
 }
 
 func (c *container) readBundle() error {

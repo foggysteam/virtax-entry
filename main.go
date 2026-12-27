@@ -50,9 +50,10 @@ func main() {
 	commands := map[string]func([]string) error{
 		"move": move, "point": point, "points": points, "back": back, "fork": fork, "drop": drop, "sleep": sleep, "wake": wake, "forget": forget,
 		"status": status, "watch": watch,
-		"recover": func([]string) error { return recoverAll() },
-		"agent":   func([]string) error { return land.Agent() },
-		"land":    func([]string) error { os.Exit(land.Init()); return nil },
+		"recover":  func([]string) error { return recoverAll() },
+		"agent":    func([]string) error { return land.Agent() },
+		"land":     func([]string) error { os.Exit(land.Init()); return nil },
+		"stand-in": func([]string) error { return mover.StandIn() },
 	}
 	command := commands[os.Args[1]]
 	if command == nil {
@@ -128,7 +129,13 @@ func back(args []string) error {
 	if err != nil {
 		return err
 	}
+	onlyWhole()
 	return mover.Back(context.Background(), words[0], words[1], say(time.Now()))
+}
+
+// onlyWhole is for what must not stop in the middle: not with Ctrl-C, and not when the terminal is gone.
+func onlyWhole() {
+	signal.Ignore(os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGPIPE)
 }
 
 func fork(args []string) error {
@@ -192,7 +199,11 @@ func sleep(args []string) error {
 	if err := watched(); err != nil {
 		return fmt.Errorf("nobody would wake it: %w", err)
 	}
-	return mover.Sleep(context.Background(), words[0], *after, *must, say(time.Now()))
+	onlyWhole()
+	if err := mover.Sleep(context.Background(), words[0], *after, *must, say(time.Now())); err != nil {
+		return err
+	}
+	return watched() // the one from before may just have ended
 }
 
 func wake(args []string) error {
@@ -200,6 +211,7 @@ func wake(args []string) error {
 	if err != nil {
 		return err
 	}
+	onlyWhole()
 	return mover.Wake(context.Background(), words[0], say(time.Now()))
 }
 
@@ -208,6 +220,7 @@ func forget(args []string) error {
 	if err != nil {
 		return err
 	}
+	onlyWhole()
 	return mover.Forget(context.Background(), words[0])
 }
 
@@ -230,7 +243,7 @@ func recoverAll() error {
 	for _, dir := range mover.Journals() {
 		errs = append(errs, mover.Recover(context.Background(), dir, say(time.Now())))
 	}
-	return errors.Join(errs...)
+	return errors.Join(append(errs, mover.Tidy(context.Background(), say(time.Now())))...)
 }
 
 func say(began time.Time) func(string, ...any) {
@@ -260,8 +273,6 @@ func move(args []string) error {
 	flags.StringVar(&o.Machine, "name", "", "the machine's name (default: the container's, and six letters)")
 	memory := machineFlags(flags, &o)
 	flags.BoolVar(&o.NoPrecopy, "no-precopy", false, "copy the memory only while the container stands still")
-	flags.StringVar(&o.To, "to", "", "do not make a machine: use the one at this address, where transplant land runs already")
-	flags.StringVar(&o.TokenFile, "token-file", "", "with -to: the file that holds the agent's token")
 	asJSON := flags.Bool("json", false, "print the measurements as JSON")
 	words, err := parse(flags, args, 1, 1, "CONTAINER")
 	if err != nil {

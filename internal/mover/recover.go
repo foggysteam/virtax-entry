@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -12,6 +13,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"transplant/internal/mirror"
 	"transplant/internal/run"
 	"transplant/internal/wire"
 )
@@ -104,7 +106,7 @@ func (j *journal) undo(ctx context.Context, say func(string, ...any)) error {
 		}
 	}
 	if err := j.Machine.giveUp(ctx); err != nil {
-		say("the machine %s is left over: %v", j.Machine.Name, err)
+		say("machine %s: %v", j.Machine.Name, err)
 	}
 	os.RemoveAll(c.scratch())
 	return c.remove()
@@ -121,6 +123,7 @@ func (j *journal) resume(ctx context.Context) error {
 			if err := unpause(ctx, j.Container.ID); err != nil {
 				return err
 			}
+			j.runs = time.Now()
 			quiet = 0
 			continue
 		}
@@ -150,6 +153,9 @@ func Recover(ctx context.Context, dir string, say func(string, ...any)) error {
 		return nil
 	}
 	held, err := lock(dir, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
 	if err != nil && j.Step == "done" { // no move, but a sleep or a way back
 		if worked(dir) {
 			return nil
@@ -172,6 +178,7 @@ func Recover(ctx context.Context, dir string, say func(string, ...any)) error {
 		}
 	}
 	defer held.Close()
+	mirror.Unfollow((&j.Container).table())
 	// Again, now that nobody else can write it.
 	if j, err = readJournal(dir); errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -221,11 +228,8 @@ func (j *journal) tend(ctx context.Context, say func(string, ...any)) error {
 			return err
 		}
 	}
-	// When Docker restarts, it ends the original and closes its ports.
-	if i, err := inspect(ctx, c.ID); (err == nil && !i.State.Running || errors.Is(err, errNotThere)) && !c.published(ctx) {
-		if err := c.publish(ctx); err != nil {
-			say("%s: the ports that Docker had opened for it are closed: %v", c.Name, err)
-		}
+	if err := c.guardPlace(ctx, say); err != nil {
+		say("%s: %v", c.Name, err)
 	}
 	switch {
 	case j.Back != nil:
@@ -234,9 +238,31 @@ func (j *journal) tend(ctx context.Context, say func(string, ...any)) error {
 		return nil
 	case j.Asleep != nil || gate == quiet:
 		say("%s: it sleeps, or was about to, and nobody is there to wake it. It is woken now", c.Name)
-		return j.wake(ctx)
+		if err := j.wake(ctx); err != nil {
+			return err
+		}
 	}
-	return nil
+	return j.rename(ctx, say)
+}
+
+// rename tells the container's machine when its neighbours have other addresses or names than before, or there are others.
+func (j *journal) rename(ctx context.Context, say func(string, ...any)) error {
+	if j.Container.Names == nil {
+		return nil
+	}
+	now, err := j.Container.neighbours(ctx)
+	if err != nil {
+		return fmt.Errorf("its neighbours: %w", err)
+	}
+	if maps.EqualFunc(now, j.Container.Names, slices.Equal) {
+		return nil
+	}
+	if err := j.Machine.client().Call(ctx, "names", now, nil); err != nil {
+		return err
+	}
+	say("%s: its neighbours have changed, and it finds them by their names again", j.Container.Name)
+	j.Container.Names = now
+	return j.write()
 }
 
 // thaw lets the processes run, whoever stopped them.
@@ -252,7 +278,6 @@ func (c *container) thaw() error {
 func (j *journal) afterRestart(ctx context.Context, who owner, say func(string, ...any)) error {
 	c := &j.Container
 	if who.left() {
-		// Docker makes the container's network again when it starts. It does not publish the ports of one that does not run here.
 		say("%s: this host has restarted since it moved. The copy in machine %s (%s) goes on, and this host leads to it again", c.Name, j.Machine.Name, j.Machine.Address)
 		if err := c.rebuild(ctx, j.Machine.Tunnel); err != nil {
 			return fmt.Errorf("this host cannot lead to it, and tries again if transplant watch runs: %w", err)
@@ -275,7 +300,7 @@ func (j *journal) afterRestart(ctx context.Context, who owner, say func(string, 
 		}
 	}
 	if err := j.Machine.giveUp(ctx); err != nil {
-		say("the machine %s is left over: %v", j.Machine.Name, err)
+		say("machine %s: %v", j.Machine.Name, err)
 	}
 	return c.remove()
 }
@@ -306,6 +331,7 @@ type Report struct {
 	Machine   string
 	MachineID string `json:",omitempty"` // what vx calls it by
 	Address   string
+	Warning   string `json:",omitempty"`
 	Copy      wire.Status
 	CopyError string        `json:",omitempty"`
 	Asleep    *time.Time    `json:",omitempty"` // since when
@@ -328,16 +354,17 @@ func Look(ctx context.Context) ([]Report, error) {
 		}
 		r := Report{Container: j.Container.Name, Owner: string(who), Step: j.Step, Machine: j.Machine.Name, MachineID: j.Machine.ID, Address: j.Machine.Address}
 		r.Rest = j.Rest
+		if name := j.Container.second(ctx); name != "" && who.left() {
+			r.Warning = fmt.Sprintf("%v: %s", errSecond, name)
+		}
 		if j.Asleep != nil {
 			r.Asleep = &j.Asleep.Since
 		} else if err := j.Machine.client().Call(ctx, "status", struct{}{}, &r.Copy); err != nil {
 			r.CopyError = err.Error()
 		}
-		if j.Machine.Made {
-			// They are virtax's to know. If it does not answer, all else is still worth telling.
-			r.Points, _ = pointsOf(ctx, j.Container.ID)
-			r.Forks, _ = forksOf(ctx, j.Container.ID)
-		}
+		// They are virtax's to know. If it does not answer, all else is still worth telling.
+		r.Points, _ = pointsOf(ctx, j.Container.ID)
+		r.Forks, _ = forksOf(ctx, j.Container.ID)
 		all = append(all, r)
 	}
 	return append(all, stayed(ctx, all)...), nil
@@ -424,7 +451,9 @@ func Forget(ctx context.Context, name string) error {
 		if err := c.reopen(ctx); err != nil {
 			return err
 		}
-		c.unpublish(ctx)
+		if err := discard(ctx, c.standInName()); err != nil {
+			return err
+		}
 		for _, l := range c.Links {
 			run.Out(ctx, "ip", "neigh", "del", l.ip(), "dev", l.Bridge)
 		}

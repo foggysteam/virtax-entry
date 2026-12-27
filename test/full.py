@@ -1,0 +1,86 @@
+# virtax's storage pool is full, and writes of its machines wait without end. A move into such a virtax has to give up, say why,
+# and leave the original going on. Fills the pool for real, so it needs as much free disk as the pool has, and nobody else
+# should use this virtax meanwhile. Runs as root on the old host.
+#   full.py [--transplant PATH]
+import argparse, json, os, subprocess, sys, time
+
+from moves import World, here, sh
+
+p = argparse.ArgumentParser()
+p.add_argument("--transplant", default=os.path.join(here, "..", "out", "transplant"))
+a = p.parse_args()
+wrong = []
+
+
+def check(good, text):
+    print(f"{'ok   ' if good else 'FAIL '} {text}", flush=True)
+    if not good:
+        wrong.append(text)
+
+
+def free():
+    return min(m["poolFree"] for m in json.loads(sh("vx node list --json"))["members"] if "poolFree" in m) / 2**30
+
+
+def filler(name, count):
+    """A machine that writes so many MiB to its disk, or until it cannot."""
+    disk = json.loads(sh(f"vx disk from-image docker.io/library/python:3.13-alpine --size 60G --name {name} --json"))["id"]
+    sh(f"vx disk wait {disk}")
+    machine = json.loads(sh(f"vx machine create {disk} --name {name} --json --wait -- sleep infinity"))["id"]
+    sh(f"vx machine exec {machine} --no-terminal -- sh -c 'dd if=/dev/urandom of=/fill bs=1M count={count} >/dev/null 2>&1 &'")
+    return machine, disk
+
+
+def settled():
+    """Waits until nothing is written any more."""
+    last, since = free(), time.monotonic()
+    while time.monotonic() - since < 15:
+        time.sleep(1)
+        if abs((now := free()) - last) > 0.01:
+            last, since = now, time.monotonic()
+    return last
+
+
+# The first move makes the disk that machines start from, and that is not what this is about.
+world = World()
+sh(f"{a.transplant} move ledger --rehearse")
+world.end()
+
+spare, spare_disk = filler("full-spare", 3000)
+settled()
+sh(f"vx machine stop {spare} --force --wait; vx machine remove {spare}")
+full, full_disk = filler("full", 999999)
+left = settled()
+print(f"the pool is full: {left:.1f} GiB are left, and virtax keeps them for new disks", flush=True)
+
+world = World()
+began = time.monotonic()
+r = subprocess.run([a.transplant, "move", "ledger"], capture_output=True, text=True)
+took = time.monotonic() - began
+time.sleep(1)
+last = world.end()
+said = " | ".join(r.stderr.strip().splitlines()[-2:])
+check(r.returncode == 1 and "storage pool full" in said and took < 180, f"the move gives up after {took:.0f} s: {said}")
+check(not last["wrong"] and last["last"] == os.uname().release and last["longest_ms"] < 1500, f"the original goes on: {last['answered']} requests, longest wait {last['longest_ms']} ms, {last['wrong'] or 'none lost'}")
+
+sh(f"timeout 5 vx machine exec {full} --no-terminal -- pkill -9 dd", check=False)
+began = time.monotonic()
+stuck = subprocess.run(["timeout", "60", "vx", "machine", "stop", full, "--force", "--wait"], capture_output=True, text=True)
+print(f"what virtax does now with vx machine stop --force --wait: {'nothing within 60 s' if stuck.returncode == 124 else f'it stops after {time.monotonic() - began:.0f} s'}", flush=True)
+sh(f"vx disk remove {spare_disk}")
+began = time.monotonic()
+sh(f"vx machine stop {full} --force --wait; vx machine remove {full}; vx disk remove {full_disk}")
+print(f"with room again it stops after {time.monotonic() - began:.0f} s", flush=True)
+r = subprocess.run([a.transplant, "recover"], capture_output=True, text=True)
+time.sleep(10)
+machines = [m["name"] for m in json.loads(sh("vx machine list --json"))["machines"] if m["name"].startswith("ledger")]
+disks = [d["name"] for d in json.loads(sh("vx disk list --json"))["disks"] if d["name"].startswith("ledger")]
+check(not machines and not disks and json.loads(sh(f"{a.transplant} status")) == [], f"with room again, nothing is left of the move: {machines} {disks} {r.stderr.strip()}")
+
+world = World()
+r = subprocess.run([a.transplant, "move", "ledger", "--rehearse"], capture_output=True, text=True)
+last = world.end()
+check(r.returncode == 0 and not last["wrong"], f"and a rehearsal goes through {r.stderr if r.returncode else ''}")
+sh("docker rm -f ledger")
+print(json.dumps({"failed": len(wrong)}))
+sys.exit(1 if wrong else 0)

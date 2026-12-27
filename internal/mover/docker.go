@@ -38,15 +38,13 @@ type inspected struct {
 		Tty          bool
 		StopSignal   string
 		ExposedPorts map[string]struct{}
+		Labels       map[string]string
 	}
 	Mounts          []mount
 	ResolvConfPath  string
 	NetworkSettings struct {
-		Ports    map[string][]struct{ HostIp, HostPort string }
-		Networks map[string]struct {
-			NetworkID, IPAddress string
-			Aliases, DNSNames    []string
-		}
+		Ports    map[string][]binding
+		Networks map[string]endpoint
 	}
 	HostConfig struct {
 		NetworkMode, PidMode, IpcMode, UTSMode, UsernsMode string
@@ -55,6 +53,25 @@ type inspected struct {
 		RestartPolicy                                      restartPolicy
 		PortBindings                                       map[string][]struct{ HostIp string }
 	}
+}
+
+// endpoint is a container's place on a network.
+type endpoint struct {
+	NetworkID, IPAddress     string
+	Aliases, DNSNames, Links []string
+	DriverOpts               map[string]string
+	GwPriority               int
+	IPAMConfig               *struct{ IPv4Address string } // what it asked for
+}
+
+// on finds a network by its name. Its ID would not do: that of Docker's own bridge changes each time Docker starts.
+func (i *inspected) on(network string) endpoint {
+	for name, e := range i.NetworkSettings.Networks {
+		if name == network || e.NetworkID == network {
+			return e
+		}
+	}
+	return endpoint{}
 }
 
 type mount struct {

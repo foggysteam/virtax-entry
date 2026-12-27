@@ -29,6 +29,8 @@ type known struct {
 	sums       []uint64
 	pass       int
 	linkedWith string
+	followed   bool
+	born       int64
 }
 
 type inode struct{ dev, ino uint64 }
@@ -60,6 +62,8 @@ type Place struct {
 type Sender struct {
 	Trees []Tree
 	Pace  func(bytes int) // called after so much was read. It returns when the copy may go on
+	Seen  *Follower       // knows what is written to large files. Without it they are read as a whole
+	Still bool            // nobody writes any more
 
 	known []map[string]*known
 	seed  maphash.Seed
@@ -78,6 +82,8 @@ func NewSender(trees ...Tree) *Sender {
 type Sent struct {
 	Files int
 	Bytes int64
+	Read  int64 // to find what has changed
+	Whole int64 // in large files that will have to be read as a whole each time
 }
 
 type pass struct {
@@ -96,6 +102,9 @@ type pass struct {
 func (s *Sender) Pass(w io.Writer, suspect map[Place]bool) (Sent, error) {
 	buffered := bufio.NewWriterSize(w, 1<<20)
 	s.pass++
+	if s.Seen != nil {
+		s.Seen.catchUp()
+	}
 	p := &pass{Sender: s, out: gob.NewEncoder(buffered), suspect: suspect, buf: make([]byte, batch)}
 	for tree, root := range s.Trees {
 		p.tree, p.links, p.resent = tree, map[inode]string{}, map[string]bool{}
@@ -149,9 +158,12 @@ func (p *pass) visit(dir int, name, path string) error {
 	before := p.known[p.tree][path]
 	now := &known{ino: st.Ino, dev: uint64(st.Dev), size: st.Size, mode: st.Mode, ctime: st.Ctim.Nano(), taken: taken, pass: p.pass}
 	same := before != nil && before.ino == now.ino && before.dev == now.dev && before.size == now.size && before.mode == now.mode &&
-		before.ctime == now.ctime && before.ctime < before.taken-int64(tooRecent) && !p.suspect[Place{p.tree, path}]
+		before.ctime == now.ctime && before.ctime < before.taken-int64(tooRecent) && !p.suspect[Place{p.tree, path}] && !(before.followed && p.Seen.touched(before.ino))
 	if before != nil && before.mode&unix.S_IFMT == kind && before.linkedWith == "" {
 		now.sums = before.sums
+		if before.ino == now.ino && before.dev == now.dev {
+			now.followed, now.born = before.followed, before.born
+		}
 	}
 	p.known[p.tree][path] = now
 	if st.Nlink > 1 && kind == unix.S_IFREG {
@@ -263,11 +275,26 @@ func (p *pass) file(held int, path string, st *unix.Stat_t, now *known) error {
 	old, at := now.sums, int64(0)
 	sums := make([]uint64, 0, len(old))
 	empty := maphash.Bytes(p.seed, zeros[:])
+	written, known := p.follow(f, st, now)
 	for {
-		n, err := io.ReadFull(f, p.buf)
+		if known {
+			// Up to the next block that was written, all is as it was. What is behind the old end is new.
+			for i := len(sums); i < len(old)-1 && !written[int64(i)]; i++ {
+				sums, at = append(sums, old[i]), at+block
+			}
+			if _, err := f.Seek(at, io.SeekStart); err != nil {
+				return fmt.Errorf("%s: %w", p.named(path), err)
+			}
+		}
+		most := block
+		for i := int64(len(sums)) + 1; most < batch && (!known || written[i] || i >= int64(len(old))-1); i++ {
+			most += block
+		}
+		n, err := io.ReadFull(f, p.buf[:most])
 		if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
 			return fmt.Errorf("%s: %w", p.named(path), err)
 		}
+		p.sent.Read += int64(n)
 		if p.Pace != nil {
 			p.Pace(n)
 		}
@@ -310,9 +337,44 @@ func (p *pass) file(held int, path string, st *unix.Stat_t, now *known) error {
 			break
 		}
 	}
-	now.sums = sums
+	if now.sums = sums; at >= large && !now.followed && !p.Still {
+		p.sent.Whole += at
+	}
 	e.Op, e.Size = opFileEnd, at
 	return p.out.Encode(e)
+}
+
+// follow says which blocks of a file were written since the last pass, if that is known, and sees to it that it is next time.
+func (p *pass) follow(f *os.File, st *unix.Stat_t, now *known) (map[int64]bool, bool) {
+	was := now.followed
+	now.followed = false
+	if p.Seen == nil || st.Size < large || st.Nlink != 1 {
+		return nil, false
+	}
+	fd := int(f.Fd())
+	born, ok := followable(fd)
+	if !ok {
+		return nil, false
+	}
+	was = was && now.born == born && now.sums != nil
+	if p.Still {
+		if !was {
+			return nil, false
+		}
+		return p.Seen.take(st.Ino)
+	}
+	written, known := p.Seen.take(st.Ino)
+	if !was {
+		if p.Seen.add(st.Ino) != nil {
+			return nil, false
+		}
+	}
+	// From here on, whatever is written is heard of.
+	if clean(fd, st.Size, p.Pace) != nil {
+		return nil, false
+	}
+	now.followed, now.born = true, born
+	return written, known && was
 }
 
 func xattrsOf(fd int) map[string][]byte {

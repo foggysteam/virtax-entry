@@ -1,5 +1,5 @@
 # What the tests share: a client's network outside this host, the program under test with its load, and removing a copy.
-import json, os, socket, struct, subprocess, time
+import json, os, subprocess, time
 
 here = os.path.dirname(os.path.abspath(__file__))
 
@@ -18,19 +18,10 @@ def outside():
        "ip -n outside addr add 192.0.2.2/24 dev eth0; ip -n outside link set eth0 up; ip -n outside link set lo up; ip -n outside route add default via 192.0.2.1")
 
 
-def drop(options, machine):
-    """Removes a copy: with its machine, or out of a machine that --to names and that stays."""
-    if "--to" in options.flags:
-        flag = lambda name: options.flags[options.flags.index(name) + 1]
-        def order(op, args):
-            body = json.dumps({"Token": open(flag("--token-file")).read().strip(), "Op": op, "Args": args}).encode()
-            with socket.create_connection((flag("--to"), 4787), 10) as s:
-                s.sendall(struct.pack(">I", len(body)) + body)
-                return json.loads(s.makefile("rb").read()[4:])
-        order("drop", {"Move": order("status", {})["Result"]["Move"]})
-    elif machine:
-        sh(f"for p in $(vx port list --machine {machine} --json | jq -r '.ports[].id'); do vx port release $p; done; vx machine stop {machine} --force --wait; vx machine remove {machine} --disks all")
-        time.sleep(2)  # virtax gives the memory back a moment later, and a small host has no room for the next machine before
+def drop(machine):
+    """Removes a machine with its disks and its public ports."""
+    sh(f"for p in $(vx port list --machine {machine} --json | jq -r '.ports[].id'); do vx port release $p; done; vx machine stop {machine} --force --wait; vx machine remove {machine} --disks all")
+    time.sleep(2)  # virtax gives the memory back a moment later, and a small host has no room for the next machine before
 
 
 def patient(kernel=None, seconds=15):

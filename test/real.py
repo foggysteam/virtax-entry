@@ -63,7 +63,5 @@ for name, (image, port, options, command, ready) in APPS.items():
             print("     ", line, flush=True)
         if not r.returncode:
             sh(f"{a.transplant} forget {name}")
-            drop(a, m["machine"])
-        elif "--to" in a.flags:
-            drop(a, None)
+            drop(m["machine"])
 sys.exit(1 if failed else 0)

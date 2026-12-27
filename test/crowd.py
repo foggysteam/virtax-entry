@@ -49,12 +49,11 @@ for count in map(int, a.connections.split(",")):
     failed += not good
     if r.returncode:
         print("FAIL", r.stderr, first, then, last["wrong"], flush=True)
-        drop(a, None)
         continue
     m = json.loads(r.stdout)
     print(f"{'ok  ' if good else 'FAIL'} {count} open connections: held {m['held_ms']:.0f} ms, "
           f"{', '.join('%s %d' % (s['name'], s['ms']) for s in m['steps'][-7:])}. Then all of them once more: {then} {last['wrong'] or ''}", flush=True)
     sh(f"{a.transplant} forget ledger")
-    drop(a, m["machine"])
+    drop(m["machine"])
 print(json.dumps({"failed": failed}))
 sys.exit(1 if failed else 0)

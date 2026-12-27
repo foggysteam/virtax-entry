@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -219,7 +220,7 @@ func carryOn(ctx context.Context, p *thing, name, address string, labels ...stri
 	if address != "" {
 		at += ":" + address
 	}
-	x := &machine{Name: name, Made: true}
+	x := &machine{Name: name}
 	id, err := create(ctx, append([]string{disk.ID, "--point", p.ID, "--net", at}, labelled...)...)
 	if err != nil {
 		return nil, err
@@ -254,12 +255,50 @@ func remove(ctx context.Context, label string, kinds ...string) error {
 			case "port":
 				errs = append(errs, vx(ctx, nil, "port", "release", x.ID))
 			case "machine":
-				vx(ctx, nil, "machine", "stop", x.ID, "--force", "--wait")
+				if err := stop(ctx, x.ID); err != nil {
+					return errors.Join(append(errs, err)...) // and its disks are still in use
+				}
 				errs = append(errs, vx(ctx, nil, "machine", "remove", x.ID))
 			case "disk":
 				errs = append(errs, vx(ctx, nil, "disk", "remove", x.ID))
 			}
 		}
+	}
+	return errors.Join(errs...)
+}
+
+// stop ends a machine at once. If virtax's storage pool is full, that does not happen before there is room again.
+func stop(ctx context.Context, id string) error {
+	limited, cancel := context.WithTimeoutCause(ctx, time.Minute, fmt.Errorf("virtax did not stop machine %s within a minute", id))
+	defer cancel()
+	vx(limited, nil, "machine", "stop", id, "--force", "--wait") // it may have stopped already
+	return context.Cause(limited)
+}
+
+// abandon removes what was made in virtax and is not needed after all. What cannot be removed now is noted, for Tidy.
+func abandon(ctx context.Context, label string) error {
+	err := remove(context.WithoutCancel(ctx), label)
+	if err == nil {
+		return nil
+	}
+	dir := filepath.Join(journals, "left")
+	if err := errors.Join(os.MkdirAll(dir, 0o700), os.WriteFile(filepath.Join(dir, label), nil, 0o600)); err != nil {
+		return err
+	}
+	return fmt.Errorf("something is left over in virtax, and transplant recover removes it once that is possible: %w", err)
+}
+
+// Tidy removes what could not be removed before.
+func Tidy(ctx context.Context, say func(string, ...any)) error {
+	notes, _ := filepath.Glob(filepath.Join(journals, "left", "*"))
+	var errs []error
+	for _, note := range notes {
+		if err := remove(ctx, filepath.Base(note)); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		say("what was left over in virtax of something that failed is gone now")
+		errs = append(errs, os.Remove(note))
 	}
 	return errors.Join(errs...)
 }
@@ -275,6 +314,11 @@ type Fork struct {
 // Copies makes forks of a container: each a machine of its own, with the same processes and the same memory, that goes its
 // own way from then on. One that is still in Docker stays there, and stands still for as long as it would for a move.
 func Copies(ctx context.Context, o Options, from string, count int) ([]Fork, error) {
+	alone, err := claim(filepath.Join(journals, "forks"), 10*time.Minute) // two at once would choose the same names
+	if err != nil {
+		return nil, err
+	}
+	defer alone.Close()
 	j, held, err := find(ctx, o.Container)
 	if errors.Is(err, errNotMoved) {
 		if from != "" {
@@ -298,6 +342,7 @@ func Copies(ctx context.Context, o Options, from string, count int) ([]Fork, err
 	if err != nil {
 		return nil, err
 	}
+	held.Close() // the forks take a while, and if the container sleeps, somebody may need it meanwhile
 	names, err := forkNames(ctx, j.Container.ID, j.Container.Name, o.Machine, count)
 	if err != nil {
 		return nil, err
@@ -329,7 +374,7 @@ func outOfDocker(ctx context.Context, o Options, count int) ([]Fork, error) {
 		return forks, nil
 	}
 	var p thing
-	if err := vx(ctx, &p, "machine", "capture", r.Fork.Machine, "--name", "for-a-fork"); err != nil {
+	if err := vx(ctx, &p, "machine", "capture", r.Fork.Machine, "--name", "for-a-fork", "--label", of(r.container.ID)); err != nil {
 		return forks, err
 	}
 	defer vx(context.WithoutCancel(ctx), nil, "point", "remove", p.ID)
@@ -356,7 +401,7 @@ func copies(ctx context.Context, c *container, by machine, p *thing, names []str
 				f, err = open(ctx, c, by, x, mark)
 			}
 			if err != nil {
-				err = errors.Join(fmt.Errorf("%s: %w", name, err), remove(context.WithoutCancel(ctx), "transplant-fork="+mark))
+				err = errors.Join(fmt.Errorf("%s: %w", name, err), abandon(ctx, "transplant-fork="+mark))
 			} else {
 				f.MS = ms(time.Since(began))
 			}
@@ -507,6 +552,7 @@ type back struct {
 	Left  string           // the machine that it goes on without
 	Safe  string           // a point of the moment before
 	Now   []tcp.Connection // how far its connections had come by then, if the machine could say
+	Not   string           `json:",omitempty"` // why it could not go there, and went on from Safe
 }
 
 // Back takes a container that has moved back to a point, behind the address that its clients know. All that happened since is
@@ -553,7 +599,9 @@ func Back(ctx context.Context, container, name string, say func(string, ...any))
 	}
 	die("still", "after")
 	on, err := j.goBack(ctx, say)
-	if err != nil {
+	if errors.Is(err, errNotBack) {
+		return fmt.Errorf("%s: %w", container, err)
+	} else if err != nil {
 		return fmt.Errorf("%s is quiet, on its way back: %w. Run: transplant recover", container, err)
 	}
 	told := ""
@@ -572,6 +620,8 @@ func age(made string) string {
 	return time.Since(at).Round(time.Second).String() + " ago"
 }
 
+var errNotBack = errors.New("the machine could not carry on from that point. It goes on as it was before")
+
 // goBack does what a way back needs once the gate is closed. It may be repeated after it was cut off anywhere.
 func (j *journal) goBack(ctx context.Context, say func(string, ...any)) (int, error) {
 	x, b := &j.Machine, j.Back
@@ -582,7 +632,9 @@ func (j *journal) goBack(ctx context.Context, say func(string, ...any)) (int, er
 	next := ""
 	for _, m := range ours {
 		if m.ID == b.Left {
-			vx(ctx, nil, "machine", "stop", m.ID, "--force", "--wait")
+			if err := stop(ctx, m.ID); err != nil {
+				return 0, err
+			}
 			remove := []string{"machine", "remove", m.ID}
 			if b.Safe != "" { // else its disk is all that is left of what happened since
 				remove = append(remove, "--disks", "all")
@@ -607,7 +659,12 @@ func (j *journal) goBack(ctx context.Context, say func(string, ...any)) (int, er
 					break
 				}
 			}
-			say("the machine cannot carry on from the point %s: %v", p.Name, err)
+			if id == b.Point {
+				b.Not = err.Error()
+				if werr := j.write(); werr != nil {
+					return 0, werr
+				}
+			}
 		}
 		if err != nil {
 			return 0, err
@@ -649,11 +706,22 @@ func (j *journal) goBack(ctx context.Context, say func(string, ...any)) (int, er
 	if err := tcp.Send(ends...); err != nil {
 		say("some clients were not told that their connection is over, and find out by themselves: %v", err)
 	}
+	if j.Container.Names != nil { // the machine remembers those of that time
+		if err := x.client().Call(ctx, "names", j.Container.Names, nil); err != nil {
+			return 0, err
+		}
+	}
 	if err := j.Container.speakAgain(ctx); err != nil {
 		return 0, err
 	}
 	j.Back, j.Asleep = nil, nil
-	return len(on), j.write()
+	if err := j.write(); err != nil {
+		return 0, err
+	}
+	if b.Not != "" {
+		return len(on), fmt.Errorf("%w: %s", errNotBack, b.Not)
+	}
+	return len(on), nil
 }
 
 // goOnBack ends a way back that was cut off. If the machine is still there, it has not gone back yet, and does not.

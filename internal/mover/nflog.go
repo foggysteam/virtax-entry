@@ -19,7 +19,7 @@ type listener struct {
 
 const (
 	nfulnl        = 4 << 8 // NFNL_SUBSYS_ULOG
-	nfulnlPacket  = nfulnl | 0
+	nfulnlPacket  = nfulnl
 	nfulnlConfig  = nfulnl | 1
 	attrCommand   = 1 // of a config message: 1 is to bind
 	attrMode      = 2 // 2 is to copy the packet, up to a length

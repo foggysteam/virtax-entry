@@ -12,8 +12,8 @@ import (
 )
 
 // On a network that a user made, Docker itself answers a container's questions about names, at this address within the
-// container. The agent takes that over: it knows the containers that were on the same networks at the time of the move, and
-// asks the machine's own name servers about all others.
+// container. The agent takes that over: the old host tells it who is on the same networks, whenever that changes. About all
+// others it asks the machine's own name servers.
 const nameServer = "127.0.0.11:53"
 
 const (
@@ -36,7 +36,7 @@ func (a *agent) answerNames() error {
 			return err
 		}
 		a.names = []io.Closer{packets, streams}
-		known := a.state.Names
+		a.known.Store(&a.state.Names)
 		go func() {
 			for {
 				buf := make([]byte, 4096)
@@ -48,7 +48,7 @@ func (a *agent) answerNames() error {
 					continue
 				}
 				go func() {
-					if reply := answer(known, buf[:n], "udp4"); reply != nil {
+					if reply := answer(*a.known.Load(), buf[:n], "udp4"); reply != nil {
 						packets.WriteTo(reply, from)
 					}
 				}()
@@ -68,7 +68,7 @@ func (a *agent) answerNames() error {
 						if err != nil {
 							return
 						}
-						reply := answer(known, q, "tcp4")
+						reply := answer(*a.known.Load(), q, "tcp4")
 						if reply == nil || writeLong(conn, reply) != nil {
 							return
 						}
@@ -80,11 +80,15 @@ func (a *agent) answerNames() error {
 	})
 }
 
-func (a *agent) stopNames() {
-	for _, c := range a.names {
-		c.Close()
+func (a *agent) rename(names map[string][]string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.state == nil || a.state.Names == nil {
+		return errors.New("no container here asks for names")
 	}
-	a.names = nil
+	a.state.Names = names
+	a.known.Store(&names)
+	return a.save()
 }
 
 // answer gives the reply to one question, or nothing if nobody has one.

@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"encoding/gob"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -296,4 +299,151 @@ func TestATreeOfOneFile(t *testing.T) {
 	must(t, os.WriteFile(filepath.Join(src, "zone"), []byte("CET"), 0o644))
 	send(t, s, filepath.Join(dst, "f"), nil)
 	same(t, filepath.Join(src, "zone"), filepath.Join(dst, "f"))
+}
+
+// A program writes to a large file in every way there is, and also cuts it, makes holes in it and puts another in its place,
+// while it is copied. Then it stops, and one more pass has to bring over the rest, though that reads only a part of the file.
+func TestLargeFilesAreFollowed(t *testing.T) {
+	const size = 48 << 20
+	src, dst := t.TempDir(), t.TempDir()
+	path := filepath.Join(src, "table")
+	rng, times := rand.New(rand.NewPCG(rand.Uint64(), 1)), rand.New(rand.NewPCG(rand.Uint64(), 2))
+	noise := func(b []byte) []byte {
+		for i := range b {
+			b[i] = byte(rng.Uint32())
+		}
+		return b
+	}
+	must(t, os.WriteFile(path, noise(make([]byte, size)), 0o600))
+	seen, err := Follow("transplant_test")
+	if err != nil {
+		t.Skip("no tracing here: ", err)
+	}
+	defer seen.Close()
+	if f, err := os.Open(path); err != nil {
+		t.Fatal(err)
+	} else if _, ok := followable(int(f.Fd())); !ok {
+		t.Skip("this is not ext4")
+	}
+	direct, err := unix.Mmap(-1, 0, 64<<10, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS)
+	must(t, err)
+	s := from(t, src)
+	s.Seen = seen
+	send(t, s, dst, nil)
+	read := int64(0)
+	for round := range 60 {
+		plain, stop, stopped := round%2 == 0, make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(stopped)
+			f, err := os.OpenFile(path, os.O_RDWR, 0)
+			must(t, err)
+			must(t, f.Truncate(size)) // the round before may have cut something out
+			defer func() { f.Close() }()
+			past, err := os.OpenFile(path, os.O_RDWR|unix.O_DIRECT, 0)
+			must(t, err)
+			defer func() { past.Close() }()
+			mem, err := unix.Mmap(int(f.Fd()), 0, size, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
+			must(t, err)
+			defer unix.Munmap(mem)
+			for n := 0; ; n++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				at := rng.Int64N(size - 1<<20)
+				switch kind := rng.IntN(100); {
+				case kind < 40:
+					_, err = f.WriteAt(noise(make([]byte, 1+rng.IntN(20000))), at)
+				case kind < 60:
+					if plain { // or its end may be before this, and to touch what is behind that is an error
+						mem[at]++
+					}
+				case kind < 80:
+					n := (1 + rng.IntN(15)) << 12
+					noise(direct[:n])
+					_, err = past.WriteAt(direct[:n], at&^4095)
+				case kind < 90:
+					time.Sleep(time.Millisecond)
+				case plain:
+				case kind < 92:
+					err = unix.Fallocate(int(f.Fd()), unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, at, 1+rng.Int64N(300<<10))
+				case kind < 94:
+					err = unix.Fallocate(int(f.Fd()), unix.FALLOC_FL_ZERO_RANGE, at, 1+rng.Int64N(300<<10))
+				case kind < 95:
+					err = unix.Fallocate(int(f.Fd()), unix.FALLOC_FL_COLLAPSE_RANGE, 1<<20, 1<<20)
+				case kind < 96:
+					err = unix.Fallocate(int(f.Fd()), unix.FALLOC_FL_INSERT_RANGE, 1<<20, 1<<20)
+				case kind < 97:
+					if err = f.Truncate(at); err == nil {
+						err = f.Truncate(size)
+					}
+				case kind < 98: // another file, with the same name and size, and perhaps the same number
+					f.Close()
+					past.Close()
+					must(t, os.Remove(path))
+					f, err = os.Create(path)
+					must(t, err)
+					must(t, f.Truncate(size))
+					past, err = os.OpenFile(path, os.O_RDWR|unix.O_DIRECT, 0)
+				}
+				if err != nil && err != unix.EINVAL { // to cut out what is behind the end
+					t.Error(err)
+					return
+				}
+			}
+		}()
+		for range 1 + times.IntN(3) {
+			time.Sleep(time.Duration(times.IntN(30)) * time.Millisecond)
+			send(t, s, dst, nil)
+		}
+		close(stop)
+		<-stopped
+		s.Still = true
+		last := send(t, s, dst, nil)
+		s.Still = false
+		if same(t, src, dst); plain {
+			read += last.Read
+		}
+		send(t, s, dst, nil)
+	}
+	t.Logf("the last passes read %d KiB of %d on average", read/30>>10, size>>10)
+	if read/30 > size/2 {
+		t.Fatal("they are not faster than to read all of it")
+	}
+}
+
+// What the kernel's lines mean: which blocks of a file have to be read again. The numbers are those of a block, 64 KiB.
+func TestNote(t *testing.T) {
+	for line, want := range map[string]string{
+		"py-1 [002] d..1. 971.017975: writeback_dirty_folio: bdi 253:0: ino=77 index=17":                                                         "1",
+		"py-1 [002] d..1. 971.017975: writeback_dirty_folio: bdi 253:0: ino=77 index=48":                                                         "3",
+		"py-1 [002] d..1. 971.017975: writeback_dirty_folio: bdi 253:0: ino=77 index=64":                                                         "4 5 6 7",
+		"py-1 [002] d..1. 971.017975: writeback_dirty_folio: bdi 253:0: ino=78 index=64":                                                         "",
+		"py-1 [001] ..... 971.0: iomap_dio_rw_begin: dev 253:1 ino 0x4d size 0x100000 offset 0x20000 length 0x2000 done_before 0x0 flags DIRECT": "2",
+		"py-1 [001] ..... 971.0: iomap_dio_complete: dev 253:1 ino 0x4d size 0x100000 offset 0x32000 flags DIRECT aio 0 error 0 ret 8192":        "3",
+		"py-1 [001] ..... 971.0: iomap_dio_complete: dev 253:1 ino 0x4d size 0x100000 offset 0x32000 flags DIRECT aio 0 error -5 ret -5":         "all",
+		"py-1 [001] ..... 971.0: ext4_punch_hole: dev 253,1 ino 77 offset 65535 len 2 mode KEEP_SIZE|PUNCH_HOLE":                                 "0 1",
+		"py-1 [001] ..... 971.0: ext4_collapse_range: dev 253,1 ino 77 offset 1048576 len 1048576":                                               "all",
+		"py-1 [001] ..... 971.0: ext4_truncate_enter: dev 253,1 ino 77 blocks 98304":                                                             "all",
+		"a: writeback_dirty_folio: ino=1 [002] d..1. 971.0: writeback_dirty_folio: bdi 253:0: ino=77 index=1":                                    "0",
+		"py-1 [001] ..... 971.0: ext4_something_new: dev 253,1 ino 77":                                                                           "error",
+		"CPU:3 [LOST 12 EVENTS]": "error",
+	} {
+		f := &Follower{files: map[uint64]*written{77: {blocks: map[int64]bool{}}}}
+		err := f.note(line)
+		var got []string
+		for _, b := range slices.Sorted(maps.Keys(f.files[77].blocks)) {
+			got = append(got, fmt.Sprint(b))
+		}
+		if f.files[77].all {
+			got = []string{"all"}
+		}
+		if err != nil {
+			got = []string{"error"}
+		}
+		if strings.Join(got, " ") != want {
+			t.Errorf("%s\n\tmeans %v, and not %s", line, got, want)
+		}
+	}
 }
