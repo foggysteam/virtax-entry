@@ -20,8 +20,8 @@ func TestForget(t *testing.T) {
 		t.Skip("needs root")
 	}
 	ctx := context.Background()
-	l := link{Net: wire.Net{Address: "10.96.0.2/24", MAC: "02:00:00:00:00:09"}, Bridge: "forget"}
-	if _, err := run.In(ctx, "link add forget type veth peer name forgotten\naddr add 10.96.0.1/24 dev forget\nlink set forget up\nlink set forgotten up\n", "ip", "-batch", "-"); err != nil {
+	l := link{Net: wire.Net{Address: "10.93.0.2/24", MAC: "02:00:00:00:00:09"}, Bridge: "forget"}
+	if _, err := run.In(ctx, "link add forget type veth peer name forgotten\naddr add 10.93.0.1/24 dev forget\nlink set forget up\nlink set forgotten up\n", "ip", "-batch", "-"); err != nil {
 		t.Fatal(err)
 	}
 	defer run.Out(ctx, "ip", "link", "del", "forget")
@@ -57,7 +57,7 @@ func TestForget(t *testing.T) {
 				if err != nil {
 					continue
 				}
-				if err := unix.Connect(fd, &unix.SockaddrInet4{Port: 7000, Addr: [4]byte{10, 96, 0, 2}}); err != unix.EINPROGRESS {
+				if err := unix.Connect(fd, &unix.SockaddrInet4{Port: 7000, Addr: [4]byte{10, 93, 0, 2}}); err != unix.EINPROGRESS {
 					turnedAway.Add(1)
 				}
 				waiting[i] = fd
