@@ -46,7 +46,7 @@ def well(world, what, least=0):
     world.say("mark")
 
 
-workers = [n["name"] for n in json.loads(sh("vx node list --json"))["nodes"] if n.get("kind") == "worker"]
+workers = [n["name"] for n in json.loads(sh("vx node list --json"))["members"] if n.get("kind") == "worker"]
 check(len(workers) == 2 and "virtax" not in sh("ip -br link"), f"a cluster of the workers {workers}, and this host is none of them")
 world = World(workers=6)
 first = Asker("192.0.2.1", outside=True)
@@ -90,7 +90,7 @@ for f in forks:
 well(world, "forks beside it")
 
 # The walls of a fork, with the inner one taken away: does virtax alone hold back what goes to the old host's tunnel? The same packet from the original arrives.
-tunnel = next(p for p in json.loads(sh("vx port list --json"))["ports"] if p["to"]["machine"] == id and p["protocol"] == "udp")
+tunnel = next(p for p in json.loads(sh("vx port list --json"))["ports"] if (p.get("to") or {}).get("machine") == id and p["protocol"] == "udp")
 old = tunnel["from"][0].split("/")[0]
 sh("nft delete table inet heard", check=False)
 sh(f"nft 'add table inet heard; add chain inet heard in {{ type filter hook input priority -310; }}; add rule inet heard in udp dport {tunnel['port']} @th,64,64 0x7472616e73706c61 counter'")
