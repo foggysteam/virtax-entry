@@ -93,7 +93,9 @@ func (c *container) buildGate(ctx context.Context, tunnel string) error {
 	// and copies. This is a third one where the machine has an address that a fork has not, and not one if it is its worker's.
 	outside := fmt.Sprintf("add table inet %[1]s\nadd chain inet %[1]s input { type filter hook input priority -300; }\n", c.table())
 	for i, l := range c.Links {
-		fmt.Fprintf(&links, "link add %s mtu %d type vxlan id %d local %s remote %s dstport %d srcport %d %d dev %s nolearning\n",
+		// What is inside has a checksum of its own. Between virtual machines on one computer that is still unfinished on the way, and
+		// then a virtax ingress node, which writes another address on the packet, would leave an outer checksum that is wrong.
+		fmt.Fprintf(&links, "link add %s mtu %d type vxlan id %d local %s remote %s dstport %d srcport %d %d dev %s nolearning noudpcsum\n",
 			l.Tunnel, l.BridgeMTU, l.VNI, self, machine, first, first, first+1, device)
 		script += c.drop("new", l.Tunnel, i)
 		outside += fmt.Sprintf("add rule inet %s input udp dport %d @th,96,24 %d ip saddr != %s counter drop\n", c.table(), first, l.VNI, machine)

@@ -201,7 +201,7 @@ func network(ctx context.Context, p wire.Prepare, sysctls map[string]string) err
 	}
 	var lines strings.Builder
 	for i, n := range p.Nets {
-		fmt.Fprintf(&lines, "link add tp%d mtu %d type vxlan id %d dstport %d srcport %d %d dev %s nolearning\n", i, n.MTU, n.VNI, p.Tunnel, p.Tunnel, p.Tunnel+1, routes[0].Dev)
+		fmt.Fprintf(&lines, "link add tp%d mtu %d type vxlan id %d dstport %d srcport %d %d dev %s nolearning noudpcsum\n", i, n.MTU, n.VNI, p.Tunnel, p.Tunnel, p.Tunnel+1, routes[0].Dev)
 		fmt.Fprintf(&lines, "link set tp%d netns %s name %s\n", i, netns, n.Name)
 	}
 	if _, err := run.In(ctx, lines.String(), "ip", "-batch", "-"); err != nil {

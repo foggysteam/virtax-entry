@@ -97,6 +97,9 @@ func TestLeavesTheTunnel(t *testing.T) {
 	if err := a.speak(ctx); err != nil {
 		t.Fatal(err)
 	}
+	if out, err := run.Out(ctx, "ip", "-n", netns, "-d", "link", "show", "eth0"); err != nil || !strings.Contains(out, "remote "+p.OldHost) || !strings.Contains(out, "noudpcsum") {
+		t.Fatal("a virtax ingress node would spoil the checksum of the tunnel: ", out, err)
+	}
 	for range 2 {
 		if err := a.leave(ctx); err != nil {
 			t.Fatal(err)
