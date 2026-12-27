@@ -21,7 +21,18 @@ jobs:
   virtax:
     runs-on: ubuntu-26.04
     timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: write # to cancel itself
     steps:
+      - name: a processor that is fast enough
+        if: inputs.virtax != 'here'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: | # there virtax's machines run in virtual machines in GitHub's virtual machine, and on AMD that takes many times as long
+          grep -q GenuineIntel /proc/cpuinfo && exit
+          echo "::notice::Not run: GitHub gave it an AMD processor, and this needs an Intel one. Start it again."
+          gh run cancel ${{ github.run_id }} --repo ${{ github.repository }}; sleep 60; exit 1
       - uses: actions/checkout@v7
       - name: install virtax, build transplant and its CRIU, make room on the disk, side by side
         run: |
