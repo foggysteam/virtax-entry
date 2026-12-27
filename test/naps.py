@@ -34,6 +34,7 @@ for number in range(1, a.times + 1):
         failed += 1
         print(f"FAIL  nap {number}: longest wait {seen['longest_ms']} ms, still waiting {seen['waiting_ms']} ms. {new}", flush=True)
 last = world.end()
+transplant("forget", "ledger", "--yes")
 good = not failed and not last["wrong"]
 print(f"{'ok   ' if good else 'FAIL '} {a.times} naps under load, {failed} with a fault: {last['answered']} requests answered, {last['opened']} new connections, "
       f"{len(last['wrong'])} faults. The longest wait in each, in ms: {sorted(waits)}", flush=True)
