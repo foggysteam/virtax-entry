@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# A virtax cluster of two workers, in two virtual machines on THIS host. The host stays outside of the cluster, as any Docker
-# server would: it has vx, and it serves the disk that the workers share, over NVMe/TCP. After https://docs.virtax.dev/setup/install/servers
+# A virtax cluster of two workers and a small server for the control and the ingress node, in three virtual machines on THIS host.
+# The host stays outside of the cluster, as any Docker server would: it has vx, and it serves the disk that the workers share, over
+# NVMe/TCP. After https://docs.virtax.dev/setup/install/servers
 # Only for a host you can throw away. Writes ./virtax.env for the tests.
 set -euo pipefail
 trap 'echo "cluster-up.sh: line $LINENO failed: $BASH_COMMAND" >&2' ERR
@@ -14,7 +15,7 @@ grep -E ' \*?(virtax-install-linux-x86_64|vx-linux-x86_64\.tar\.gz)$' SHA256SUMS
 install -m 755 virtax-install-linux-x86_64 virtax-install; tar -xzf vx-linux-x86_64.tar.gz -C ~/.local/bin vx
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils >/dev/null
 
-# The network that the two and this host are on, with a way out.
+# The network that they and this host are on, with a way out.
 sudo ip link add servers type bridge; sudo ip addr add $net.1/24 dev servers; sudo ip link set servers up
 sudo sysctl -qw net.ipv4.ip_forward=1
 sudo iptables -I FORWARD -i servers -j ACCEPT; sudo iptables -I FORWARD -o servers -j ACCEPT
@@ -30,23 +31,23 @@ sudo bash -euc '
   echo tcp > ports/1/addr_trtype; echo ipv4 > ports/1/addr_adrfam; echo "$4" > ports/1/addr_traddr; echo 4420 > ports/1/addr_trsvcid
   ln -s $PWD/$s ports/1/subsystems/' - $subsystem "$dir/pool.img" "$nguid" $net.1
 
-# The two servers. The first one is the control node and the ingress node as well.
+# The servers.
 wait $downloads
 [ -f ~/.ssh/id_ed25519 ] || ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/id_ed25519
-server() { # NAME ADDRESS...
-  local name=$1 mac=52:54:00:00:00:0${2##*.} at; shift; at=$(printf '%s/24,' "$@")
+server() { # NAME MEMORY ADDRESS...
+  local name=$1 memory=$2 mac=52:54:00:00:00:0${3##*.} at; shift 2; at=$(printf '%s/24,' "$@")
   qemu-img create -q -f qcow2 -b "$dir/$image_file" -F qcow2 "$name.qcow2" 60G
   printf '#cloud-config\nhostname: %s\nssh_authorized_keys: ["%s"]\n' "$name" "$(cat ~/.ssh/id_ed25519.pub)" > "$name.user"
   printf 'version: 2\nethernets: {eth0: {match: {macaddress: "%s"}, set-name: eth0, addresses: [%s], routes: [{to: default, via: %s.1}], nameservers: {addresses: [1.1.1.1, 8.8.8.8]}}}\n' $mac "${at%,}" $net > "$name.net"
   cloud-localds -N "$name.net" "$name.seed" "$name.user"
   sudo ip tuntap add dev "$name" mode tap; sudo ip link set dev "$name" master servers up
-  sudo qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m "${MEMORY:-5G}" -daemonize -display none -serial "file:$dir/$name.console" -pidfile "$dir/$name.pid" \
+  sudo qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m "$memory" -daemonize -display none -serial "file:$dir/$name.console" -pidfile "$dir/$name.pid" \
     -drive "file=$name.qcow2,if=virtio,cache=unsafe,discard=unmap" -drive "file=$name.seed,if=virtio,format=raw,readonly=on" \
     -netdev tap,id=n,ifname="$name",script=no,downscript=no,vhost=on -device virtio-net-pci,netdev=n,mac=$mac
   for _ in $(seq 120); do ssh -o ConnectTimeout=2 -o StrictHostKeyChecking=accept-new "ubuntu@$1" true 2>/dev/null && break; sleep 1; done
-  ssh "ubuntu@$1" 'cloud-init status --wait >/dev/null; [ -c /dev/kvm ]; sudo sh -c "apt-get update -qq; DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends dkms linux-headers-$(uname -r) nftables >/dev/null 2>&1"; echo "$(hostname): kernel $(uname -r), $(nproc) processors, $(free -m | sed -n 2p | tr -s " " | cut -d" " -f2) MiB"'
+  ssh "ubuntu@$1" 'cloud-init status --wait >/dev/null; sudo sh -c "apt-get update -qq; DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends dkms linux-headers-$(uname -r) nftables >/dev/null 2>&1"; echo "$(hostname): kernel $(uname -r), $(nproc) processors, $(free -m | sed -n 2p | tr -s " " | cut -d" " -f2) MiB"'
 }
-server one $net.2 $net.4 $net.5 & a=$!; server two $net.3 & b=$!; wait $a; wait $b
+server front 1536M $net.4 $net.5 & a=$!; server one 4608M $net.2 & b=$!; server two 4608M $net.3 & c=$!; wait $a; wait $b; wait $c
 
 cat > cluster.toml <<END
 [release]
@@ -67,11 +68,11 @@ subsystem = "$subsystem"
 nguid = "$nguid"
 [[control]]
 name = "control"
-ssh = "ubuntu@$net.2"
+ssh = "ubuntu@$net.4"
 at = "$net.4"
 [[ingress]]
 name = "ingress"
-ssh = "ubuntu@$net.2"
+ssh = "ubuntu@$net.4"
 at = "$net.5"
 addresses = ["$net.5"]
 [[worker]]
