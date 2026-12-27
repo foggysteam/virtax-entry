@@ -1,6 +1,7 @@
 # The old host goes down. It is a virtual machine here (OLD=1 test/cluster-up.sh), and this drives it from outside.
 #   outage.py power      it loses its power at every moment of a move that matters, starts again, and has to know who goes on
 #   outage.py restart    its Docker, the watcher and all of it start again after a move
+#   outage.py shop       a stack of docker compose, one of three moved, goes through what happens to a stack, two restarts among it
 #   outage.py off        a container leaves it, and then it is switched off for good
 import json, os, shlex, signal, subprocess, sys, time
 
@@ -60,14 +61,14 @@ if sys.argv[1] == "power":
         for m in json.loads(sh("vx machine list --json")).get("machines", []):
             drop(m["id"])
 
-if sys.argv[1] == "restart":
-    for part in ("services", "asleep", "judge"):
-        before = boot()
-        r = old(f"python3 -u test/restart.py {part}")
-        said(r)
-        check('"failed": 0' in r.stdout and "FAIL" not in r.stdout, f"test/restart.py {part}")
-        if part != "judge":
-            again(before)
+parts = {"restart": ("services", "asleep", "judge"), "shop": ("first", "second", "last")}.get(sys.argv[1], ())
+for part in parts:
+    before = boot()
+    r = old(f"python3 -u test/{sys.argv[1]}.py {part}")
+    said(r)
+    check('"failed": 0' in r.stdout and "FAIL" not in r.stdout, f"test/{sys.argv[1]}.py {part}")
+    if part != parts[-1]:
+        again(before)
 
 if sys.argv[1] == "off":
     old("docker run -d --name ledger --restart unless-stopped -p 7000:7000 -v /root/transplant/test/ledger.py:/ledger.py:ro python:3.13-alpine python -u /ledger.py")
