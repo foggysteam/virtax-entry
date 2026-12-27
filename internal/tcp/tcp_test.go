@@ -104,7 +104,9 @@ func TestAnswer(t *testing.T) {
 	var probe Segment
 	for buf := make([]byte, 200); ; {
 		n, _, err := unix.Recvfrom(wire, buf, 0)
-		if err != nil {
+		if err == unix.EINTR { // Go interrupts its own threads, and with a time limit the kernel does not begin again by itself
+			continue
+		} else if err != nil {
 			t.Fatal("no probe was seen, or no answer to it: ", err)
 		}
 		got, ok := Parse(buf[:n])
