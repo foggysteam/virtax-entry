@@ -142,11 +142,12 @@ said, tried = sh(f"curl -s -m 20 http://{at}/find/store", check=False), sh(f"cur
 check('"kernel"' in said and "count" not in tried, f"a fork of web answers by itself, and does not reach the original's store: {said} {tried or 'no count'} {forked.stderr if forked.returncode else ''}")
 subprocess.run([a.transplant, "drop", "web", *[f["name"] for f in json.loads(forked.stdout or "[]")]], capture_output=True)
 
-# The store is made anew, and somebody else has its address by then.
+# The store is made anew, and somebody else has its address by then. The new one counts from 1, and the visitor counts there too.
+counted = get("count").get("count", 0)
 sh("docker rm -f store; docker run -d --name other --network shop redis:8-alpine; docker run -d --name store --network shop redis:8-alpine --save '' --appendonly no")
 r = subprocess.run([a.transplant, "recover"], capture_output=True, text=True)
 moved_to, got, count = sh("docker inspect -f '{{.NetworkSettings.Networks.shop.IPAddress}}' store"), get("find/store").get("found"), get("count")
-check(got == moved_to != found["store"] and count.get("count") == 1, f"its store was made anew at {moved_to} and not {found['store']}, and it finds the new one: {got} {count} {r.stderr.strip()}")
+check(got == moved_to != found["store"] and 0 < count.get("count", 0) < min(counted, 1000), f"its store was made anew at {moved_to} and not {found['store']}, and it finds the new one: {got} {count} {r.stderr.strip()}")
 visits()
 
 life = now["life"]
