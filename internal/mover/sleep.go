@@ -34,19 +34,20 @@ var (
 )
 
 // fallAsleep puts the container's machine to sleep. If it turns out that somebody waits for an answer, it does not, unless it
-// must. The gate may have closed on an answer that was on its way. A machine that sleeps cannot send it again, so then the
-// gate opens for a moment, and it is tried again.
+// must. Even then the program gets some seconds to give that answer: most take a moment only, and whoever waits for it would
+// not ask again. The gate may also have closed on an answer that was on its way. A machine that sleeps cannot send it again,
+// so then the gate opens for a moment, and it is tried again.
 func (j *journal) fallAsleep(ctx context.Context, must bool) error {
 	for try := 1; ; try++ {
-		err := j.fallAsleepNow(ctx, must, try == 10 && must)
-		if !errors.Is(err, errUnsaid) || try == 10 {
+		err := j.fallAsleepNow(ctx, must && try == 10)
+		if again := errors.Is(err, errUnsaid) || must && errors.Is(err, errBusy); !again || try == 10 {
 			return err
 		}
 		time.Sleep(300 * time.Millisecond) // TCP sends it again after a fifth of a second
 	}
 }
 
-func (j *journal) fallAsleepNow(ctx context.Context, must, whatever bool) error {
+func (j *journal) fallAsleepNow(ctx context.Context, whatever bool) error {
 	c := &j.Container
 	die("hush", "before")
 	if err := c.hush(ctx); err != nil {
@@ -57,7 +58,7 @@ func (j *journal) fallAsleepNow(ctx context.Context, must, whatever bool) error 
 	if n := count(all, func(c tcp.Connection) bool { return c.Unsaid > 0 }); err == nil && n > 0 && !whatever {
 		err = fmt.Errorf("%w: on %d of its %d connections", errUnsaid, n, len(all))
 	}
-	if n := count(all, func(c tcp.Connection) bool { return c.Asked }); err == nil && n > 0 && !must {
+	if n := count(all, func(c tcp.Connection) bool { return c.Asked }); err == nil && n > 0 && !whatever {
 		err = fmt.Errorf("%w: on %d of its %d connections the client spoke last", errBusy, n, len(all))
 	}
 	if err == nil {

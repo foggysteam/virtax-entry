@@ -2,7 +2,7 @@
 # random moments. After each, transplant recover has to bring it back to one of the two states that it went between, with no
 # request lost or done twice on the way, and with the connections open that said nothing. Runs as root on the old host.
 #   nights.py [--random N] [--seed S] [--transplant PATH]
-import argparse, json, os, random, shutil, signal, subprocess, sys, tempfile, threading, time
+import argparse, json, os, random, shlex, shutil, signal, subprocess, sys, tempfile, threading, time
 
 from moves import Asker, World, drop, sh
 
@@ -113,7 +113,27 @@ for how in signal.SIGINT, signal.SIGHUP, signal.SIGTERM:
     check(code == 0 and now.get("total") == point + 1, f"back goes through although {how.name} comes: {now} {out if code else ''}")
     transplant("drop ledger " + " ".join(p["name"] for p in json.loads(transplant("points ledger --json")[0])))
 
+# Told to sleep at once while the program works on an answer: the client will not ask again, so the answer has to come first.
+def program(sign):
+    look = f"for p in /proc/[0-9]*; do tr '\\0' ' ' < $p/cmdline 2>/dev/null | grep -q '^python.*ledge[r].py' && kill -{sign} ${{p#/proc/}}; done; true"
+    sh(f"vx machine exec {json.loads(transplant('status')[0])[0]['MachineID']} -- sh -c {shlex.quote(look)}")
+
+
+got = {}
+program("STOP")
+began = time.monotonic()
+asking = threading.Thread(target=lambda: got.update(asker.ask(), took=time.monotonic() - began))
+asking.start()
+time.sleep(0.3)
+goes_on = threading.Timer(0.7, program, ["CONT"])
+goes_on.start()
+out, code = transplant("sleep ledger --now")
+goes_on.join()
+asking.join()
+check(code == 0 and "total" in got and got["took"] < 5, f"told to sleep at once, it gives the answer first that it works on: {got} {out}")
+
 # Somebody asks all the time, and it is told to sleep again and again. Each answer has to arrive, also one that was on its way.
+# How soon is up to the disk: every few times virtax writes all of the memory, and reads it again.
 waits, stop = [], threading.Event()
 
 
@@ -130,7 +150,7 @@ thread.start()
 slept = [transplant("sleep ledger" + how)[1] == 0 for how in ["", " --now"] * 10]
 stop.set()
 thread.join()
-check(max(waits)[0] < 5 and not any(error for _, error in waits) and any(slept), f"it fell asleep {sum(slept)} times of 20 while somebody asked: {len(waits)} answers, the slowest after {max(waits)[0]:.2f} s {[w for w in waits if w[1]][:3]}")
+check(max(waits)[0] < 20 and not any(error for _, error in waits) and any(slept), f"it fell asleep {sum(slept)} times of 20 while somebody asked: {len(waits)} answers, the slowest after {max(waits)[0]:.2f} s {[w for w in waits if w[1]][:3]}")
 
 # virtax does not come back from putting it to sleep. Whoever needs it must not wait for that.
 with tempfile.TemporaryDirectory() as odd:

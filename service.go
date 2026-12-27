@@ -108,6 +108,7 @@ EnvironmentFile=%s
 ExecStart=%s
 Restart=%s
 RestartSec=1
+KillMode=mixed
 OOMScoreAdjust=-900
 
 [Install]
