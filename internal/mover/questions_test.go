@@ -15,7 +15,8 @@ func TestNoQuestions(t *testing.T) {
 		t.Skip("needs root")
 	}
 	ctx := t.Context()
-	if _, err := run.In(ctx, "link add asks type dummy\naddr add 10.97.0.1/24 dev asks\nlink set asks arp on up\nneigh replace 10.97.0.3 lladdr 02:00:00:00:00:03 dev asks\n", "ip", "-batch", "-"); err != nil {
+	// It has a hardware address of its own choice: systemd replaces a random one, and the kernel then forgets the neighbours.
+	if _, err := run.In(ctx, "link add asks address 02:00:00:00:00:01 type dummy\naddr add 10.97.0.1/24 dev asks\nlink set asks arp on up\nneigh replace 10.97.0.3 lladdr 02:00:00:00:00:03 dev asks\n", "ip", "-batch", "-"); err != nil {
 		t.Skip(err)
 	}
 	defer run.Out(ctx, "ip", "link", "del", "asks")
