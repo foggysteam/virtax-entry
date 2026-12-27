@@ -3,7 +3,7 @@
 # was lost or done twice. Runs as root on the old host, be it a virtax worker or not.
 #   leave.py [--kills N] [--seed S] [--transplant PATH]      with --kills, only that: transplant leave is killed at every
 #                                                            step, and N times at a random moment
-import argparse, json, os, random, subprocess, sys, time
+import argparse, json, os, random, socket, subprocess, sys, time
 
 from moves import Asker, World, drop, sh
 
@@ -53,9 +53,12 @@ def release():
             sh(f"vx port release {port['id']}")
 
 
+HOW = {"": "", "restart": ", and this host started again", "removal": ", with the old container about to go"}
+
+
 def kills():
     """However it is cut off, transplant recover makes it stay as it was, or leave. Whoever comes straight to it never notices."""
-    trials = [(s, how) for how in ("", "restart") for s in ("leave:before", "leave:after", "decided:after", "gone:after")] + [("", "")] * a.kills
+    trials = [(s, how) for how in ("", "restart") for s in ("leave:before", "leave:after", "decided:after", "gone:after")] + [("gone:after", "removal")] * 3 + [("", "")] * a.kills
     world = direct = machine = None
     for number, (step, how) in enumerate(trials):
         if not world:
@@ -77,6 +80,11 @@ def kills():
         if how == "restart" and os.path.exists("/var/lib/transplant") and status():  # as if this host had started again: its kernel knows nothing any more
             sh("for f in /var/lib/transplant/*/journal.json; do sed -i 's/\"Boot\": \"[^\"]*\"/\"Boot\": \"another\"/' $f; done; docker kill ledger;"
                "nft list tables | grep transplant_ | while read t f n; do nft delete table $f $n; done; ip -o link | grep -o ' tp[0-9a-f]\\{9,\\}' | while read l; do ip link del $l; done", check=False)
+        if how == "removal":  # as if it had been killed while Docker removes the old container: Docker goes on with that by itself
+            engine = socket.socket(socket.AF_UNIX)
+            engine.connect("/var/run/docker.sock")
+            engine.sendall(b"DELETE /containers/ledger?force=true HTTP/1.1\r\nHost: docker\r\n\r\n")
+            time.sleep(0.01)
         code, said = transplant("recover"), transplant.said
         there, seen = status(), []
         if code:
@@ -100,14 +108,14 @@ def kills():
                 seen.append("it left, although nothing had been decided")
             if behind := left_behind():
                 seen.append(f"left behind: {behind}")
-            if "reset" not in (heard := old.hear()).get("error", "") and not how:
+            if "reset" not in (heard := old.hear()).get("error", "") and how != "restart":
                 seen.append(f"who came by way of this host is not told that it is over: {heard}")
             release()
             drop(machine)
             world = None
         if seen:
             wrong.append(seen)
-        print(f"{'FAIL ' if seen else 'ok   '} {number + 1:2} killed {step or f'after {after:.2f} s'}{', and this host started again' if how else ''}: {'it stayed' if there else 'it left'}. {'; '.join(seen)}", flush=True)
+        print(f"{'FAIL ' if seen else 'ok   '} {number + 1:2} killed {step or f'after {after:.2f} s'}{HOW[how]}: {'it stayed' if there else 'it left'}. {'; '.join(seen)}", flush=True)
     if world:
         release()
         transplant("forget ledger --yes")

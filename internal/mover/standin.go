@@ -244,14 +244,6 @@ func (l link) place() map[string]any {
 	return map[string]any{"IPAMConfig": map[string]string{"IPv4Address": l.ip()}, "Aliases": l.Names}
 }
 
-func discard(ctx context.Context, name string) error {
-	err := engine(ctx, "DELETE", "/containers/"+name+"?force=true", nil, nil)
-	if errors.Is(err, errNotThere) {
-		return nil
-	}
-	return err
-}
-
 // makeImage makes the stand-in's image, which holds this program and nothing else, unless it is there.
 func makeImage(ctx context.Context) (string, error) {
 	self, err := os.ReadFile("/proc/self/exe")

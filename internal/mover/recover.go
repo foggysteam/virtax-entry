@@ -536,7 +536,7 @@ func Forget(ctx context.Context, name string, sure bool) error {
 func (j *journal) letGo(ctx context.Context) error {
 	c := &j.Container
 	// The original first. As long as it exists, the gate has to keep it silent.
-	if err := engine(ctx, "DELETE", "/containers/"+c.ID+"?force=true", nil, nil); err != nil && !errors.Is(err, errNotThere) {
+	if err := discard(ctx, c.ID); err != nil {
 		return err
 	}
 	if err := c.reopen(ctx); err != nil {

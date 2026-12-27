@@ -11,6 +11,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
+	"time"
 )
 
 // docker speaks to the engine directly: starting its command line costs tens of milliseconds, some of them while the
@@ -79,7 +81,10 @@ type mount struct {
 	RW                  bool
 }
 
-var errNotThere = errors.New("the Docker engine")
+var (
+	errNotThere = errors.New("the Docker engine")
+	errUnderWay = errors.New("the Docker engine")
+)
 
 func engine(ctx context.Context, method, path string, body, into any) error {
 	var send io.Reader
@@ -110,6 +115,9 @@ func engine(ctx context.Context, method, path string, body, into any) error {
 		if r.StatusCode == http.StatusNotFound {
 			return fmt.Errorf("%w: %s", errNotThere, e.Message)
 		}
+		if r.StatusCode == http.StatusConflict && strings.Contains(e.Message, "already in progress") {
+			return fmt.Errorf("%w: %s", errUnderWay, e.Message)
+		}
 		return fmt.Errorf("the Docker engine: %s: %s", r.Status, e.Message)
 	}
 	if into != nil {
@@ -121,6 +129,20 @@ func engine(ctx context.Context, method, path string, body, into any) error {
 func inspect(ctx context.Context, name string) (*inspected, error) {
 	var i inspected
 	return &i, engine(ctx, "GET", "/containers/"+url.PathEscape(name)+"/json", nil, &i)
+}
+
+// discard removes a container, and comes back when it is gone. The engine goes on with a removal when whoever asked for it
+// has been killed, and until that is done it refuses to begin another.
+func discard(ctx context.Context, name string) error {
+	for end := time.Now().Add(30 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		err := engine(ctx, "DELETE", "/containers/"+name+"?force=true", nil, nil)
+		if errors.Is(err, errNotThere) {
+			return nil
+		}
+		if !errors.Is(err, errUnderWay) || time.Now().After(end) {
+			return err
+		}
+	}
 }
 
 func setRestart(ctx context.Context, id string, p restartPolicy) error {
