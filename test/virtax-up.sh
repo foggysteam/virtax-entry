@@ -2,6 +2,7 @@
 # Installs a one-server virtax on THIS host, following https://docs.virtax.dev/setup/install/one-server
 # Only for a server you can throw away: virtax has no uninstall. Writes ./virtax.env for the tests.
 set -euo pipefail
+trap 'echo "virtax-up.sh: line $LINENO failed: $BASH_COMMAND" >&2' ERR
 version=${VIRTAX_VERSION:-0.1.22}; base=https://storage.googleapis.com/virtax-releases; dir=${VIRTAX_DIR:-$HOME/virtax}
 pool=${POOL:-12}   # GiB
 # virtax keeps 20 GiB of the disk free for itself. Below that a machine hangs at its first write, without a reason.
@@ -16,7 +17,8 @@ read -r card addr < <(ip -j -4 route get 1.1.1.1 | jq -r '.[0] | "\(.dev) \(.pre
 # The installer reaches every node over SSH, this host included.
 [ -f ~/.ssh/id_ed25519 ] || ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/id_ed25519
 cat ~/.ssh/id_ed25519.pub >> ~/.ssh/authorized_keys; chmod 700 ~/.ssh; chmod 600 ~/.ssh/authorized_keys; chmod go-w ~
-sudo systemctl start ssh; ssh-keyscan -H "$addr" >> ~/.ssh/known_hosts 2>/dev/null
+sudo systemctl start ssh   # which may take a moment to answer
+for try in $(seq 20); do ssh-keyscan -H "$addr" >> ~/.ssh/known_hosts 2>/dev/null && break; [ "$try" -lt 20 ]; sleep 1; done
 # Docker's FORWARD policy is DROP, and strict reverse path filtering loses the machines' packets.
 sudo sysctl -qw net.ipv4.conf.all.rp_filter=2
 sudo iptables -I FORWARD -s 10.64.0.0/10 -j ACCEPT; sudo iptables -I FORWARD -d 10.64.0.0/10 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
