@@ -34,19 +34,21 @@ type state struct {
 	Missing  []string
 	Released bool
 	Fork     bool
+	Left     bool        // it has a network of its own here, and does not need the old host any more
 	Waiting  []wire.Ends // connections on which the other side spoke last before the move
 }
 
 type agent struct {
-	mu    sync.Mutex
-	state *state
-	pages map[int]chan error
-	ports map[int]net.Listener
-	names []io.Closer
-	known atomic.Pointer[map[string][]string] // the containers that it finds by name, and where
-	left  *state                              // of a copy whose machine ended before it was released
-	leapt time.Duration
-	disks disks
+	mu     sync.Mutex
+	state  *state
+	pages  map[int]chan error
+	ports  map[int]net.Listener
+	direct direct
+	names  []io.Closer
+	known  atomic.Pointer[map[string][]string] // the containers that it finds by name, and where
+	left   *state                              // of a copy whose machine ended before it was released
+	leapt  time.Duration
+	disks  disks
 	warmth
 }
 
@@ -185,7 +187,11 @@ func (a *agent) do(conn *net.TCPConn, q wire.Request) (any, error) {
 	ready := func() error { return wire.Write(conn, wire.Reply{}) }
 	a.mu.Lock()
 	s := a.state
-	over := s != nil && s.Released && !slices.Contains([]string{"status", "release", "idle", "connections", "settle", "names"}, q.Op)
+	orders := []string{"status", "release", "idle", "connections", "settle", "names", "clients", "open", "shut", "leave"}
+	if s != nil && s.Left {
+		orders = []string{"status", "leave"}
+	}
+	over := s != nil && s.Released && !slices.Contains(orders, q.Op)
 	a.mu.Unlock()
 	if over {
 		return nil, errors.New("the container lives here now, and this machine takes no more orders")
@@ -277,21 +283,39 @@ func (a *agent) do(conn *net.TCPConn, q wire.Request) (any, error) {
 			return nil, err
 		}
 		return nil, a.rename(args)
-	case "idle", "connections", "settle":
+	case "idle", "connections", "settle", "clients", "open", "shut", "leave":
 		a.mu.Lock()
 		defer a.mu.Unlock()
+		if q.Op == "leave" { // also when the program has just ended, and is to start again
+			return nil, a.leave(ctx)
+		}
 		if a.state == nil || containerPID() == 0 {
 			return nil, errors.New("no container runs here")
 		}
-		if q.Op == "idle" {
+		switch q.Op {
+		case "idle":
 			return a.idle(ctx)
-		} else if q.Op == "connections" {
+		case "connections":
 			return a.connections()
+		case "clients":
+			return a.clients()
+		case "open":
+			args, err := decode[[]int](q.Args)
+			if err != nil {
+				return nil, err
+			}
+			return nil, a.openAlso(args)
+		case "shut":
+			a.shutPorts()
+			return nil, nil
 		}
 		args, err := decode[[]tcp.Connection](q.Args)
 		if err != nil {
 			return nil, err
 		}
+		// Whoever came straight here is told that it is over. What was said to them since the point is not known any more.
+		a.direct.end(true, false)
+		a.openPorts()
 		return a.settle(args)
 	}
 	return nil, fmt.Errorf("unknown request %q", q.Op)

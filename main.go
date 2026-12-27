@@ -32,6 +32,8 @@ transplant back NAME POINT        go back to a point, behind the same address
 transplant drop NAME FORK|POINT   remove forks or points
 transplant sleep NAME             put it away until somebody needs it, with its connections open
 transplant wake NAME              wake it, and let it stay awake
+transplant open NAME [PORT]       an address of its own on the new server, beside the old one
+transplant leave NAME             once its clients use that: go on without this host, which can then be switched off
 transplant free NAME              end the old copy in Docker, which still holds its memory
 transplant forget NAME --yes      no longer lead its clients to its machine, and remove all that this host keeps for it
 
@@ -49,7 +51,7 @@ func main() {
 	}
 	args := os.Args[2:]
 	commands := map[string]func([]string) error{
-		"move": move, "point": point, "points": points, "back": back, "fork": fork, "drop": drop, "sleep": sleep, "wake": wake, "free": free, "forget": forget,
+		"move": move, "point": point, "points": points, "back": back, "fork": fork, "drop": drop, "sleep": sleep, "wake": wake, "open": open, "leave": leave, "free": free, "forget": forget,
 		"status": status, "watch": watch,
 		"recover":  func([]string) error { return recoverAll() },
 		"agent":    func([]string) error { return land.Agent() },
@@ -214,6 +216,55 @@ func wake(args []string) error {
 	}
 	onlyWhole()
 	return mover.Wake(context.Background(), words[0], say(time.Now()))
+}
+
+func open(args []string) error {
+	flags, asJSON := command("open")
+	from := flags.String("from", "", "who may come: addresses or blocks such as 203.0.113.0/24, with commas between them, or everybody")
+	port := flags.Int("port", 0, "the number that it gets outside (default: any that is free)")
+	pool := flags.String("range", "", "the range of public ports to take it from (default: the first)")
+	shut := flags.Bool("close", false, "take these addresses away again")
+	words, err := parse(flags, args, 1, 100, "NAME [PORT...] --from ADDRESS")
+	if err != nil {
+		return err
+	}
+	if *shut {
+		return mover.Shut(context.Background(), words[0], say(time.Now()))
+	}
+	o := mover.Opening{Port: *port, Range: *pool}
+	switch *from {
+	case "":
+		return errors.New("say who may come, such as --from 203.0.113.7, or --from everybody")
+	case "everybody":
+	default:
+		o.From = strings.Split(*from, ",")
+	}
+	for _, w := range words[1:] {
+		if w == "" {
+			continue
+		}
+		n, err := strconv.ParseUint(w, 10, 16)
+		if err != nil || n == 0 {
+			return fmt.Errorf("%s is not a port", w)
+		}
+		o.Ports = append(o.Ports, int(n))
+	}
+	at, err := mover.Open(context.Background(), words[0], o, say(time.Now()))
+	if *asJSON {
+		print(at)
+	}
+	return err
+}
+
+func leave(args []string) error {
+	flags := flag.NewFlagSet("leave", flag.ExitOnError)
+	sure := flags.Bool("yes", false, "even though somebody still comes by way of this host, or nobody could reach it then")
+	words, err := parse(flags, args, 1, 1, "NAME")
+	if err != nil {
+		return err
+	}
+	onlyWhole()
+	return mover.Leave(context.Background(), words[0], *sure, say(time.Now()))
 }
 
 func free(args []string) error {

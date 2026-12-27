@@ -13,6 +13,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"transplant/internal/tcp"
 	"transplant/internal/wire"
 )
 
@@ -28,9 +29,11 @@ type journal struct {
 	Mover     int // the process that does the move, and when it started
 	Since     string
 
-	Back   *back         `json:",omitempty"` // it is on its way back to a point
-	Asleep *asleep       `json:",omitempty"` // its machine sleeps, or is about to
-	Rest   time.Duration `json:",omitempty"` // it is to sleep whenever it had nothing to do for so long
+	Back    *back            `json:",omitempty"` // it is on its way back to a point
+	Asleep  *asleep          `json:",omitempty"` // its machine sleeps, or is about to
+	Leaving leaving          `json:",omitempty"` // it is about to need this host no more
+	Ended   []tcp.Connection `json:",omitempty"` // those by way of this host that end with that
+	Rest    time.Duration    `json:",omitempty"` // it is to sleep whenever it had nothing to do for so long
 
 	runs time.Time // since when the original goes on, after undo
 }

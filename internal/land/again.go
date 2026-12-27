@@ -47,7 +47,7 @@ func (a *agent) startAgain(ctx context.Context) error {
 	if err := network(ctx, s.Prepare, sysctls); err != nil {
 		return err
 	}
-	if s.Fork {
+	if s.apart() {
 		err = a.forkNetwork(ctx)
 	} else {
 		err = a.speak(ctx)

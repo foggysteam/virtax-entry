@@ -96,6 +96,10 @@ func find(ctx context.Context, name string) (*journal, *os.File, error) {
 			held.Close()
 			return nil, nil, fmt.Errorf("%s was on its way back to a point. Run: transplant recover", name)
 		}
+		if j.Leaving != "" {
+			held.Close()
+			return nil, nil, fmt.Errorf("%s was about to leave this host. Run: transplant recover", name)
+		}
 		return j, held, nil
 	}
 	return nil, nil, fmt.Errorf("%s: %w", name, errNotMoved)
@@ -589,6 +593,9 @@ func Back(ctx context.Context, container, name string, say func(string, ...any))
 	if err := c.hush(ctx); err != nil {
 		return errors.Join(err, j.stay(ctx))
 	}
+	if err := j.Machine.client().Call(ctx, "shut", struct{}{}, nil); err != nil { // the gate does not hold those who come straight there
+		return errors.Join(err, j.stay(ctx))
+	}
 	if err := j.Machine.client().Call(ctx, "connections", struct{}{}, &b.Now); err != nil {
 		say("the machine cannot say how far its connections have come, so all of them end: %v", err)
 	}
@@ -748,10 +755,22 @@ func (j *journal) goTo(ctx context.Context, point, next string) (on []tcp.Connec
 	}
 	x.ID = next
 	for end := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
-		if err = x.client().Call(ctx, "settle", j.Back.Now, &on); err == nil || time.Now().After(end) {
-			return on, err
+		if err = x.client().Call(ctx, "settle", j.Back.Now, &on); err == nil {
+			break
+		} else if time.Now().After(end) {
+			return nil, err
 		}
 	}
+	doors, err := j.Container.doors(ctx) // the same for the container's own addresses, now that it is sure where it goes on
+	if err != nil {
+		return nil, err
+	}
+	for port, p := range doors {
+		if err := vx(ctx, nil, "port", "route", p.ID, "--to", fmt.Sprintf("%s:eth0:%d", next, port)); err != nil {
+			return nil, err
+		}
+	}
+	return on, nil
 }
 
 // scrap removes a machine and its disk.
@@ -762,13 +781,19 @@ func scrap(ctx context.Context, id string) error {
 	return vx(ctx, nil, "machine", "remove", id, "--disks", "all")
 }
 
-// stay gives up a way back whose machine still runs.
+// stay gives up a way back whose machine still runs, or a leave before it was decided.
 func (j *journal) stay(ctx context.Context) error {
 	if err := j.Container.speakAgain(ctx); err != nil {
 		return err
 	}
-	j.Back = nil
-	return j.write()
+	var err error
+	if j.Back != nil {
+		if err = j.Machine.client().Call(ctx, "open", []int{}, nil); err != nil {
+			err = fmt.Errorf("at the machine's own address %s does not answer again: %w", j.Container.Name, err)
+		}
+	}
+	j.Back, j.Leaving, j.Ended = nil, "", nil
+	return errors.Join(err, j.write())
 }
 
 // goOnBack ends a way back that was cut off. If the machine is still there, it has not gone back yet, and does not.

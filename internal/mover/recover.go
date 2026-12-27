@@ -230,6 +230,9 @@ func Recover(ctx context.Context, dir string, say func(string, ...any)) error {
 // tend is for a move that is done: this host leads to the machine, and a sleep or a way back that was cut off ends.
 func (j *journal) tend(ctx context.Context, say func(string, ...any)) error {
 	c := &j.Container
+	if j.Leaving == decided || j.Leaving == gone { // it needs no way through here any more
+		return j.goOnLeaving(ctx, say)
+	}
 	gate, err := c.holds(ctx)
 	if err != nil {
 		return err
@@ -252,6 +255,9 @@ func (j *journal) tend(ctx context.Context, say func(string, ...any)) error {
 		say("%s: %v", c.Name, err)
 	}
 	switch {
+	case j.Leaving == looking:
+		say("%s: it was about to leave this host, and had not begun. It goes on as it is", c.Name)
+		return j.stay(ctx)
 	case j.Back != nil:
 		return j.goOnBack(ctx, say)
 	case j.Asleep != nil && gate == quiet && Watched():
@@ -297,6 +303,9 @@ func (c *container) thaw() error {
 // afterRestart is for a move that this host's own restart cut off. The original's memory is gone with it.
 func (j *journal) afterRestart(ctx context.Context, who owner, say func(string, ...any)) error {
 	c := &j.Container
+	if who.left() && (j.Leaving == decided || j.Leaving == gone) {
+		return j.goOnLeaving(ctx, say)
+	}
 	if who.left() {
 		say("%s: this host has restarted since it moved. The copy in machine %s (%s) goes on, and this host leads to it again", c.Name, j.Machine.Name, j.Machine.Address)
 		if err := c.rebuild(ctx, j.Machine.Tunnel); err != nil {
@@ -366,6 +375,9 @@ type Report struct {
 	Rest      time.Duration `json:",omitempty"`
 	Points    []Point       `json:",omitempty"`
 	Forks     []Fork        `json:",omitempty"`
+
+	Open    map[string]string `json:",omitempty"` // its ports, and the addresses that lead straight to its machine
+	Clients *wire.Clients     `json:",omitempty"` // by which way they come
 }
 
 // Look says who has each container's connection now.
@@ -389,6 +401,13 @@ func Look(ctx context.Context) ([]Report, error) {
 			r.Asleep = &j.Asleep.Since
 		} else if err := j.Machine.client().Call(ctx, "status", struct{}{}, &r.Copy); err != nil {
 			r.CopyError = err.Error()
+		} else if r.Copy.Running && who == moved {
+			if now := (wire.Clients{}); j.Machine.client().Call(ctx, "clients", struct{}{}, &now) == nil {
+				r.Clients = &now
+			}
+		}
+		if doors, _ := j.Container.doors(ctx); len(doors) > 0 {
+			r.Open = addressesOf(doors)
 		}
 		// They are virtax's to know. If it does not answer, all else is still worth telling.
 		r.Points, _ = pointsOf(ctx, j.Container.ID)
@@ -493,36 +512,47 @@ func Forget(ctx context.Context, name string, sure bool) error {
 		if !sure && err != nil {
 			return err
 		} else if !sure && (len(there) > 0 || j.Back != nil) {
-			return fmt.Errorf("clients reach %[1]s only by way of this host. If it forgets %[1]s, they lose it, now and for good. The machine %[2]s goes on, with all that it holds. If you want that: transplant forget %[1]s --yes. To get only the memory of the old copy back: transplant free %[1]s", name, j.Machine.Name)
+			return fmt.Errorf("clients may reach %[1]s by way of this host. If it forgets %[1]s, they lose it, now and for good, and %[1]s reaches nobody. The machine %[2]s goes on, with all that it holds. If you want that: transplant forget %[1]s --yes. If %[1]s is to go on without this host: transplant leave %[1]s. To get only the memory of the old copy back: transplant free %[1]s", name, j.Machine.Name)
 		}
 		if who == quiet && len(there) > 0 {
-			if err := j.tend(ctx, func(string, ...any) {}); err != nil {
+			if err := j.tend(ctx, func(string, ...any) {}); err != nil || j.Leaving == gone {
 				return err
 			}
 			if err := j.wake(ctx); err != nil {
 				return err
 			}
 		}
-		// The original first. As long as it exists, the gate has to keep it silent.
-		if err := engine(ctx, "DELETE", "/containers/"+c.ID+"?force=true", nil, nil); err != nil && !errors.Is(err, errNotThere) {
-			return err
-		}
-		if err := c.reopen(ctx); err != nil {
-			return err
-		}
-		if err := discard(ctx, c.standInName()); err != nil {
-			return err
-		}
-		for _, l := range c.Links {
-			run.Out(ctx, "ip", "neigh", "del", l.ip(), "dev", l.Bridge)
-		}
-		if !j.Machine.near() {
-			if err := remove(ctx, j.Machine.label(), "port"); err != nil {
+		if err == nil && len(there) == 0 { // and nothing is left that they could lead to
+			if err := remove(ctx, c.opened(), "port"); err != nil {
 				return err
 			}
 		}
-		os.RemoveAll(c.scratch())
-		return c.remove()
+		return j.letGo(ctx)
 	}
 	return fmt.Errorf("no move of %s is known", name)
+}
+
+// letGo removes all that this host keeps for a container that has moved: the old copy, the gate, the tunnels and the journal.
+func (j *journal) letGo(ctx context.Context) error {
+	c := &j.Container
+	// The original first. As long as it exists, the gate has to keep it silent.
+	if err := engine(ctx, "DELETE", "/containers/"+c.ID+"?force=true", nil, nil); err != nil && !errors.Is(err, errNotThere) {
+		return err
+	}
+	if err := c.reopen(ctx); err != nil {
+		return err
+	}
+	if err := discard(ctx, c.standInName()); err != nil {
+		return err
+	}
+	for _, l := range c.Links {
+		run.Out(ctx, "ip", "neigh", "del", l.ip(), "dev", l.Bridge)
+	}
+	if !j.Machine.near() {
+		if err := remove(ctx, j.Machine.label(), "port"); err != nil {
+			return err
+		}
+	}
+	os.RemoveAll(c.scratch())
+	return c.remove()
 }

@@ -174,6 +174,12 @@ type Idle struct {
 	CPU    time.Duration // that it used, since ever
 }
 
+// Clients says by which way those come who are connected to a container that moved.
+type Clients struct {
+	Old map[string]int // by way of the old host: from which address, and how many connections
+	New int            // straight to the machine
+}
+
 // Client reaches the agent of one machine.
 type Client struct {
 	Address string // host:port

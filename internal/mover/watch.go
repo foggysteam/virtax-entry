@@ -127,7 +127,7 @@ func (w *watcher) run(ctx context.Context) {
 			return
 		}
 		switch {
-		case j.Step != "done" || j.Back != nil: // a move or a way back is under way
+		case j.Step != "done" || j.Back != nil || j.Leaving != "": // a move, a way back or a leave is under way
 			w.wait(ctx, time.Second)
 		case j.Asleep != nil:
 			w.restless = restless{}
@@ -177,7 +177,7 @@ func (w *watcher) locked(do func(j *journal) error) error {
 func (w *watcher) sleep(ctx context.Context, rest time.Duration) bool {
 	w.restless = restless{}
 	err := w.locked(func(j *journal) error {
-		if j.Asleep != nil || j.Rest == 0 || j.Back != nil || j.Step != "done" {
+		if j.Asleep != nil || j.Rest == 0 || j.Back != nil || j.Leaving != "" || j.Step != "done" {
 			return nil
 		}
 		began := time.Now()

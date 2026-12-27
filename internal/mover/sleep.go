@@ -138,6 +138,11 @@ func Sleep(ctx context.Context, name string, after time.Duration, must bool, say
 		return err
 	}
 	defer held.Close()
+	if doors, err := j.Container.doors(ctx); err != nil {
+		return err
+	} else if len(doors) > 0 {
+		return fmt.Errorf("%[1]s has an address of its own, and who comes that way could not wake it. If it is to sleep, take that away first: transplant open %[1]s --close", name)
+	}
 	if after > 0 {
 		j.Rest = after
 		say("%s sleeps from now on whenever it has had nothing to do for %s, and wakes up when somebody needs it", name, after)

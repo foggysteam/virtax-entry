@@ -41,8 +41,8 @@ func (a *agent) lookAround() {
 	if s == nil || !s.Released {
 		return
 	}
-	if s.Fork {
-		if own != "" && own != s.Machine { // a fork of a fork. Its network fits any address
+	if s.apart() {
+		if own != "" && own != s.Machine { // a fork of a fork, or of one that left the old host. Its network fits any address
 			if err := a.nowFork(own); err != nil {
 				fmt.Fprintln(os.Stderr, "transplant:", err)
 			}
@@ -101,6 +101,7 @@ func (a *agent) startFork(ctx context.Context, args wire.Which) error {
 
 func (a *agent) nowFork(own string) error {
 	a.state.Fork, a.state.Machine = true, own
+	a.direct.end(false, false)
 	// It must not be able to speak to the original's agent, or to other forks.
 	if err := os.WriteFile(at("token"), []byte(rand.Text()+rand.Text()), 0o600); err != nil {
 		return err
@@ -110,8 +111,9 @@ func (a *agent) nowFork(own string) error {
 
 func (a *agent) forkNetwork(ctx context.Context) error {
 	s := a.state
-	for i := range s.Nets {
+	for i, n := range s.Nets {
 		run.Out(ctx, "ip", "link", "del", fmt.Sprintf("fk%d", i)) // left from before the container started again
+		run.Out(ctx, "ip", "-n", netns, "link", "del", n.Name)
 	}
 	// The original's neighbours are not the fork's. No way leads to them from here, and none shall.
 	neighbours := ""
@@ -120,9 +122,8 @@ func (a *agent) forkNetwork(ctx context.Context) error {
 			neighbours += fmt.Sprintf("iifname \"fk*\" ip daddr %s reject; ", net.Masked())
 		}
 	}
-	var outside, inside, rules strings.Builder
+	var outside, rules strings.Builder
 	for i, n := range s.Nets {
-		fmt.Fprintf(&inside, "link del %s\n", n.Name)
 		fmt.Fprintf(&outside, "link add fk%d mtu %d type veth peer name %s mtu %d netns %s\n", i, n.MTU, n.Name, n.MTU, netns)
 		if n.GatewayMAC != "" {
 			fmt.Fprintf(&outside, "link set fk%d address %s\n", i, n.GatewayMAC)
@@ -135,9 +136,6 @@ func (a *agent) forkNetwork(ctx context.Context) error {
 		fmt.Fprintf(&outside, "route replace %s/32 dev fk%d\n", ip, i)
 		fmt.Fprintf(&rules, "  chain in%d { type filter hook forward priority 0; iifname \"fk%d\" meta l4proto tcp ct state invalid reject with tcp reset; %s }\n", i, i, neighbours)
 		fmt.Fprintf(&rules, "  chain out%d { type nat hook postrouting priority 100; ip saddr %s oifname != \"fk%d\" masquerade; }\n", i, ip, i)
-	}
-	if _, err := run.In(ctx, inside.String(), "ip", "-n", netns, "-batch", "-"); err != nil {
-		return err
 	}
 	if _, err := run.In(ctx, outside.String(), "ip", "-batch", "-"); err != nil {
 		return err
@@ -160,38 +158,14 @@ func (a *agent) openPorts() {
 		return
 	}
 	ip, _, _ := strings.Cut(a.state.Nets[0].Address, "/")
-	listen := func(host string, port int) {
-		if a.ports[port] != nil {
-			return
-		}
-		l, err := net.Listen("tcp4", fmt.Sprintf("%s:%d", host, port))
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "transplant:", err)
-			return
-		}
-		a.ports[port] = l
-		go func() {
-			for {
-				conn, err := l.Accept()
-				if err != nil {
-					return
-				}
-				go func() {
-					to, err := dialInside(fmt.Sprintf("%s:%d", ip, port))
-					if err != nil {
-						conn.Close()
-						return
-					}
-					copyBoth(conn, to)
-				}()
-			}
-		}()
-	}
+	a.direct.Lock()
+	a.direct.shut = false
+	a.direct.Unlock()
 	for _, port := range a.state.Ports {
-		listen("", port)
+		a.listen("", port, ip)
 	}
 	for _, port := range a.state.Private {
-		listen("127.0.0.1", port)
+		a.listen("127.0.0.1", port, ip)
 	}
 }
 

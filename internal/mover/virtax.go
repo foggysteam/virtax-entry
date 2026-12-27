@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -58,17 +59,12 @@ func (m *move) reachable(ctx context.Context) error {
 	if err != nil || strings.HasPrefix(device, "virtax") {
 		return err
 	}
-	var all struct {
-		Ranges []struct {
-			Name, Use string
-			Blocks    []string
-		}
-	}
-	if err := vx(ctx, &all, "range", "list"); err != nil {
+	all, err := ranges(ctx)
+	if err != nil {
 		return err
 	}
-	for _, r := range all.Ranges {
-		if r.Use != "ports" || len(r.Blocks) == 0 || m.Range != "" && m.Range != r.Name {
+	for _, r := range all {
+		if m.Range != "" && m.Range != r.Name {
 			continue
 		}
 		x.Range = r.Name
@@ -93,6 +89,18 @@ func (m *move) reachable(ctx context.Context) error {
 		return vx(ctx, nil, "port", "route", tunnel.ID, "--to", fmt.Sprintf("%s:eth0:%d", x.ID, tunnel.Port))
 	}
 	return errors.New("this host is no virtax worker, so it can reach the machine only through public ports, and virtax has no range for them (vx range list)")
+}
+
+type addressRange struct {
+	Name, Use string
+	Blocks    []string
+}
+
+// ranges are those that public ports can be taken from.
+func ranges(ctx context.Context) ([]addressRange, error) {
+	var all struct{ Ranges []addressRange }
+	err := vx(ctx, &all, "range", "list")
+	return slices.DeleteFunc(all.Ranges, func(r addressRange) bool { return r.Use != "ports" || len(r.Blocks) == 0 }), err
 }
 
 func vx(ctx context.Context, into any, args ...string) error {
