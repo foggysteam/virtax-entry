@@ -1,6 +1,7 @@
 package mover
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -190,35 +191,43 @@ func (m *move) landingDisk(ctx context.Context, network string) (_ string, err e
 		}
 		os.Remove(note)
 	}()
+	// virtax itself waits for ever, for example while its storage pool has no room.
+	limited, cancel := context.WithTimeoutCause(ctx, 10*time.Minute, errors.New("virtax did not finish the disk that machines start from within ten minutes. Is its storage pool full? vx node list --json shows poolFree"))
+	defer cancel()
+	defer func() {
+		if err != nil && limited.Err() != nil {
+			err = context.Cause(limited)
+		}
+	}()
 	var disk, builder named
-	if err := vx(ctx, &disk, "disk", "from-image", baseImage, "--name", name+"-unfinished", "--label", label); err != nil {
+	if err := vx(limited, &disk, "disk", "from-image", baseImage, "--name", name+"-unfinished", "--label", label); err != nil {
 		return "", err
 	}
-	if err := vx(ctx, nil, "disk", "wait", disk.ID); err != nil {
+	if err := vx(limited, nil, "disk", "wait", disk.ID); err != nil {
 		return "", err
 	}
-	if err := vx(ctx, &builder, "machine", "create", disk.ID, "--name", name+"-builder", "--label", label, "--cpus", "2", "--memory", "1G", "--net", "eth0="+network, "--wait", "--", "sleep", "infinity"); err != nil {
+	if err := vx(limited, &builder, "machine", "create", disk.ID, "--name", name+"-builder", "--label", label, "--cpus", "2", "--memory", "1G", "--net", "eth0="+network, "--wait", "--", "sleep", "infinity"); err != nil {
 		return "", err
 	}
 	// Its writes need not reach the disk one by one, because until the machine has stopped nobody uses it. Others wait less then.
 	install := "export DEBIAN_FRONTEND=noninteractive; echo force-unsafe-io > /etc/dpkg/dpkg.cfg.d/fast; apt-get update -qq && apt-get install -y -qq --no-install-recommends " + packages +
 		" && apt-get clean && rm -rf /var/lib/apt/lists/* /etc/dpkg/dpkg.cfg.d/fast && mkdir -p /var/lib/transplant && chmod 700 /var/lib/transplant && sync"
-	if err := vx(ctx, nil, "machine", "exec", builder.ID, "--no-terminal", "--", "sh", "-c", install); err != nil {
+	if err := vx(limited, nil, "machine", "exec", builder.ID, "--no-terminal", "--", "sh", "-c", install); err != nil {
 		return "", err
 	}
 	for from, to := range map[string]string{self: "/usr/local/bin/transplant", m.CRIU: "/usr/local/sbin/criu"} {
-		if err := vx(ctx, nil, "machine", "fs", "write", builder.ID, to, "--input", from, "--mode", "755"); err != nil {
+		if err := vx(limited, nil, "machine", "fs", "write", builder.ID, to, "--input", from, "--mode", "755"); err != nil {
 			return "", err
 		}
 	}
-	if err := vx(ctx, nil, "machine", "stop", builder.ID, "--wait"); err != nil {
+	if err := vx(limited, nil, "machine", "stop", builder.ID, "--wait"); err != nil {
 		return "", err
 	}
-	if err := vx(ctx, nil, "machine", "remove", builder.ID); err != nil {
+	if err := vx(limited, nil, "machine", "remove", builder.ID); err != nil {
 		return "", err
 	}
 	// The name says that it is complete, so it comes last.
-	if err := vx(ctx, nil, "disk", "update", disk.ID, "--name", name); err != nil {
+	if err := vx(limited, nil, "disk", "update", disk.ID, "--name", name); err != nil {
 		return "", err
 	}
 	// The one that this host had made for an earlier version is of no use any more.
@@ -265,8 +274,10 @@ func (m *move) makeMachine(ctx context.Context) error {
 	if err := vx(ctx, &disk, append([]string{"disk", "copy", landing, "--name", x.Name}, labels...)...); err != nil {
 		return err
 	}
-	if err := vx(ctx, nil, "disk", "wait", disk.ID); err != nil {
-		return err
+	limited, cancel := context.WithTimeoutCause(ctx, 2*time.Minute, errors.New("virtax did not copy a disk within two minutes. Is its storage pool full? vx node list --json shows poolFree"))
+	defer cancel()
+	if err := vx(limited, nil, "disk", "wait", disk.ID); err != nil {
+		return cmp.Or(context.Cause(limited), err)
 	}
 	has, _ := strconv.ParseInt(strings.Trim(string(disk.Size), `"`), 10, 64)
 	if needs := 6 + (used*3/2)>>30; has < needs<<30 {
@@ -287,8 +298,8 @@ func (m *move) makeMachine(ctx context.Context) error {
 	if err := x.started(ctx); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
+	ctx, done := context.WithTimeout(ctx, 30*time.Second)
+	defer done()
 	if err := m.reachable(ctx); err != nil {
 		return err
 	}
