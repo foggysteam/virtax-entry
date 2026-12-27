@@ -89,8 +89,8 @@ func (c *container) buildGate(ctx context.Context, tunnel string) error {
 	first, _ := strconv.Atoi(port)
 	var links strings.Builder
 	script := fmt.Sprintf("add table netdev %[1]s\nadd chain netdev %[1]s original\n", c.table())
-	// Tunnel packets are taken from this one machine. A fork of it holds the same tunnel, and must not get through. If the
-	// machine is reached by its worker's address, that is the fork's too, and only its own wall holds it back: see speak.
+	// Tunnel packets are taken from this one machine. A fork of it holds the same tunnel, and its walls keep it quiet: see speak
+	// and copies. This is a third one where the machine has an address that a fork has not, and not one if it is its worker's.
 	outside := fmt.Sprintf("add table inet %[1]s\nadd chain inet %[1]s input { type filter hook input priority -300; }\n", c.table())
 	for i, l := range c.Links {
 		fmt.Fprintf(&links, "link add %s mtu %d type vxlan id %d local %s remote %s dstport %d srcport %d %d dev %s nolearning\n",

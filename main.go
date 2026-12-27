@@ -146,6 +146,7 @@ func fork(args []string) error {
 	flags, asJSON := command("fork")
 	from := flags.String("point", "", "fork it as it was at this point (default: as it is now)")
 	count := flags.Int("copies", 1, "how many")
+	flags.BoolVar(&o.NoInternet, "no-internet", false, "let them open nothing to the outside: they only answer")
 	memory := machineFlags(flags, &o)
 	words, err := parse(flags, args, 1, 2, "NAME [FORK]")
 	if err != nil {

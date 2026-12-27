@@ -274,8 +274,12 @@ func (m *move) makeMachine(ctx context.Context) error {
 			return err
 		}
 	}
+	egress := "eth0=all"
+	if m.NoInternet {
+		egress = "eth0=none" // what the move needs are answers to this host, which it is never kept from
+	}
 	id, err := create(ctx, append(append([]string{disk.ID, "--name", x.Name}, labels...), "--cpus", fmt.Sprint(m.CPUs), "--memory", fmt.Sprintf("%dM", (memory+mib-1)/mib),
-		"--net", "eth0="+network, "--command", "/usr/local/bin/transplant", "--", "land")...)
+		"--net", "eth0="+network, "--egress", egress, "--command", "/usr/local/bin/transplant", "--", "land")...)
 	if err != nil {
 		return err
 	}

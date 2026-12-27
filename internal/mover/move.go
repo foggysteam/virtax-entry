@@ -40,6 +40,7 @@ type Options struct {
 	FullSpeed  bool // copy files as fast as they go, however slow the container's disk gets
 	Rehearse   bool
 	Fork       bool // the original goes on here, and the copy by itself there
+	NoInternet bool // for that copy
 	Say        func(format string, args ...any)
 }
 

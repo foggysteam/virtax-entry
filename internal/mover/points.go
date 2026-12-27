@@ -28,12 +28,54 @@ type thing struct {
 	Labels                                          map[string]string
 	Disks                                           []struct{ Name, Disk string } // of a point
 	Shape                                           struct {
-		Devices []struct{ Kind, Name, Address, Disk, Network string }
+		Devices []struct {
+			Kind, Name, Address, Disk, Network string
+			Egress                             json.RawMessage // true, false, or rules
+		}
 	}
 	To struct {
 		Net  string
 		Port int
 	}
+}
+
+// egress says, for vx machine create, what a machine that carries on from a point may send out: what the point's could, after
+// the rules first. virtax tries them in order, and lets out what none of them is about.
+func (t thing) egress(first ...string) ([]string, error) {
+	var rules []struct {
+		Action, To, Protocol string
+		Ports                []json.RawMessage
+	}
+	for _, d := range t.Shape.Devices {
+		switch said := string(d.Egress); {
+		case d.Kind != "net" || said == "" || said == "true" || said == "null":
+		case said == "false":
+			return []string{"--egress", "eth0=none"}, nil
+		default:
+			if err := json.Unmarshal(d.Egress, &rules); err != nil {
+				return nil, fmt.Errorf("what %s may send out: %w", t.Name, err)
+			}
+		}
+	}
+	for _, r := range rules {
+		var ports []string
+		for _, p := range r.Ports {
+			var span struct{ From, To int }
+			if json.Unmarshal(p, &span) == nil {
+				p = fmt.Appendf(nil, "%d-%d", span.From, span.To)
+			}
+			ports = append(ports, string(p))
+		}
+		first = append(first, strings.Join(strings.Fields(r.Action+" "+r.To+" "+r.Protocol+" "+strings.Join(ports, ",")), " "))
+	}
+	if len(first) == 0 {
+		return []string{"--egress", "eth0=all"}, nil
+	}
+	var args []string
+	for _, r := range first {
+		args = append(args, "--egress", "eth0="+r)
+	}
+	return args, nil
 }
 
 func (t thing) network() string {
@@ -204,7 +246,7 @@ func (j *journal) point(ctx context.Context, name string) (*thing, error) {
 }
 
 // carryOn makes a machine that carries on from a point: a copy of its boot disk, and its memory.
-func carryOn(ctx context.Context, p *thing, name, address string, labels ...string) (*machine, error) {
+func carryOn(ctx context.Context, p *thing, name, address string, egress []string, labels ...string) (*machine, error) {
 	i := slices.IndexFunc(p.Disks, func(d struct{ Name, Disk string }) bool { return d.Name == "boot" })
 	if i < 0 {
 		return nil, fmt.Errorf("the point %s has no boot disk", p.Name)
@@ -226,7 +268,7 @@ func carryOn(ctx context.Context, p *thing, name, address string, labels ...stri
 		at += ":" + address
 	}
 	x := &machine{Name: name}
-	id, err := create(ctx, append([]string{disk.ID, "--point", p.ID, "--net", at}, labelled...)...)
+	id, err := create(ctx, slices.Concat([]string{disk.ID, "--point", p.ID, "--net", at}, egress, labelled)...)
 	if err != nil {
 		return nil, unneeded(err)
 	}
@@ -355,7 +397,7 @@ func Copies(ctx context.Context, o Options, from string, count int) ([]Fork, err
 	if err != nil {
 		return nil, err
 	}
-	return copies(ctx, &j.Container, j.Machine, p, names, o.Say)
+	return copies(ctx, &j.Container, j.Machine, p, names, o)
 }
 
 // outOfDocker copies the container into a machine, as a move does, and lets both go on. More forks come out of the first.
@@ -389,11 +431,24 @@ func outOfDocker(ctx context.Context, o Options, count int) ([]Fork, error) {
 	if err := vx(ctx, nil, "point", "wait", p.ID); err != nil {
 		return forks, err
 	}
-	more, err := copies(ctx, r.container, r.by, &p, names[1:], say)
+	more, err := copies(ctx, r.container, r.by, &p, names[1:], o)
 	return append(forks, more...), err
 }
 
-func copies(ctx context.Context, c *container, by machine, p *thing, names []string, say func(string, ...any)) ([]Fork, error) {
+// A fork wakes up with the original's tunnel to this host. From its first moment on, virtax lets nothing out of it that goes
+// there. That holds whatever happens in the machine. On a virtax worker the rule is not needed: no machine opens anything to one.
+func copies(ctx context.Context, c *container, by machine, p *thing, names []string, o Options) ([]Fork, error) {
+	_, port, err := net.SplitHostPort(by.Tunnel)
+	if err != nil {
+		return nil, err
+	}
+	egress, err := p.egress(fmt.Sprintf("deny %s/32 udp %s", by.Host, port))
+	if err != nil {
+		return nil, err
+	}
+	if o.NoInternet {
+		egress = []string{"--egress", "eth0=none"}
+	}
 	type result struct {
 		fork *Fork
 		err  error
@@ -403,7 +458,7 @@ func copies(ctx context.Context, c *container, by machine, p *thing, names []str
 		results[i] = make(chan result, 1)
 		go func() {
 			began, mark := time.Now(), newToken()[:16]
-			x, err := carryOn(ctx, p, name, "", of(c.ID), "transplant-fork="+mark)
+			x, err := carryOn(ctx, p, name, "", egress, of(c.ID), "transplant-fork="+mark)
 			var f *Fork
 			if err == nil {
 				f, err = open(ctx, c, by, x, mark)
@@ -422,7 +477,7 @@ func copies(ctx context.Context, c *container, by machine, p *thing, names []str
 		r := <-r
 		if errs = append(errs, r.err); r.err == nil {
 			forks = append(forks, *r.fork)
-			say("%s: the same memory and processes, in machine %s, after %.1f s. %s", r.fork.Name, r.fork.Machine, r.fork.MS/1000, r.fork.reach())
+			o.Say("%s: the same memory and processes, in machine %s, after %.1f s. %s", r.fork.Name, r.fork.Machine, r.fork.MS/1000, r.fork.reach())
 		}
 	}
 	return forks, errors.Join(errs...)
@@ -725,7 +780,7 @@ func (j *journal) goTo(ctx context.Context, point, next string) (on []tcp.Connec
 		if err := vx(ctx, &p, "point", "get", point); err != nil {
 			return nil, err
 		}
-		made, err := carryOn(ctx, &p, x.Name, x.Address, x.label(), of(j.Container.ID))
+		made, err := carryOn(ctx, &p, x.Name, x.Address, nil, x.label(), of(j.Container.ID))
 		if err != nil {
 			return nil, err
 		}

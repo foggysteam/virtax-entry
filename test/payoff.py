@@ -54,7 +54,8 @@ for q in quiet:
 
 
 def fork(words, kernel):
-    """Forks it, and checks that each fork has its memory, goes on by itself and reaches the internet. Returns where the memory was."""
+    """Forks it, and checks that each fork has its memory, goes on by itself and reaches the internet, or not. Returns where the memory was."""
+    shut = "--no-internet" in words
     forks, at = transplant(f"fork ledger {words} --copies {a.forks} --json"), None
     check(len(forks) == a.forks, f"{len(forks)} forks run {transplant.took:.1f} s after they were asked for")
     for f in forks:
@@ -66,7 +67,11 @@ def fork(words, kernel):
         # From within the container's own network, found by its program.
         inside = 'for p in /proc/[0-9]*; do grep -qs "ledger[.]py" $p/cmdline && exec nsenter --net=$p/ns/net timeout 5 bash -c "exec 3<>/dev/tcp/1.1.1.1/443 && echo reached"; done; echo no such program here'
         out = sh(f"vx machine exec {f['machine']} --no-terminal -- bash -c '{inside}' 2>&1", check=False)
-        check("reached" in out, f"{f['name']} opens a connection to the internet by itself: {out[-120:]}")
+        check(("reached" in out) != shut and "no such" not in out, f"{f['name']} {'opens no connection to the internet, as asked' if shut else 'opens a connection to the internet by itself'}: {out[-120:]}")
+        rules = [d["egress"] for d in json.loads(sh(f"vx machine get {f['machine']} --json"))["shape"]["devices"] if d["kind"] == "net"][0]
+        first_out = kernel == first["kernel"] and "--point" not in words and f is forks[0]  # that one is made before it is a copy of anything
+        check(rules is False if shut else rules is True if first_out else rules[0]["action"] == "deny" and rules[0]["protocol"] == "udp" and len(rules) == 1,
+              f"what virtax lets out of {f['name']}: {rules}")
         wall = sh(f"vx machine exec {f['machine']} --no-terminal -- nft list table inet wall | grep -o 'packets [0-9]*'", check=False)
         transplant.held = getattr(transplant, "held", []) + [int(wall[8:] or -1)]
     transplant.state = transplant("status")
@@ -75,6 +80,7 @@ def fork(words, kernel):
 
 
 # Out of Docker, while it stays there.
+fork("--no-internet", first["kernel"])
 fork("", first["kernel"])
 check([(s["Owner"], len(s["Forks"])) for s in transplant.state] == [("original", a.forks)], "transplant status names the forks of a container that has not moved")
 time.sleep(1)
@@ -97,6 +103,7 @@ seen = world.say("look")
 check(not seen["wrong"], f"took a point in {1000 * transplant.took:.0f} ms, and the longest that a client waited was {seen['longest_ms']} ms")
 world.say("mark")
 fork("--point noon", first["kernel"])
+fork("--point noon --no-internet", first["kernel"])
 time.sleep(1)
 seen = world.say("look")
 check(not seen["wrong"] and seen["waiting_ms"] < 1000, f"the clients never noticed the forks: longest wait {seen['longest_ms']} ms. The forks' own wall held back {[n for n in transplant.held if n >= 0]} packets for them, and {sh("nft list ruleset | grep 'udp dport.*counter packets' | grep -o 'packets [0-9]*'")[8:]} more came to this host and were dropped")

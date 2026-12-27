@@ -1,6 +1,7 @@
 package mover
 
 import (
+	"encoding/json"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -141,5 +142,25 @@ func TestWatchEnds(t *testing.T) {
 		}
 	case <-time.After(25 * time.Second):
 		t.Fatal("it does not end")
+	}
+}
+
+func TestEgress(t *testing.T) {
+	for said, want := range map[string]string{
+		`true`: "deny 192.0.2.1/32 udp 4791", ``: "deny 192.0.2.1/32 udp 4791", `false`: "none",
+		`[{"action":"deny","to":"0.0.0.0/0","protocol":"tcp","ports":[25,{"from":8000,"to":8100}]},{"action":"allow","to":"0.0.0.0/0"}]`: "deny 192.0.2.1/32 udp 4791;deny 0.0.0.0/0 tcp 25,8000-8100;allow 0.0.0.0/0",
+	} {
+		device := `{"kind":"net","name":"eth0"}`
+		if said != "" {
+			device = `{"kind":"net","name":"eth0","egress":` + said + `}`
+		}
+		var p thing
+		if err := json.Unmarshal([]byte(`{"shape":{"devices":[{"kind":"block","name":"boot"},`+device+`]}}`), &p); err != nil {
+			t.Fatal(err)
+		}
+		args, err := p.egress("deny 192.0.2.1/32 udp 4791")
+		if got := strings.ReplaceAll(strings.ReplaceAll(strings.Join(args, ";"), "--egress;", ""), "eth0=", ""); err != nil || got != want {
+			t.Errorf("%s: %s, not %s (%v)", said, got, want, err)
+		}
 	}
 }
