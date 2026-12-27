@@ -28,13 +28,14 @@ func TestNoQuestions(t *testing.T) {
 		if err := nft(ctx, count); err != nil {
 			t.Skip(err)
 		}
+		run.Out(ctx, "ip", "neigh", "flush", "to", "10.97.0.2", "dev", "asks") // or it still waits for the last answer, and does not ask
 		run.Out(ctx, "ping", "-c", "1", "-W", "1", to)
 		out, err := run.Out(ctx, "nft", "list", "chain", "netdev", c.table(), "seen")
 		if err != nil {
 			t.Fatal(err)
 		}
 		for line := range strings.SplitSeq(out, "\n") {
-			if strings.Contains(line, what) {
+			if strings.Contains(line, `comment "`+what+`"`) {
 				return !strings.Contains(line, "packets 0 ")
 			}
 		}
