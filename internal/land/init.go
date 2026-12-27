@@ -14,8 +14,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+var base = "/var/lib/transplant" // all that this machine keeps
+
 const (
-	base    = "/var/lib/transplant"
 	pidFile = "/run/transplant.pid" // the moved container's first process
 )
 

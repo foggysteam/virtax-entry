@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"slices"
 	"strconv"
@@ -54,7 +55,7 @@ type Opening struct {
 }
 
 // Open gives a container that has moved an address of its own in virtax. What this host does for it goes on as before.
-func Open(ctx context.Context, name string, o Opening, say func(string, ...any)) (map[string]string, error) {
+func Open(ctx context.Context, name string, o Opening, say func(string, ...any)) (at map[string]string, err error) {
 	j, held, err := find(ctx, name)
 	if err != nil {
 		return nil, err
@@ -86,6 +87,13 @@ func Open(ctx context.Context, name string, o Opening, say func(string, ...any))
 	if err := x.client().Call(ctx, "open", ports, nil); err != nil {
 		return nil, err
 	}
+	defer func() { // what got no address after all is not to answer in virtax's network either
+		if err != nil {
+			if doors, no := c.doors(context.WithoutCancel(ctx)); no == nil {
+				x.client().Call(context.WithoutCancel(ctx), "close", slices.DeleteFunc(slices.Clone(ports), func(p int) bool { return doors[p].ID != "" }), nil)
+			}
+		}
+	}()
 	if o.Range == "" {
 		o.Range = x.Range
 	}
@@ -141,17 +149,40 @@ func whom(from []string) string {
 	return strings.Join(from, ", ")
 }
 
-// Shut takes the container's own addresses away again. Who came by them loses the connection.
-func Shut(ctx context.Context, name string, say func(string, ...any)) error {
+// Shut takes the container's own addresses away again, or those of some ports. Who came straight there loses the connection.
+func Shut(ctx context.Context, name string, ports []int, say func(string, ...any)) error {
 	j, held, err := find(ctx, name)
 	if err != nil {
 		return err
 	}
 	defer held.Close()
-	if err := remove(ctx, j.Container.opened(), "port"); err != nil {
+	doors, err := j.Container.doors(ctx)
+	if err != nil {
 		return err
 	}
-	say("%s has no address of its own any more. Its clients reach it by way of this host", name)
+	if len(ports) == 0 {
+		ports = slices.Sorted(maps.Keys(doors))
+	}
+	for _, port := range ports {
+		if doors[port].ID == "" {
+			return fmt.Errorf("port %d of %s has no address of its own", port, name)
+		}
+	}
+	if len(ports) > 0 && j.Asleep == nil {
+		if err := j.Machine.client().Call(ctx, "close", ports, nil); err != nil { // as long as they can be told
+			return err
+		}
+	}
+	for _, port := range ports {
+		if err := vx(ctx, nil, "port", "release", doors[port].ID); err != nil {
+			return err
+		}
+		say("port %d of %s is not at %s any more", port, name, doors[port].at())
+		delete(doors, port)
+	}
+	if len(doors) == 0 {
+		say("%s has no address of its own. Its clients reach it by way of this host", name)
+	}
 	return nil
 }
 
@@ -164,9 +195,25 @@ const (
 	gone    leaving = "gone"    // the machine has confirmed it, and what is left to do is here
 )
 
+// unreached names the published ports that have no address of their own, and what to do about each.
+func (c *container) unreached(doors map[int]thing) error {
+	if len(doors) == 0 {
+		return fmt.Errorf("nobody outside virtax could reach %[1]s then, because it has no address of its own yet. First: transplant open %[1]s --from ADDRESS", c.Name)
+	}
+	for _, port := range slices.Sorted(maps.Keys(c.Opened)) {
+		if n := tcpPort(port); n == 0 {
+			return fmt.Errorf("nobody could reach port %s of %s then, because an address of its own is for TCP only", port, c.Name)
+		} else if doors[n].ID == "" {
+			return fmt.Errorf("nobody outside virtax could reach port %[2]d of %[1]s then, because that has no address of its own yet. First: transplant open %[1]s %[2]d --from ADDRESS", c.Name, n)
+		}
+	}
+	return nil
+}
+
 // Leave ends all that a container which has moved still needs this host for. It goes on in its machine, with its memory and
-// with whoever came straight there. Whoever still comes this way loses the connection, so somebody has to be sure of that.
-func Leave(ctx context.Context, name string, sure bool, say func(string, ...any)) error {
+// with whoever came straight there. Whoever still comes this way loses the connection, so somebody has to be sure of that,
+// or nobody may have come for some time.
+func Leave(ctx context.Context, name string, sure bool, quietFor time.Duration, say func(string, ...any)) error {
 	j, held, err := find(ctx, name)
 	if err != nil {
 		return err
@@ -177,15 +224,20 @@ func Leave(ctx context.Context, name string, sure bool, say func(string, ...any)
 	if err != nil {
 		return err
 	}
-	if len(doors) == 0 && len(c.Ports) > 0 && !sure {
-		return fmt.Errorf("nobody outside virtax could reach %[1]s then, because it has no address of its own yet. First: transplant open %[1]s --from ADDRESS. If that is right as it is: transplant leave %[1]s --yes", name)
+	if err := c.unreached(doors); err != nil && !sure {
+		return fmt.Errorf("%w. If it is right as it is: transplant leave %s --yes", err, name)
 	}
 	if j.Asleep != nil {
 		if err := j.wake(ctx); err != nil {
 			return err
 		}
 	}
-	if err := j.nobodyComes(ctx, sure); err != nil {
+	if len(doors) > 0 { // that they answer cannot be put right any more afterwards
+		if err := j.Machine.client().Call(ctx, "open", slices.Sorted(maps.Keys(doors)), nil); err != nil {
+			return err
+		}
+	}
+	if err := j.nobodyComes(ctx, sure, quietFor); err != nil {
 		return err
 	}
 	ctx = context.WithoutCancel(ctx) // from here on it has to end one way or the other
@@ -198,7 +250,11 @@ func Leave(ctx context.Context, name string, sure bool, say func(string, ...any)
 		return errors.Join(err, j.stay(ctx))
 	}
 	// Once more, now that nobody can come any more. Whoever is still there gets to know that it is over.
-	if err := j.nobodyComes(ctx, sure); err != nil {
+	err = j.nobodyComes(ctx, sure, quietFor)
+	if err == nil && !sure && c.waitedFor(ctx) {
+		err = fmt.Errorf("somebody came to %s by way of this host just now", name)
+	}
+	if err != nil {
 		return errors.Join(err, j.stay(ctx))
 	}
 	if sure {
@@ -218,35 +274,66 @@ func Leave(ctx context.Context, name string, sure bool, say func(string, ...any)
 	return nil
 }
 
-// nobodyComes makes sure that the container is needed by nobody on this way, or that somebody is sure.
-func (j *journal) nobodyComes(ctx context.Context, sure bool) error {
+// nobodyComes makes sure that nobody needs the container's way through this host, now or for some time already, and that it
+// needs nobody there itself. Or else somebody has to be sure.
+func (j *journal) nobodyComes(ctx context.Context, sure bool, quietFor time.Duration) error {
+	c := &j.Container
 	var now wire.Clients
-	if err := j.Machine.client().Call(ctx, "clients", struct{}{}, &now); err != nil {
+	if err := j.Machine.client().Call(ctx, "clients", struct{}{}, &now); err != nil || sure {
 		return err
 	}
-	if len(now.Old) == 0 || sure {
-		return nil
+	var all []string
+	if len(now.Old) > 0 {
+		for ip, n := range now.Old {
+			all = append(all, fmt.Sprintf("%d with %s", n, c.who(ip)))
+		}
+		slices.Sort(all)
+		return fmt.Errorf("%[1]s still has connections by way of this host: %[2]s. They would end. Let those change over first, or say: transplant leave %[1]s --yes", c.Name, strings.Join(all, ", "))
 	}
-	return fmt.Errorf("%[1]s still has connections by way of this host: %[2]s. They would end. Let those clients change over first, or say: transplant leave %[1]s --yes", j.Container.Name, j.Container.who(now.Old))
+	for _, set := range []string{"came", "called"} {
+		lately, err := c.lately(ctx, set, quietFor)
+		if err != nil {
+			return err
+		}
+		const since = "0.0.0.0"
+		known, short := lately[since]
+		delete(lately, since)
+		for ip, ago := range lately {
+			all = append(all, fmt.Sprintf("%s %s ago", c.who(ip), ago))
+		}
+		slices.Sort(all)
+		most := all[:min(len(all), 5)]
+		if more := len(all) - len(most); more > 0 {
+			most = append(slices.Clone(most), fmt.Sprintf("and %d more", more))
+		}
+		how := fmt.Sprintf("It leaves once that is %[2]s ago. To wait less long, say --quiet-for, or if they do not matter: transplant leave %[1]s --yes", c.Name, quietFor)
+		switch {
+		case len(all) > 0 && set == "came":
+			return fmt.Errorf("nobody is connected to %s by way of this host now, but some came lately: %s. %s", c.Name, strings.Join(most, ", "), how)
+		case len(all) > 0:
+			return fmt.Errorf("%s itself needs others on its networks here, which it could not reach any more: %s. %s", c.Name, strings.Join(most, ", "), how)
+		case short:
+			return fmt.Errorf("nobody has come to %[1]s by way of this host, but it has only been looking for %[2]s. It leaves after %[3]s. To wait less long, say --quiet-for, or if you are sure: transplant leave %[1]s --yes", c.Name, known, quietFor)
+		}
+	}
+	return nil
 }
 
-// who names those at the other end of connections, by their names in Docker if they have some.
-func (c *container) who(count map[string]int) string {
-	var all []string
-	for ip, n := range count {
-		name := ip
-		for called, at := range c.Names {
-			if slices.Contains(at, ip) && (name == ip || len(called) > len(name)) { // the longest says most
-				name = called
-			}
+// who names somebody by the name in Docker, if there is one.
+func (c *container) who(ip string) string {
+	name := ip
+	for called, at := range c.Names {
+		if slices.Contains(at, ip) && (name == ip || len(called) > len(name)) { // the longest says most
+			name = called
 		}
-		if name != ip {
-			name += " (" + ip + ")"
-		}
-		all = append(all, fmt.Sprintf("%d from %s", n, name))
 	}
-	slices.Sort(all)
-	return strings.Join(all, ", ")
+	if slices.ContainsFunc(c.Links, func(l link) bool { return l.Gateway == ip }) {
+		name = "this host"
+	}
+	if name != ip {
+		name += " (" + ip + ")"
+	}
+	return name
 }
 
 // goOnLeaving does what is left to do once it was decided. It may be repeated.
@@ -281,6 +368,9 @@ func (j *journal) goOnLeaving(ctx context.Context, say func(string, ...any)) err
 	slices.Sort(at)
 	c, x := &j.Container, &j.Machine
 	say("%s has left this host, which keeps nothing for it any more. It goes on in machine %s (%s): %s", c.Name, x.Name, x.ID, strings.Join(append(at, "within virtax's network it is at "+x.Address), ", "))
+	if x.near() {
+		say("this host is a virtax worker itself, and the machine may run on it. Before you switch it off: vx node drain")
+	}
 	if len(points) > 0 {
 		say("its points are virtax's now: vx point list --label %s", of(c.ID))
 	}

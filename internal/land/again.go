@@ -48,7 +48,10 @@ func (a *agent) startAgain(ctx context.Context) error {
 		return err
 	}
 	if s.apart() {
-		err = a.forkNetwork(ctx)
+		if err = a.forkNetwork(ctx); err == nil && s.Left { // the program is a new one, and has nothing left from before that could end
+			s.Alone = true
+			err = a.save()
+		}
 	} else {
 		err = a.speak(ctx)
 	}

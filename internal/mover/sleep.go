@@ -31,6 +31,7 @@ func connections(n int) string {
 var (
 	errBusy   = errors.New("somebody waits for an answer from it")
 	errUnsaid = errors.New("what it said last has not arrived everywhere")
+	errDirect = errors.New("somebody is connected straight to its machine, and could not wake it")
 )
 
 // fallAsleep puts the container's machine to sleep. If it turns out that somebody waits for an answer, it does not, unless it
@@ -40,7 +41,7 @@ var (
 func (j *journal) fallAsleep(ctx context.Context, must bool) error {
 	for try := 1; ; try++ {
 		err := j.fallAsleepNow(ctx, must && try == 10)
-		if again := errors.Is(err, errUnsaid) || must && errors.Is(err, errBusy); !again || try == 10 {
+		if again := errors.Is(err, errUnsaid) || must && (errors.Is(err, errBusy) || errors.Is(err, errDirect)); !again || try == 10 {
 			return err
 		}
 		time.Sleep(300 * time.Millisecond) // TCP sends it again after a fifth of a second
@@ -60,6 +61,12 @@ func (j *journal) fallAsleepNow(ctx context.Context, whatever bool) error {
 	}
 	if n := count(all, func(c tcp.Connection) bool { return c.Asked }); err == nil && n > 0 && !whatever {
 		err = fmt.Errorf("%w: on %d of its %d connections the client spoke last", errBusy, n, len(all))
+	}
+	var now wire.Clients
+	if err == nil && !whatever {
+		if err = j.Machine.client().Call(ctx, "clients", struct{}{}, &now); err == nil && now.New > 0 {
+			err = fmt.Errorf("%w: %s", errDirect, connections(now.New))
+		}
 	}
 	if err == nil {
 		j.Asleep = &asleep{Since: time.Now(), Connections: all}
@@ -153,7 +160,7 @@ func Sleep(ctx context.Context, name string, after time.Duration, must bool, say
 		return nil
 	}
 	began := time.Now()
-	if err := j.fallAsleep(ctx, must); errors.Is(err, errBusy) || errors.Is(err, errUnsaid) {
+	if err := j.fallAsleep(ctx, must); errors.Is(err, errBusy) || errors.Is(err, errUnsaid) || errors.Is(err, errDirect) {
 		return fmt.Errorf("%s stays awake: %w. To put it to sleep all the same, say --now", name, err)
 	} else if err != nil {
 		return err
@@ -210,9 +217,9 @@ type restless struct {
 }
 
 // rested says whether it has had nothing to do for so long: nothing was said on any connection, none was opened, nobody
-// waits for an answer, and it used no more than a twentieth of a processor.
+// waits for an answer or is connected straight to the machine, and it used no more than a twentieth of a processor.
 func (r *restless) rested(now wire.Idle, at time.Time, long time.Duration) bool {
-	if r.at.IsZero() || now.Events != r.last.Events || now.Asked > 0 || now.CPU-r.last.CPU > at.Sub(r.at)/20 {
+	if r.at.IsZero() || now.Events != r.last.Events || now.Asked > 0 || now.Direct > 0 || now.CPU-r.last.CPU > at.Sub(r.at)/20 {
 		r.since = at
 	}
 	if quiet := at.Add(-now.Quiet); now.Quiet < long && quiet.After(r.since) {

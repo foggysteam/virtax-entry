@@ -30,6 +30,7 @@ func (j *journal) forward(ctx context.Context) error {
 	for {
 		now := j.Machine.client().Call(ctx, "release", wire.Which{Move: j.Machine.Mark}, nil)
 		if now == nil {
+			c.remember(context.WithoutCancel(ctx))
 			return c.letAsk(context.WithoutCancel(ctx))
 		}
 		if err == nil || ctx.Err() == nil { // the last one may only say that the time is over
@@ -268,7 +269,7 @@ func (j *journal) tend(ctx context.Context, say func(string, ...any)) error {
 			return err
 		}
 	}
-	return j.rename(ctx, say)
+	return errors.Join(j.letIn(ctx), j.rename(ctx, say))
 }
 
 // rename tells the container's machine when its neighbours have other addresses or names than before, or there are others.
@@ -396,6 +397,12 @@ func Look(ctx context.Context) ([]Report, error) {
 		r.Rest = j.Rest
 		if id, name := j.Container.second(ctx); id != "" && who.left() {
 			r.Warning = "another container runs in its place in Docker, with the files from before the move: " + name
+		}
+		switch {
+		case j.Back != nil:
+			r.Warning = "it is on its way back to a point. If nobody works on that any more: transplant recover"
+		case j.Leaving != "":
+			r.Warning = "it is about to leave this host. If nobody works on that any more: transplant recover"
 		}
 		if j.Asleep != nil {
 			r.Asleep = &j.Asleep.Since

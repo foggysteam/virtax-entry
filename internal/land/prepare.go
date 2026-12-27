@@ -311,7 +311,10 @@ func (a *agent) settled(p wire.Prepare) {
 // first packets wait. The tunnels only speak from this machine's address. A fork wakes up with the same tunnels and in the
 // middle of the same connections, but with another address, so not one packet of it gets out before the agent has noticed.
 func (a *agent) speak(ctx context.Context) error {
-	wall := fmt.Sprintf("table inet wall\ndelete table inet wall\ntable inet wall {\n  chain out { type filter hook output priority 0; udp dport %d ip saddr != %s counter drop; }\n}\n", a.state.Tunnel, a.state.Machine)
+	// And they hear nobody but the old host. The kernel does not look at who sent what comes out of a tunnel, and any other machine
+	// of the same network can send something here.
+	wall := fmt.Sprintf("table inet wall\ndelete table inet wall\ntable inet wall {\n  chain out { type filter hook output priority 0; udp dport %[1]d ip saddr != %[2]s counter drop; }\n"+
+		"  chain in { type filter hook input priority 0; udp dport %[1]d ip saddr != %[3]s drop; }\n}\n", a.state.Tunnel, a.state.Machine, a.state.OldHost)
 	if _, err := run.In(ctx, wall, "nft", "-f", "-"); err != nil {
 		return err
 	}

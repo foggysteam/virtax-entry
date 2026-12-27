@@ -116,6 +116,61 @@ func (c *container) buildGate(ctx context.Context, tunnel string) error {
 	return err
 }
 
+// remembered is for how long this host knows who came.
+const remembered = 24 * time.Hour
+
+// remember notes who opens a connection to the copy by way of this host, and whom on the container's own networks the copy
+// calls. Leave goes by that, because a look at who is connected right now misses all who only come for a moment. The entry
+// 0.0.0.0 says since when. A kernel that cannot do this does without, and then somebody has to be sure. It may be repeated.
+func (c *container) remember(ctx context.Context) {
+	script := ""
+	for _, set := range []string{"came", "called"} {
+		script += fmt.Sprintf("add set netdev %[1]s %[2]s { type ipv4_addr; flags dynamic,timeout; timeout %[3]ds; size 65535; }\nadd element netdev %[1]s %[2]s { 0.0.0.0 }\n", c.table(), set, int(remembered.Seconds()))
+	}
+	for i, l := range c.Links {
+		script += fmt.Sprintf(`add chain netdev %[1]s came_%[2]d { type filter hook egress device %[3]q priority -2; }
+flush chain netdev %[1]s came_%[2]d
+add rule netdev %[1]s came_%[2]d ip daddr %[4]s tcp flags & (syn | ack) == syn update @came { ip saddr }
+`, c.table(), i, l.Tunnel, l.ip())
+		if own, err := netip.ParsePrefix(l.Address); err == nil {
+			script += fmt.Sprintf(`add chain netdev %[1]s called_%[2]d { type filter hook ingress device %[3]q priority 1; }
+flush chain netdev %[1]s called_%[2]d
+add rule netdev %[1]s called_%[2]d ip daddr %[4]s tcp flags & (syn | ack) == syn update @called { ip daddr }
+add rule netdev %[1]s called_%[2]d ip daddr %[4]s meta l4proto udp update @called { ip daddr }
+`, c.table(), i, l.Tunnel, own.Masked())
+		}
+	}
+	nft(ctx, script)
+}
+
+// lately says who came by way of this host within some time, or was called on the container's networks, and how long ago.
+func (c *container) lately(ctx context.Context, set string, within time.Duration) (map[string]time.Duration, error) {
+	var said struct {
+		Nftables []struct {
+			Set struct {
+				Elem []struct {
+					Elem struct {
+						Val     string
+						Expires int
+					}
+				}
+			}
+		}
+	}
+	if err := run.JSON(ctx, &said, "nft", "-j", "list", "set", "netdev", c.table(), set); err != nil {
+		return nil, fmt.Errorf("this host has not noted who came. Whoever is sure of that says --yes: %w", err)
+	}
+	found := map[string]time.Duration{}
+	for _, n := range said.Nftables {
+		for _, e := range n.Set.Elem {
+			if ago := remembered - time.Duration(e.Elem.Expires)*time.Second; ago < within {
+				found[e.Elem.Val] = ago
+			}
+		}
+	}
+	return found, nil
+}
+
 // waitingRoom is an address on the container's bridge that nobody has. What is sent by way of it stays in this host's queue.
 func (l link) waitingRoom() string { return fmt.Sprintf("169.254.%d.%d", 1+l.VNI>>8%254, 1+l.VNI%254) }
 
@@ -301,6 +356,8 @@ func (c *container) letAsk(ctx context.Context) error {
 func (c *container) hush(ctx context.Context) error {
 	if who, err := c.holds(ctx); err != nil || who == quiet {
 		return err
+	} else if who == "" {
+		return fmt.Errorf("this host's way to %s was wiped, as by a restart or by a firewall that was loaded anew. Run: transplant recover", c.Name)
 	}
 	if err := c.patience(true); err != nil {
 		return err
@@ -446,7 +503,11 @@ func (c *container) rebuild(ctx context.Context, tunnel string) error {
 		return err
 	}
 	c.endOriginal(ctx)
-	return c.lead(ctx)
+	if err := c.lead(ctx); err != nil {
+		return err
+	}
+	c.remember(ctx)
+	return nil
 }
 
 // noTables removes both tables. Adding before deleting makes it the same command whether they exist or not.

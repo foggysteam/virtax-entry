@@ -153,20 +153,26 @@ func (a *agent) forkNetwork(ctx context.Context) error {
 
 // openPorts makes the container's published ports answer at the machine's own address too, as forks need, and its other
 // ports within the machine, as vx machine tunnel needs.
-func (a *agent) openPorts() {
+func (a *agent) openPorts() error {
 	if len(a.state.Nets) == 0 {
-		return
+		return nil
 	}
 	ip, _, _ := strings.Cut(a.state.Nets[0].Address, "/")
 	a.direct.Lock()
 	a.direct.shut = false
 	a.direct.Unlock()
+	var errs []error
 	for _, port := range a.state.Ports {
-		a.listen("", port, ip)
+		errs = append(errs, a.listen("", port, ip))
 	}
 	for _, port := range a.state.Private {
-		a.listen("127.0.0.1", port, ip)
+		errs = append(errs, a.listen("127.0.0.1", port, ip))
 	}
+	err := errors.Join(errs...)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "transplant:", err)
+	}
+	return err
 }
 
 // dialInside connects from within the container's network namespace.

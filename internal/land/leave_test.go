@@ -2,12 +2,16 @@ package land
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"transplant/internal/run"
 	"transplant/internal/wire"
@@ -82,6 +86,8 @@ func TestLeavesTheTunnel(t *testing.T) {
 	}
 	p := wire.Prepare{OldHost: routes[0].Gateway, Machine: "192.0.2.9", Tunnel: 4791, Nets: []wire.Net{{Name: "eth0", MAC: "02:00:00:00:00:02", MTU: 1400, Address: "10.96.0.2/24", Gateway: "10.96.0.1", GatewayMAC: "02:00:00:00:00:01", VNI: 78,
 		Routes: []wire.Route{{To: "default", Via: "10.96.0.1"}}}}}
+	defer func(was string) { base = was }(base)
+	base = t.TempDir()
 	a := &agent{state: &state{Prepare: p, Released: true, Left: true}}
 	defer a.disconnect(ctx)
 	defer run.Out(ctx, "nft", "delete", "table", "inet", "fork")
@@ -104,5 +110,84 @@ func TestLeavesTheTunnel(t *testing.T) {
 		if _, err := run.Out(ctx, "nft", "list", "table", "inet", "wall"); err == nil {
 			t.Fatal("the wall of the tunnel is still there")
 		}
+	}
+}
+
+// That a connection cannot be accepted keeps out nobody who comes later.
+func TestEveryone(t *testing.T) {
+	l := &failing{errs: []error{unix.EMFILE, unix.ECONNABORTED, nil, unix.EMFILE, nil, net.ErrClosed}}
+	came := 0
+	everyone(l, func(net.Conn) { came++ })
+	if came != 2 || len(l.errs) > 0 {
+		t.Fatal(came, l.errs)
+	}
+}
+
+type failing struct {
+	net.Listener
+	errs []error
+}
+
+func (l *failing) Accept() (net.Conn, error) {
+	err := l.errs[0]
+	l.errs = l.errs[1:]
+	return nil, err
+}
+
+// What was cut off on one side does not look finished on the other.
+func TestCopyBoth(t *testing.T) {
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	pair := func() (*net.TCPConn, *net.TCPConn) {
+		a, err := net.Dial("tcp4", l.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := l.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a.(*net.TCPConn), b.(*net.TCPConn)
+	}
+	for _, cut := range []bool{false, true} {
+		client, here := pair()
+		there, program := pair()
+		go copyBoth(here, there)
+		client.Write([]byte("half"))
+		half := make([]byte, 4)
+		if _, err := io.ReadFull(program, half); err != nil {
+			t.Fatal(err)
+		}
+		if cut {
+			client.SetLinger(0)
+		}
+		client.Close()
+		program.SetReadDeadline(time.Now().Add(5 * time.Second))
+		if _, err := program.Read(half); cut != errors.Is(err, unix.ECONNRESET) || !cut && err != io.EOF {
+			t.Errorf("cut off: %v, and the program reads: %v", cut, err)
+		}
+		program.Close()
+	}
+}
+
+// A port that was only opened is shut again, and one that was published goes on answering.
+func TestClosesAgain(t *testing.T) {
+	defer func(was string) { base = was }(base)
+	base = t.TempDir()
+	a := &agent{state: &state{Prepare: wire.Prepare{Ports: []int{80}, Private: []int{8080}}}, ports: map[int]net.Listener{}}
+	if err := a.openAlso([]int{80, 8080, 9090}); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(a.state.Ports, []int{80, 8080, 9090}) || len(a.state.Private) > 0 {
+		t.Fatal(a.state.Ports, a.state.Private)
+	}
+	if err := a.closeAgain([]int{80, 8080}); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(a.state.Ports, []int{80, 9090}) || !slices.Equal(a.state.Private, []int{8080}) || !slices.Equal(a.state.Also, []int{9090}) {
+		t.Fatal(a.state.Ports, a.state.Private, a.state.Also)
 	}
 }

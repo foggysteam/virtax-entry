@@ -50,7 +50,8 @@ func TestRested(t *testing.T) {
 	idle := wire.Idle{Quiet: time.Hour, Events: 7}
 	for name, disturb := range map[string]func(*wire.Idle){
 		"nothing": func(*wire.Idle) {}, "a new connection": func(i *wire.Idle) { i.Events = 8 }, "somebody waits": func(i *wire.Idle) { i.Asked = 1 },
-		"it works": func(i *wire.Idle) { i.CPU = time.Second }, "something was said": func(i *wire.Idle) { i.Quiet = time.Second },
+		"somebody came straight there": func(i *wire.Idle) { i.Direct = 1 },
+		"it works":                     func(i *wire.Idle) { i.CPU = time.Second }, "something was said": func(i *wire.Idle) { i.Quiet = time.Second },
 	} {
 		var r restless
 		began := time.Now()
@@ -58,7 +59,7 @@ func TestRested(t *testing.T) {
 		for s := range 15 { // seconds
 			now := idle
 			if s >= 6 && name != "nothing" {
-				now.Events, now.CPU = 7, 0
+				now.Events, now.CPU, now.Direct = 7, 0, 0
 				if s == 6 {
 					disturb(&now)
 				} else if name == "it works" {

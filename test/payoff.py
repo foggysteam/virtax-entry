@@ -119,6 +119,14 @@ check(not last["wrong"], f"after the forks and the sleep: {last['answered']} req
 
 # Without load it sleeps on, though five clients ask every second whether it is still there.
 time.sleep(1)
+near = f"{transplant('status')[0]['Address']}:7000"
+if "virtax" in sh(f"ip route get {near[:-5]}", check=False):
+    straight = Asker(near)
+    straight.ask()
+    r = subprocess.run([a.transplant, "sleep", "ledger"], capture_output=True, text=True)
+    check(r.returncode == 1 and "straight to its machine" in r.stderr, f"it does not sleep while somebody is connected who could not wake it: {r.stderr.strip()}")
+    straight.p.kill()
+    time.sleep(0.5)
 transplant("sleep ledger")
 said = transplant.said
 time.sleep(a.asleep)

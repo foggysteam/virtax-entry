@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -547,6 +548,11 @@ func Drop(ctx context.Context, container string, names []string, say func(string
 	if err != nil {
 		return err
 	}
+	needed, held, err := onItsWay(id)
+	if err != nil {
+		return err
+	}
+	defer held.Close()
 	machines, err := list(ctx, "machine", of(id))
 	if err != nil {
 		return err
@@ -571,7 +577,9 @@ func Drop(ctx context.Context, container string, names []string, say func(string
 		for _, p := range points {
 			if p.Name == name {
 				found = true
-				if err := vx(ctx, nil, "point", "remove", p.ID); err != nil {
+				if slices.Contains(needed, p.ID) { // after its machine is gone, there is nothing else left of it
+					errs = append(errs, fmt.Errorf("%s is on its way back to a point, and needs %s for that. First: transplant recover", container, name))
+				} else if err := vx(ctx, nil, "point", "remove", p.ID); err != nil {
 					errs = append(errs, err)
 				} else {
 					say("the point %s is gone", name)
@@ -583,6 +591,22 @@ func Drop(ctx context.Context, container string, names []string, say func(string
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// onItsWay says which points a container needs that is on its way back to one, and keeps it from setting out meanwhile.
+func onItsWay(id string) (needed []string, held *os.File, err error) {
+	for _, dir := range Journals() {
+		if j, err := readJournal(dir); err != nil || j.Container.ID != id {
+			continue
+		}
+		if held, err = lock(dir, 10*time.Second); err != nil {
+			return nil, nil, err
+		}
+		if j, err := readJournal(dir); err == nil && j.Back != nil {
+			needed = []string{j.Back.Point, j.Back.Safe}
+		}
+	}
+	return needed, held, nil
 }
 
 // forksOf lists the forks of a container.
@@ -637,7 +661,7 @@ func Back(ctx context.Context, container, name string, say func(string, ...any))
 		}
 	}
 	b := &back{Point: p.ID, Left: j.Machine.ID}
-	j.Back = b
+	j.Back, j.Shut = b, true
 	if err := j.write(); err != nil {
 		return err
 	}
@@ -759,7 +783,7 @@ func (j *journal) goBack(ctx context.Context, say func(string, ...any)) (int, er
 	if err := j.Container.speakAgain(ctx); err != nil {
 		return 0, err
 	}
-	j.Back, j.Asleep = nil, nil
+	j.Back, j.Asleep, j.Shut = nil, nil, false // the machine is a new one, and lets everybody in
 	if err := j.write(); err != nil {
 		return 0, err
 	}
@@ -820,6 +844,11 @@ func (j *journal) goTo(ctx context.Context, point, next string) (on []tcp.Connec
 	if err != nil {
 		return nil, err
 	}
+	if len(doors) > 0 { // the machine does not know those that were opened after the point
+		if err := x.client().Call(ctx, "open", slices.Sorted(maps.Keys(doors)), nil); err != nil {
+			return nil, err
+		}
+	}
 	for port, p := range doors {
 		if err := vx(ctx, nil, "port", "route", p.ID, "--to", fmt.Sprintf("%s:eth0:%d", next, port)); err != nil {
 			return nil, err
@@ -841,14 +870,20 @@ func (j *journal) stay(ctx context.Context) error {
 	if err := j.Container.speakAgain(ctx); err != nil {
 		return err
 	}
-	var err error
-	if j.Back != nil {
-		if err = j.Machine.client().Call(ctx, "open", []int{}, nil); err != nil {
-			err = fmt.Errorf("at the machine's own address %s does not answer again: %w", j.Container.Name, err)
-		}
-	}
 	j.Back, j.Leaving, j.Ended = nil, "", nil
-	return errors.Join(err, j.write())
+	return errors.Join(j.write(), j.letIn(ctx))
+}
+
+// letIn makes the machine answer again to those who come straight there, if it was told not to. The watcher tries again.
+func (j *journal) letIn(ctx context.Context) error {
+	if !j.Shut {
+		return nil
+	}
+	if err := j.Machine.client().Call(ctx, "open", []int{}, nil); err != nil {
+		return fmt.Errorf("those who come straight to the machine of %s are not let in yet. Run: transplant recover: %w", j.Container.Name, err)
+	}
+	j.Shut = false
+	return j.write()
 }
 
 // goOnBack ends a way back that was cut off. If the machine is still there, it has not gone back yet, and does not.

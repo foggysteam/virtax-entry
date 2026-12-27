@@ -187,7 +187,7 @@ func (w *watcher) sleep(ctx context.Context, rest time.Duration) bool {
 		w.say("%s: nothing to do for %s, so it sleeps now, after %.1f s, with %s open", j.Container.Name, rest, time.Since(began).Seconds(), connections(len(j.Asleep.Connections)))
 		return nil
 	})
-	if err != nil && !errors.Is(err, errBusy) && !errors.Is(err, errUnsaid) {
+	if err != nil && !errors.Is(err, errBusy) && !errors.Is(err, errUnsaid) && !errors.Is(err, errDirect) {
 		w.say("it does not fall asleep: %v", err)
 	}
 	return err == nil

@@ -142,8 +142,8 @@ def whole():
     sh(f"vx disk wait {disk}")
     client = json.loads(sh(f"vx machine create {disk} --name elsewhere --cpus 1 --memory 512M --net eth0={net} --wait --json -- sleep infinity"))["id"]
 
-    def elsewhere():
-        code = f"import socket; s = socket.create_connection(({public.split(':')[0]!r}, {public.split(':')[1]}), 5); s.settimeout(5); s.sendall(b'ask\\n1\\n'); print(s.makefile().readline().strip())"
+    def elsewhere(to=public):
+        code = f"import socket; s = socket.create_connection(({to.split(':')[0]!r}, {to.split(':')[1]}), 5); s.settimeout(5); s.sendall(b'ask\\n1\\n'); print(s.makefile().readline().strip())"
         out = sh(f'vx machine exec {client} --no-terminal -- python3 -c "{code}" 2>&1', check=False).split()
         return {"total": int(out[2]), "secret": out[3]} if len(out) == 6 else {"error": " ".join(out)[-200:]}
 
@@ -166,22 +166,38 @@ def whole():
 
     # Back to a point: those who come straight there pass by the gate of this host, and have to be told as well.
     transplant("point ledger there")
-    point = new.ask()["total"]
+    check(transplant("open ledger 7001 --from everybody") == 0 and (second := status()[0]["Open"].get("7001")) and elsewhere(second).get("secret") == now["secret"], f"a port that was not published gets an address too: {second}")
+    transplant("back ledger there", "still:after")
+    check(transplant("drop ledger there") and "on its way back" in transplant.said, f"a way back that was cut off keeps the points that it needs: {transplant.said[:120]}")
+    check(status()[0].get("Warning", "").startswith("it is on its way back") and transplant("recover") == 0 and not status()[0].get("Warning"), f"which status says, and recover ends it: {transplant.said}")
+    new = Asker(at)
+    point = new.ask()["total"] - 1 - 1  # after the point came the one through the other port, and this one
     since = Asker(at)
     since.ask(2)
     check(transplant("back ledger there") == 0, f"back at a point after {transplant.took:.1f} s")
     heard = [x.hear()["error"] for x in (new, since)]
     check(all("reset" in h for h in heard), f"those who came straight there are told that it is over: {heard}")
     new = Asker(at)
-    check(new.ask().get("total") == point, f"and find it at the point when they come again. From the other machine: {elsewhere()}")
-    transplant("drop ledger there before-back-1")
+    check(new.ask().get("total") == point + 1, f"and find it at the point when they come again. From the other machine: {elsewhere()}")
+    check(elsewhere(second).get("secret") == now["secret"], f"also at the address that it got only after the point: {second}")
+    close = Asker(at.rpartition(":")[0] + ":7001") if at.endswith(":7000") else None
+    check(transplant("open ledger 7001 --close") == 0 and list(status()[0]["Open"]) == ["7000"] and "error" in elsewhere(second) and "total" in elsewhere(), f"one address is taken away, and the other one stays: {transplant.said}")
+    if close:
+        check("reset" in close.hear().get("error", "") and not Asker(at.rpartition(":")[0] + ":7001").open, "and within virtax's network nobody comes to that port any more either")
+    transplant("drop ledger there before-back-1 before-back-2")
 
     for _ in range(50):
         if not status()[0]["Clients"]["Old"]:
             break
         time.sleep(0.1)
+    visitor = Asker(outside=True)
+    visitor.ask()
+    visitor.p.kill()
+    time.sleep(0.5)
     before = new.ask()
-    check(transplant("leave ledger") == 0, f"with nobody left on the old way, it leaves after {transplant.took:.1f} s: {transplant.said}")
+    check(transplant("leave ledger") and "came lately" in transplant.said and "192.0.2.2" in transplant.said, f"with nobody left on the old way it does not leave at once, because somebody may only be between two calls: {transplant.said[:220]}")
+    time.sleep(2)
+    check(transplant("leave ledger --quiet-for 2s") == 0, f"with nobody there for some time on the old way, it leaves after {transplant.took:.1f} s: {transplant.said}")
     began = time.monotonic()
     now = new.ask()
     check(now.get("total") == before["total"] + 1 and now["here"] == before["here"] + 1, f"the connection goes on, and has its next answer after {1000 * (time.monotonic() - began):.0f} ms: {now}")

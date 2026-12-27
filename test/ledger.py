@@ -58,6 +58,7 @@ async def main():
     if idle:
         asyncio.create_task(scribble(idle, rate))
         await asyncio.sleep(0)
+    await asyncio.start_server(serve, "0.0.0.0", 7001)  # which nobody publishes
     server = await asyncio.start_server(serve, "0.0.0.0", 7000, backlog=512)
     async with server:
         await server.serve_forever()

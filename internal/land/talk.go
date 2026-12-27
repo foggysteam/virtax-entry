@@ -125,7 +125,7 @@ func (a *agent) settle(now []tcp.Connection) ([]tcp.Connection, error) {
 
 // idle is what tells a container that has nothing to do from one that is only quiet.
 func (a *agent) idle(context.Context) (*wire.Idle, error) {
-	i := &wire.Idle{Quiet: math.MaxInt64}
+	i := &wire.Idle{Quiet: math.MaxInt64, Direct: a.direct.count()}
 	err := a.sockets(func(_, _ string, fd int) {
 		info, err := unix.GetsockoptTCPInfo(fd, unix.IPPROTO_TCP, unix.TCP_INFO)
 		const listen = 10

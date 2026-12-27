@@ -224,22 +224,12 @@ func open(args []string) error {
 	from := flags.String("from", "", "who may come: addresses or blocks such as 203.0.113.0/24, with commas between them, or everybody")
 	port := flags.Int("port", 0, "the number that it gets outside (default: any that is free)")
 	pool := flags.String("range", "", "the range of public ports to take it from (default: the first)")
-	shut := flags.Bool("close", false, "take these addresses away again")
+	shut := flags.Bool("close", false, "take the addresses of these ports away again (default: of all)")
 	words, err := parse(flags, args, 1, 100, "NAME [PORT...] --from ADDRESS")
 	if err != nil {
 		return err
 	}
-	if *shut {
-		return mover.Shut(context.Background(), words[0], say(time.Now()))
-	}
 	o := mover.Opening{Port: *port, Range: *pool}
-	switch *from {
-	case "":
-		return errors.New("say who may come, such as --from 203.0.113.7, or --from everybody")
-	case "everybody":
-	default:
-		o.From = strings.Split(*from, ",")
-	}
 	for _, w := range words[1:] {
 		if w == "" {
 			continue
@@ -249,6 +239,16 @@ func open(args []string) error {
 			return fmt.Errorf("%s is not a port", w)
 		}
 		o.Ports = append(o.Ports, int(n))
+	}
+	if *shut {
+		return mover.Shut(context.Background(), words[0], o.Ports, say(time.Now()))
+	}
+	switch *from {
+	case "":
+		return errors.New("say who may come, such as --from 203.0.113.7, or --from everybody")
+	case "everybody":
+	default:
+		o.From = strings.Split(*from, ",")
 	}
 	at, err := mover.Open(context.Background(), words[0], o, say(time.Now()))
 	if *asJSON {
@@ -260,12 +260,13 @@ func open(args []string) error {
 func leave(args []string) error {
 	flags := flag.NewFlagSet("leave", flag.ExitOnError)
 	sure := flags.Bool("yes", false, "even though somebody still comes by way of this host, or nobody could reach it then")
+	quiet := flags.Duration("quiet-for", 5*time.Minute, "for how long nobody may have come by way of this host, 24h at most")
 	words, err := parse(flags, args, 1, 1, "NAME")
 	if err != nil {
 		return err
 	}
 	onlyWhole()
-	return mover.Leave(context.Background(), words[0], *sure, say(time.Now()))
+	return mover.Leave(context.Background(), words[0], *sure, *quiet, say(time.Now()))
 }
 
 func free(args []string) error {

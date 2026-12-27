@@ -34,6 +34,7 @@ type journal struct {
 	Leaving leaving          `json:",omitempty"` // it is about to need this host no more
 	Ended   []tcp.Connection `json:",omitempty"` // those by way of this host that end with that
 	Rest    time.Duration    `json:",omitempty"` // it is to sleep whenever it had nothing to do for so long
+	Shut    bool             `json:",omitempty"` // its machine was told to keep out who comes straight there, and may still do it
 
 	runs time.Time // since when the original goes on, after undo
 }

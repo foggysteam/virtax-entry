@@ -172,6 +172,7 @@ type Idle struct {
 	Asked  int           // connections on which the other side spoke last, and may wait for an answer
 	Events uint64        // connections and datagrams, since ever
 	CPU    time.Duration // that it used, since ever
+	Direct int           // connections of those who came straight to the machine, and could not wake it
 }
 
 // Clients says by which way those come who are connected to a container that moved.

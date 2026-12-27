@@ -34,7 +34,9 @@ type state struct {
 	Missing  []string
 	Released bool
 	Fork     bool
-	Left     bool        // it has a network of its own here, and does not need the old host any more
+	Left     bool        // it is to have a network of its own here, and not to need the old host any more
+	Alone    bool        // and it has that
+	Also     []int       // those of its ports that only openAlso made answer at this machine's own address
 	Waiting  []wire.Ends // connections on which the other side spoke last before the move
 }
 
@@ -187,7 +189,7 @@ func (a *agent) do(conn *net.TCPConn, q wire.Request) (any, error) {
 	ready := func() error { return wire.Write(conn, wire.Reply{}) }
 	a.mu.Lock()
 	s := a.state
-	orders := []string{"status", "release", "idle", "connections", "settle", "names", "clients", "open", "shut", "leave"}
+	orders := []string{"status", "release", "idle", "connections", "settle", "names", "clients", "open", "close", "shut", "leave"}
 	if s != nil && s.Left {
 		orders = []string{"status", "leave"}
 	}
@@ -283,7 +285,7 @@ func (a *agent) do(conn *net.TCPConn, q wire.Request) (any, error) {
 			return nil, err
 		}
 		return nil, a.rename(args)
-	case "idle", "connections", "settle", "clients", "open", "shut", "leave":
+	case "idle", "connections", "settle", "clients", "open", "close", "shut", "leave":
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		if q.Op == "leave" { // also when the program has just ended, and is to start again
@@ -299,10 +301,13 @@ func (a *agent) do(conn *net.TCPConn, q wire.Request) (any, error) {
 			return a.connections()
 		case "clients":
 			return a.clients()
-		case "open":
+		case "open", "close":
 			args, err := decode[[]int](q.Args)
 			if err != nil {
 				return nil, err
+			}
+			if q.Op == "close" {
+				return nil, a.closeAgain(args)
 			}
 			return nil, a.openAlso(args)
 		case "shut":
@@ -644,11 +649,19 @@ func clean() error {
 	return nil
 }
 
+// copyBoth joins two connections until both ways have ended. An orderly end of one way is one on the other side too, and a
+// reset is a reset: whoever sends something would take an orderly end for the end of all that there was.
 func copyBoth(a, b net.Conn) {
 	done := make(chan struct{}, 2)
 	one := func(to, from net.Conn) {
-		io.Copy(to, from)
-		if t, ok := to.(*net.TCPConn); ok {
+		if _, err := io.Copy(to, from); err != nil {
+			for _, c := range []net.Conn{a, b} {
+				if t, ok := c.(*net.TCPConn); ok {
+					t.SetLinger(0)
+				}
+				c.Close()
+			}
+		} else if t, ok := to.(*net.TCPConn); ok {
 			t.CloseWrite()
 		}
 		done <- struct{}{}
