@@ -38,6 +38,11 @@ def kill(pattern):
     return hit
 
 
+def machine():
+    """The machine that the move has made, if it is there already."""
+    return next((m["id"] for m in json.loads(sh("vx machine list --json")).get("machines", []) if m["name"].startswith(NAME)), None)
+
+
 def dump(move, which):
     """Waits for the CRIU of the last dump, or of a round before the freeze, and returns its process."""
     while move.poll() is None:
@@ -133,23 +138,25 @@ def trial(world, how, when, guard=True):
         trial.count += 1
     elif how != "step":
         time.sleep(when)
-        if how == "worker":
-            for pid in sh(f"pgrep -P {move.pid}", check=False).split():
-                os.kill(int(pid), signal.SIGKILL)
-        elif how == "mover and guard":
-            for pid in sh(f"pgrep -P {move.pid}", check=False).split() + [str(move.pid)]:
+        # Before the machine is there, or after the move has ended, there is nothing to hit. That must not count as a kill.
+        if how in ("worker", "mover and guard"):
+            trial.hit = False
+            for pid in sh(f"pgrep -P {move.pid}", check=False).split() + ([str(move.pid)] if how == "mover and guard" and move.poll() is None else []):
                 try:
                     os.kill(int(pid), signal.SIGKILL)
+                    trial.hit = True
                 except ProcessLookupError:
                     pass
         elif how == "criu":
             trial.hit = kill("criu (pre-)?dump") > 0
         elif how == "all of it":
-            kill("transplant move|criu (pre-)?dump|nft -f|ip -batch")
+            trial.hit = kill("transplant move|criu (pre-)?dump|nft -f|ip -batch") > 0
         elif how == "the machine":
-            sh(f"vx machine stop --force $(vx machine list --json | jq -r '.machines[]|select(.name|startswith(\"{NAME}\"))|.id')", check=False)
+            there = machine()
+            trial.hit = bool(there) and subprocess.run(["vx", "machine", "stop", "--force", there], capture_output=True).returncode == 0
         elif how == "the agent":
-            sh(f"vx machine exec --no-terminal $(vx machine list --json | jq -r '.machines[]|select(.name|startswith(\"{NAME}\"))|.id') -- pkill -9 -f 'transplant agent'", check=False)
+            there = machine()
+            trial.hit = bool(there) and "hit" in subprocess.run(["vx", "machine", "exec", there, "--no-terminal", "--", "sh", "-c", "pkill -9 -f '[t]ransplant agent' && echo hit"], capture_output=True, text=True).stdout
     try:
         move.wait(60)
     except subprocess.TimeoutExpired:
@@ -161,7 +168,7 @@ def trial(world, how, when, guard=True):
     wrong = [f"recover: {recovered.stderr}"] if recovered.returncode else []
     s = status()
     owner = s["Owner"] if s else "original"
-    trial.gone = how == "the machine" and owner == "moved"
+    trial.gone = how == "the machine" and trial.hit and owner == "moved"
     if trial.gone:
         return owner, gone(world, s)
     trial.lost = owner == "original" and how in ("criu", "mid-dump", "mid-round", "all of it") and not os.path.exists(f"/proc/{program}")
