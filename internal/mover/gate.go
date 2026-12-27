@@ -304,6 +304,13 @@ func (c *container) patience(long bool) error {
 	return nil
 }
 
+// forget makes this host forget the container's hardware address, so that what comes for it waits. Whoever waits already is told
+// at that moment that there is no way to the container. So first they are let go, and it is forgotten once: "ip neigh flush"
+// does it again and again until it finds nothing, and so turns away who came in between.
+func (l link) forget() string {
+	return fmt.Sprintf("neigh replace %[1]s lladdr %[2]s dev %[3]s nud reachable\nneigh del %[1]s dev %[3]s\n", l.ip(), l.MAC, l.Bridge)
+}
+
 // closeGate silences the container. What arrives for it from now on waits in this host's queue for its hardware address,
 // instead of being lost, for as long as the kernel keeps asking for that address. So this host forgets the address first.
 func (c *container) closeGate(ctx context.Context) error {
@@ -317,7 +324,7 @@ func (c *container) closeGate(ctx context.Context) error {
 	script, links := "", strings.Builder{}
 	for i, l := range c.Links {
 		script += c.drop("old", l.Veth, i)
-		fmt.Fprintf(&links, "neigh flush to %s dev %s\n", l.ip(), l.Bridge)
+		links.WriteString(l.forget())
 	}
 	if _, err := run.In(ctx, links.String(), "ip", "-batch", "-"); err != nil {
 		return err
@@ -369,7 +376,7 @@ func (c *container) hush(ctx context.Context) error {
 	for i, l := range c.Links {
 		// From here on nobody learns the container's hardware address anew, and then this host forgets it.
 		script += fmt.Sprintf("add chain netdev %[1]s new_quiet_%[2]d { type filter hook ingress device %[3]q priority -1; }\nadd rule netdev %[1]s new_quiet_%[2]d meta protocol arp drop\n", c.table(), i, l.Tunnel)
-		fmt.Fprintf(&links, "neigh flush to %s dev %s\n", l.ip(), l.Bridge)
+		links.WriteString(l.forget())
 	}
 	script += c.knocks()
 	if err := nft(ctx, script); err != nil {
