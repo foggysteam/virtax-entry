@@ -6,12 +6,11 @@ and the statistics of each disk, and a kernel without PSI, or on another
 computer, does not have those. The program cannot be told so any more. An empty
 file is the nearest to it: whoever reads it learns nothing.
 
-What /proc says of a thread is another matter. CRIU opens the files before it
-makes the threads, so that one is only not there yet, and an empty file would
-be wrong. That fails, as it did.
+What /proc says of a process or a thread that is not there is another matter.
+That fails, as it did.
 
 diff --git a/criu/files-reg.c b/criu/files-reg.c
-index 3c74e64..98341a6 100644
+index 3c74e64..27bfc6d 100644
 --- a/criu/files-reg.c
 +++ b/criu/files-reg.c
 @@ -52,6 +52,8 @@
@@ -23,30 +22,32 @@ index 3c74e64..98341a6 100644
  
  #include "protobuf.h"
  #include "util.h"
-@@ -2341,6 +2343,41 @@ err:
+@@ -2341,6 +2343,43 @@ err:
  	return -1;
  }
  
 +/*
 + * What the kernel tells in /proc, /sys and the cgroups depends on how it was
 + * built and on the hardware. A program may have a file open there that this
-+ * kernel does not have. It gets an empty one. But what /proc says of a thread
-+ * is not missing: threads are made only after the files are opened.
++ * kernel does not have. It gets an empty one. But if a process or a thread is
++ * not there, that is another matter.
 + */
 +static int open_nothing(int ns_root_fd, struct reg_file_info *rfi, u32 flags)
 +{
 +	struct mount_info *mi = lookup_mnt_id(rfi->rfe->mnt_id);
-+	const char *of = strstr(rfi->path, "proc/"), *name = strrchr(rfi->path, '/');
-+	char dir[PATH_MAX];
++	char whose[PATH_MAX];
 +	int empty, fd = -1;
++	size_t at;
 +
 +	if (!mi || (flags & O_ACCMODE) != O_RDONLY || (flags & O_PATH) ||
 +	    (mi->fstype->code != FSTYPE__PROC && mi->fstype->code != FSTYPE__SYSFS && mi->fstype->code != FSTYPE__CGROUP2))
 +		return -1;
 +
-+	if (mi->fstype->code == FSTYPE__PROC && of && isdigit(of[5])) {
-+		snprintf(dir, sizeof(dir), "%.*s", (int)(name - rfi->path), rfi->path);
-+		if (faccessat(ns_root_fd, dir, F_OK, 0))
++	at = strlen(mi->ns_mountpoint) - 1; /* it begins with ./ */
++	if (mi->fstype->code == FSTYPE__PROC && strlen(rfi->path) > at && isdigit(rfi->path[at])) {
++		snprintf(whose, sizeof(whose), "%s", rfi->path);
++		*strrchr(whose, '/') = 0;
++		if (faccessat(ns_root_fd, whose, F_OK, 0))
 +			return -1;
 +	}
 +
@@ -65,7 +66,7 @@ index 3c74e64..98341a6 100644
  int do_open_reg_noseek_flags(int ns_root_fd, struct reg_file_info *rfi, void *arg)
  {
  	u32 flags = *(u32 *)arg;
-@@ -2350,6 +2387,11 @@ int do_open_reg_noseek_flags(int ns_root_fd, struct reg_file_info *rfi, void *ar
+@@ -2350,6 +2389,11 @@ int do_open_reg_noseek_flags(int ns_root_fd, struct reg_file_info *rfi, void *ar
  	flags &= ~O_TMPFILE;
  
  	fd = openat(ns_root_fd, rfi->path, flags);

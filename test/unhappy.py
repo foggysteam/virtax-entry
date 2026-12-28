@@ -181,19 +181,23 @@ while True: threading.Thread(target=serve, args=s.accept()[:1]).start()
 
 
 def kernel_files():
-    # What the machine's kernel does not have becomes an empty file. But what /proc says of one of its own threads must not: that one
-    # is only not made yet when the files are opened. So while a program has such a file open it cannot move, and goes on.
+    # What the machine's kernel does not have becomes an empty file. What /proc says of a thread is opened again once the thread is made,
+    # and both descriptors of it stay one file. If a second process has it too that cannot be done, and the original has to go on.
     program = """
 import os, socket, threading, time
 ids = []
 threading.Thread(target=lambda: (ids.append(threading.get_native_id()), time.sleep(99999)), daemon=True).start()
 while not ids: time.sleep(0.01)
-thread, load = open(f'/proc/{os.getpid()}/task/{ids[0]}/stat'), open('/proc/pressure/memory')
+one, load = os.open(f'/proc/{os.getpid()}/task/{ids[0]}/stat', os.O_RDONLY), os.open('/proc/pressure/memory', os.O_RDONLY)
+two, child = os.dup(one), os.fork()
+while not child: time.sleep(99999)
 c = socket.create_server(('', 7000)).accept()[0]
 for line in c.makefile():
-    if line == 'close\\n': thread.close()
-    load.seek(0); thread.closed or thread.seek(0)
-    c.sendall(f"{os.uname().release} {0 if thread.closed else len(thread.read())} {len(load.read())}\\n".encode())
+    if line == 'alone\\n': os.kill(child, 9); os.waitpid(child, 0)
+    os.lseek(one, 0, 0)
+    said = os.read(one, 3) + os.read(two, 999)
+    good = said.startswith(b'%d (python' % ids[0]) and len(said.split()) > 40
+    c.sendall(f"{os.uname().release} {good} {len(os.pread(load, 999, 0))} {os.get_inheritable(one)} {os.readlink(f'/proc/self/fd/{two}')}\\n".encode())
 """
     sh("docker rm -f files", check=False)
     subprocess.run(["docker", "run", "-d", "--name", "files", "python:3.13-alpine", "python", "-uc", program], check=True, stdout=subprocess.DEVNULL)
@@ -202,16 +206,16 @@ for line in c.makefile():
 
     def ask(word="look"):
         c.sendall(word.encode() + b"\n")
-        kernel, thread, load = c.recv(200).decode().split()
-        return kernel, int(thread) > 0, int(load) > 0
+        kernel, good, load, *rest = c.recv(200).decode().split()
+        return kernel, good == "True", int(load) > 0, *rest
 
     before = ask()
     r = run("move", "files")
-    check(r.returncode == 1 and before == ask() == (host, True, True), f"a program that watches one of its threads in /proc cannot move, and goes on: {[x for x in r.said if '/task/' in x][:1] or r.said[-3:]}")
-    ask("close")
+    check(r.returncode == 1 and before == ask() and before[:3] == (host, True, True), f"if two processes watch a thread by one open file they cannot move, and go on: {[x for x in r.said if '/task/' in x][:1] or r.said[-3:]}")
+    ask("alone")
     r = run("move", "files")
     now = ask()
-    check(r.returncode == 0 and now[0] != host and now[1:] == (False, False), f"without that it moves, and a file that the machine's kernel does not have is empty: {now} {r.said[-3:] if r.returncode else ''}")
+    check(r.returncode == 0 and now[0] != host and now[1:] == (True, False, *before[3:]), f"one that watches its own thread moves, and still sees it. A file that the machine's kernel does not have is empty: {now} {r.said[-3:] if r.returncode else ''}")
     gone()
     sh("docker rm -f files")
 

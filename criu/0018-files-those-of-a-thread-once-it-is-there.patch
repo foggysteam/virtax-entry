@@ -1,0 +1,254 @@
+files: one that tells about a thread is opened once the thread is there
+
+ClickHouse keeps /proc/PID/task/TID/schedstat and others open for each of its
+threads. CRIU opens the files before it makes the threads, so such a file is not
+there yet, and the restore failed. Now the descriptor stands for the directory
+of the threads until then, and the restorer opens the file from it when it has
+made them. Several descriptors of one open file stay that. It has to be a thread
+of the process that has the file open, and nobody else may share the file.
+
+diff --git a/criu/cr-restore.c b/criu/cr-restore.c
+index 984821a..8ad4ad6 100644
+--- a/criu/cr-restore.c
++++ b/criu/cr-restore.c
+@@ -706,6 +706,9 @@ static int restore_one_alive_task(int pid, CoreEntry *core)
+ 	if (prepare_timerfds(ta))
+ 		return -1;
+ 
++	if (prepare_of_threads(ta))
++		return -1;
++
+ 	if (seccomp_prepare_threads(current, ta) < 0)
+ 		return -1;
+ 
+@@ -3445,6 +3448,7 @@ static int sigreturn_restore(pid_t pid, struct task_restore_args *task_args, uns
+ 	RST_MEM_FIXUP_PPTR(task_args->rings);
+ 	RST_MEM_FIXUP_PPTR(task_args->tcp_socks);
+ 	RST_MEM_FIXUP_PPTR(task_args->timerfd);
++	RST_MEM_FIXUP_PPTR(task_args->of_threads);
+ 	RST_MEM_FIXUP_PPTR(task_args->posix_timers);
+ 	RST_MEM_FIXUP_PPTR(task_args->siginfo);
+ 	RST_MEM_FIXUP_PPTR(task_args->rlims);
+diff --git a/criu/files-reg.c b/criu/files-reg.c
+index 27bfc6d..e59c28a 100644
+--- a/criu/files-reg.c
++++ b/criu/files-reg.c
+@@ -62,6 +62,7 @@
+ 
+ #include "files-reg.h"
+ #include "plugin.h"
++#include "restorer.h"
+ #include "string.h"
+ 
+ int setfsuid(uid_t fsuid);
+@@ -2343,6 +2344,103 @@ err:
+ 	return -1;
+ }
+ 
++/* Files in /proc about threads that are not there yet, see open_of_thread(). */
++struct of_thread {
++	struct list_head list;
++	struct reg_file_info *rfi;
++	const char *name;
++	u32 flags;
++};
++
++static LIST_HEAD(of_threads);
++
++/*
++ * A program may have a file open that tells about one of its own threads, like
++ * /proc/PID/task/TID/stat. The threads are made only after the files are
++ * opened. Until then its descriptors stand for the directory that the thread's
++ * own one will be in, and once the threads are there the restorer opens the
++ * file from it.
++ */
++static int open_of_thread(int ns_root_fd, struct reg_file_info *rfi, u32 flags, size_t at)
++{
++	struct fdinfo_list_entry *fle;
++	struct of_thread *new;
++	const char *of = rfi->path + at;
++	char path[PATH_MAX], *name;
++	int tid, i, fd;
++
++	tid = strtol(of, &name, 10);
++	if (!strncmp(name, "/task/", 6)) {
++		of = name + 6;
++		tid = strtol(of, &name, 10);
++	}
++	if (*name != '/' || strlen(of) >= sizeof(((struct restore_of_thread *)NULL)->name))
++		return -1;
++
++	for (i = 0; i < current->nr_threads; i++)
++		if (current->threads[i].ns[0].virt == tid)
++			break;
++	if (i == current->nr_threads)
++		return -1;
++
++	/* It has to be a file that only this process has, and that this kernel knows. */
++	if (list_empty(&rfi->d.fd_info_head))
++		return -1;
++	list_for_each_entry(fle, &rfi->d.fd_info_head, desc_list)
++		if (fle->task != current || fle->fake)
++			return -1;
++	snprintf(path, sizeof(path), "%.*s%d%s", (int)(of - rfi->path), rfi->path, vpid(current), name);
++	if (faccessat(ns_root_fd, path, F_OK, 0))
++		return -1;
++
++	snprintf(path, sizeof(path), "%.*s", (int)(of - rfi->path), rfi->path);
++	fd = openat(ns_root_fd, path, O_RDONLY | O_DIRECTORY);
++	if (fd < 0)
++		return -1;
++	new = xmalloc(sizeof(*new));
++	if (!new) {
++		close(fd);
++		return -1;
++	}
++	new->rfi = rfi;
++	new->name = of;
++	new->flags = flags;
++	list_add_tail(&new->list, &of_threads);
++	rfi->size_mode_checked = true; /* they are those of the directory */
++	pr_info("%s will be opened once its thread is there\n", rfi->path);
++	return fd;
++}
++
++int prepare_of_threads(struct task_restore_args *ta)
++{
++	struct of_thread *of;
++
++	ta->of_threads = (struct restore_of_thread *)rst_mem_align_cpos(RM_PRIVATE);
++	ta->of_threads_n = 0;
++
++	list_for_each_entry(of, &of_threads, list) {
++		struct fdinfo_list_entry *fle;
++		int first = -1;
++
++		list_for_each_entry(fle, &of->rfi->d.fd_info_head, desc_list) {
++			struct restore_of_thread *t = rst_mem_alloc(sizeof(*t), RM_PRIVATE);
++
++			if (!t)
++				return -1;
++			t->fd = fle->fe->fd;
++			t->fd_flags = fle->fe->flags;
++			t->first = first;
++			t->flags = of->flags;
++			t->pos = of->rfi->rfe->pos;
++			strcpy(t->name, of->name);
++			if (first < 0)
++				first = t->fd;
++			ta->of_threads_n++;
++		}
++	}
++	return 0;
++}
++
+ /*
+  * What the kernel tells in /proc, /sys and the cgroups depends on how it was
+  * built and on the hardware. A program may have a file open there that this
+@@ -2365,7 +2463,7 @@ static int open_nothing(int ns_root_fd, struct reg_file_info *rfi, u32 flags)
+ 		snprintf(whose, sizeof(whose), "%s", rfi->path);
+ 		*strrchr(whose, '/') = 0;
+ 		if (faccessat(ns_root_fd, whose, F_OK, 0))
+-			return -1;
++			return open_of_thread(ns_root_fd, rfi, flags, at);
+ 	}
+ 
+ 	empty = memfd_create("nothing", 0);
+diff --git a/criu/include/files-reg.h b/criu/include/files-reg.h
+index d4934c4..0e07a74 100644
+--- a/criu/include/files-reg.h
++++ b/criu/include/files-reg.h
+@@ -58,6 +58,9 @@ static inline int link_strip_deleted(struct fd_link *link)
+ 
+ extern int dead_pid_conflict(void);
+ 
++struct task_restore_args;
++extern int prepare_of_threads(struct task_restore_args *);
++
+ extern int rm_parent_dirs(int mntns_root, char *path, int count);
+ extern int make_parent_dirs_if_need(int mntns_root, char *path);
+ 
+diff --git a/criu/include/restorer.h b/criu/include/restorer.h
+index b3e9868..2ebe2a3 100644
+--- a/criu/include/restorer.h
++++ b/criu/include/restorer.h
+@@ -148,6 +148,16 @@ struct restore_vma_io {
+ 
+ #define RIO_SIZE(niovs) (sizeof(struct restore_vma_io) + (niovs) * sizeof(struct iovec))
+ 
++/* A file in /proc about a thread. Until the thread is there, the fd is of a directory, and the name begins in it. */
++struct restore_of_thread {
++	int fd;
++	int fd_flags;
++	int first; /* if it is a duplicate: of this one */
++	int flags;
++	unsigned long pos;
++	char name[64];
++};
++
+ struct task_restore_args {
+ 	struct thread_restore_args *t; /* thread group leader */
+ 
+@@ -184,6 +194,9 @@ struct task_restore_args {
+ 	struct restore_timerfd *timerfd;
+ 	unsigned int timerfd_n;
+ 
++	struct restore_of_thread *of_threads;
++	unsigned int of_threads_n;
++
+ 	siginfo_t *siginfo;
+ 	unsigned int siginfo_n;
+ 
+diff --git a/criu/pie/restorer.c b/criu/pie/restorer.c
+index 36a9655..1f70786 100644
+--- a/criu/pie/restorer.c
++++ b/criu/pie/restorer.c
+@@ -1281,6 +1281,38 @@ static int vma_remap(VmaEntry *vma_entry, int uffd)
+ 	return 0;
+ }
+ 
++/* Opens the files that tell about threads, now that these are there. */
++static int open_of_threads(struct task_restore_args *args)
++{
++	int i;
++
++	for (i = 0; i < args->of_threads_n; i++) {
++		struct restore_of_thread *t = &args->of_threads[i];
++		long new = t->first, ret;
++
++		if (t->first < 0) {
++			new = sys_openat(t->fd, t->name, t->flags, 0);
++			if (new < 0) {
++				pr_err("Can't open the file %s of a thread: %ld\n", t->name, new);
++				return -1;
++			}
++			if (t->pos != -1UL)
++				sys_lseek(new, t->pos, SEEK_SET);
++		}
++		sys_close(t->fd);
++		ret = sys_fcntl(new, F_DUPFD, t->fd);
++		if (t->first < 0)
++			sys_close(new);
++		if (ret != t->fd) {
++			pr_err("The file %s of a thread is not at %d: %ld\n", t->name, t->fd, ret);
++			return -1;
++		}
++		if (t->fd_flags)
++			sys_fcntl(t->fd, F_SETFD, t->fd_flags);
++	}
++	return 0;
++}
++
+ static int timerfd_arm(struct task_restore_args *args)
+ {
+ 	int i;
+@@ -2766,6 +2798,9 @@ __visible long __export_restore_task(struct task_restore_args *args)
+ 			sys_close(fd);
+ 	}
+ 
++	if (open_of_threads(args))
++		goto core_restore_end;
++
+ 	restore_rlims(args);
+ 
+ 	ret = create_posix_timers(args);
