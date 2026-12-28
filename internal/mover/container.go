@@ -509,13 +509,20 @@ func (c *container) tied() error {
 		return err
 	}
 	for _, pid := range pids {
-		at := fmt.Sprintf("/proc/%d/fd/", pid)
-		list, _ := os.ReadDir(at) // or it has ended meanwhile
-		for _, d := range list {
-			switch what, _ := os.Readlink(at + d.Name()); what {
-			case "anon_inode:[io_uring]", "anon_inode:[userfaultfd]", "anon_inode:[perf_event]":
-				return fmt.Errorf("process %d uses %s of this host's kernel, and what is in there cannot be carried over", pid, strings.Trim(what[len("anon_inode:"):], "[]"))
-			}
+		if err := tied(pid); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func tied(pid int) error {
+	at := fmt.Sprintf("/proc/%d/fd/", pid)
+	list, _ := os.ReadDir(at) // or it has ended meanwhile
+	for _, d := range list {
+		switch what, _ := os.Readlink(at + d.Name()); what {
+		case "anon_inode:[io_uring]", "anon_inode:[userfaultfd]", "anon_inode:[perf_event]":
+			return fmt.Errorf("process %d uses %s of this host's kernel, and what is in there cannot be carried over", pid, strings.Trim(what[len("anon_inode:"):], "[]"))
 		}
 	}
 	return nil

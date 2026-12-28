@@ -1,7 +1,6 @@
 package mover
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -37,18 +36,12 @@ func TestOverlap(t *testing.T) {
 
 // What CRIU does not know is found before anything is copied, and what it knows is no reason to refuse.
 func TestTied(t *testing.T) {
-	raw, err := os.ReadFile("/proc/self/cgroup")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, group, _ := strings.Cut(strings.TrimSpace(string(raw)), "::")
-	c := &container{Cgroup: group}
 	known, err := unix.Eventfd(0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer unix.Close(known)
-	if err := c.tied(); err != nil && strings.Contains(err.Error(), fmt.Sprintf("process %d ", os.Getpid())) { // others are in this group too
+	if err := tied(os.Getpid()); err != nil {
 		t.Fatal(err)
 	}
 	var params [120]byte
@@ -60,7 +53,7 @@ func TestTied(t *testing.T) {
 		t.Skip("no io_uring here: ", no)
 	}
 	defer unix.Close(int(fd))
-	if err := c.tied(); err == nil || !strings.Contains(err.Error(), "io_uring") {
+	if err := tied(os.Getpid()); err == nil || !strings.Contains(err.Error(), "io_uring") {
 		t.Errorf("a program with io_uring: %v", err)
 	}
 }
