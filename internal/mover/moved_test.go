@@ -88,7 +88,7 @@ func hasMoved(t *testing.T, device string) (*journal, fakeVirtax, *fakeAgent) {
 	const mark = "themark"
 	a := newAgent(t)
 	a.says["status"] = wire.Status{Move: mark, Running: true, Released: true}
-	j := &journal{Boot: "the one before", Step: "done", Machine: machine{ID: "mch_1", Name: "tried-1", Address: "198.18.0.2", Tunnel: "198.18.0.2:4789", Agent: a.at, Token: a.token, Mark: mark}}
+	j := &journal{Boot: "the one before", Step: "done", Machine: machine{ID: "mch_1", Name: "tried-1", Address: "198.18.0.2", Host: "198.18.0.1", Tunnel: "198.18.0.2:4789", Agent: a.at, Token: a.token, Mark: mark}}
 	c := &j.Container
 	c.ID, c.Name, c.PID = strings.Repeat("e", 64), "tried", 77
 	c.Links = []link{{Net: wire.Net{VNI: 0xeeeeee, Address: "198.19.0.2/24", MAC: "02:00:00:00:00:09"}, Veth: "vethtried", Bridge: "br-tried", BridgeMTU: 1500, Tunnel: "tptried", Network: "tried_default"}}

@@ -31,7 +31,7 @@ func TestMovedForGood(t *testing.T) {
 	for _, step := range []string{"done", "commit"} {
 		a := newAgent(t)
 		a.says["status"] = wire.Status{Move: "themark", Running: true, Released: true}
-		j := &journal{Boot: "the one before", Step: step, Machine: machine{ID: "mch_1", Name: "tried-1", Address: "198.18.0.2", Tunnel: "198.18.0.2:4789", Agent: a.at, Token: a.token, Mark: "themark"}}
+		j := &journal{Boot: "the one before", Step: step, Machine: machine{ID: "mch_1", Name: "tried-1", Address: "198.18.0.2", Host: "198.18.0.1", Tunnel: "198.18.0.2:4789", Agent: a.at, Token: a.token, Mark: "themark"}}
 		c := &j.Container
 		c.ID, c.Name = strings.Repeat("e", 64), "tried"
 		c.Links = []link{{Net: wire.Net{VNI: 0xeeeeee, Address: "198.19.0.2/24", MAC: "02:00:00:00:00:09"}, Veth: "vethtried", Bridge: "br-tried", BridgeMTU: 1500, Tunnel: "tptried", Network: "tried_default"}}
