@@ -215,7 +215,7 @@ check((got := told()) == right, f"both have moved: {got}")
 for time_ in range(1, 4):
     sh("docker rm -f $(docker ps -aq --filter name=transplant-)", check=False)  # what keeps their places, or docker compose would be refused their ports
     compose("down")
-    watch = subprocess.Popen([a.transplant, "watch"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    watch = subprocess.Popen([a.transplant, "watch", "--stay"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     r = compose("up -d --wait")
     began, got, new = time.monotonic(), [], {}
     while time.monotonic() - began < 30 and (got != right or any(new.values())):
