@@ -16,16 +16,20 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// A file written twice within one tick of the kernel's clock keeps one change time. So a file that changed this shortly
-// before it was looked at is compared again in the next pass, whatever its times say.
-const tooRecent = time.Second
+// A write changes the file's times when it begins, and its content some time later: on a slow disk, seconds later. And a file
+// written twice within one tick of the kernel's clock keeps one change time. So a file that changed this shortly before it was
+// looked at is compared again in the next pass, whatever its times say.
+const (
+	tooRecent = 30 * time.Second
+	aTick     = 50 * time.Millisecond
+)
 
 type known struct {
 	ino, dev   uint64
 	size       int64
 	mode       uint32
 	ctime      int64
-	taken      int64
+	sure       int64 // what was written to it before that was in it when it was looked at
 	sums       []uint64
 	pass       int
 	linkedWith string
@@ -64,6 +68,9 @@ type Sender struct {
 	Pace  func(bytes int) // called after so much was read. It returns when the copy may go on
 	Seen  *Follower       // knows what is written to large files. Without it they are read as a whole
 	Still bool            // nobody writes any more
+
+	// All writes that had begun before that had ended by then, if that is known. Then a pass has less to compare again.
+	Landed time.Time
 
 	known []map[string]*known
 	seed  maphash.Seed
@@ -143,7 +150,10 @@ func (p *pass) named(path string) string { return filepath.Join(p.Trees[p.tree].
 
 // visit looks at what has this name in an open directory. No name means the directory itself.
 func (p *pass) visit(dir int, name, path string) error {
-	taken := time.Now().UnixNano()
+	sure := time.Now().Add(-tooRecent).UnixNano()
+	if !p.Landed.IsZero() {
+		sure = p.Landed.Add(-aTick).UnixNano()
+	}
 	var st unix.Stat_t
 	if err := unix.Fstatat(dir, name, &st, unix.AT_SYMLINK_NOFOLLOW|unix.AT_EMPTY_PATH); err != nil {
 		if gone(err) {
@@ -156,9 +166,9 @@ func (p *pass) visit(dir int, name, path string) error {
 		return nil // CRIU makes the sockets a program listens on; the others are leftovers nobody answers
 	}
 	before := p.known[p.tree][path]
-	now := &known{ino: st.Ino, dev: uint64(st.Dev), size: st.Size, mode: st.Mode, ctime: st.Ctim.Nano(), taken: taken, pass: p.pass}
+	now := &known{ino: st.Ino, dev: uint64(st.Dev), size: st.Size, mode: st.Mode, ctime: st.Ctim.Nano(), sure: sure, pass: p.pass}
 	same := before != nil && before.ino == now.ino && before.dev == now.dev && before.size == now.size && before.mode == now.mode &&
-		before.ctime == now.ctime && before.ctime < before.taken-int64(tooRecent) && !p.suspect[Place{p.tree, path}] && !(before.followed && p.Seen.touched(before.ino))
+		before.ctime == now.ctime && before.ctime < before.sure && !p.suspect[Place{p.tree, path}] && !(before.followed && p.Seen.touched(before.ino))
 	if before != nil && before.mode&unix.S_IFMT == kind && before.linkedWith == "" {
 		now.sums = before.sums
 		if before.ino == now.ino && before.dev == now.dev {
@@ -194,12 +204,7 @@ func (p *pass) visit(dir int, name, path string) error {
 		st = held
 	}
 	if gone(err) {
-		// It went away just now. The other side may have an older one, which the next pass has to remove.
-		delete(p.known[p.tree], path)
-		if before != nil {
-			before.pass = p.pass
-			p.known[p.tree][path] = before
-		}
+		p.went(path, before)
 		return nil
 	}
 	if err != nil {
@@ -208,7 +213,26 @@ func (p *pass) visit(dir int, name, path string) error {
 	now.size, now.mode, now.ctime = st.Size, st.Mode, st.Ctim.Nano()
 	switch kind {
 	case unix.S_IFDIR:
-		return p.dir(fd, path, &st, same)
+		names, attributes, err := list(fd)
+		if gone(err) {
+			p.went(path, before)
+			return nil
+		} else if err != nil {
+			return fmt.Errorf("%s: %w", p.named(path), err)
+		}
+		if !same {
+			e := p.entry(opDir, path, &st, "")
+			e.Xattrs = attributes
+			if err := p.out.Encode(e); err != nil {
+				return err
+			}
+		}
+		for _, name := range names {
+			if err := p.visit(fd, name, filepath.Join(path, name)); err != nil {
+				return err
+			}
+		}
+		return nil
 	case unix.S_IFREG:
 		p.resent[path] = true
 		return p.file(fd, path, &st, now)
@@ -233,29 +257,26 @@ func (p *pass) entry(what op, path string, st *unix.Stat_t, link string) entry {
 	return entry{Op: what, Tree: p.tree, Path: path, Mode: st.Mode, UID: st.Uid, GID: st.Gid, Size: st.Size, MTime: st.Mtim.Nano(), Rdev: uint64(st.Rdev), Link: link}
 }
 
-func (p *pass) dir(fd int, path string, st *unix.Stat_t, same bool) error {
-	open, err := unix.Openat(fd, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+// went is for what went away just now. The other side may have an older one, which the next pass has to remove.
+func (p *pass) went(path string, before *known) {
+	delete(p.known[p.tree], path)
+	if before != nil {
+		before.pass = p.pass
+		p.known[p.tree][path] = before
+	}
+}
+
+// list reads a directory. It closes it again, or as many would be open as the tree is deep, twice.
+func list(dir int) (names []string, attributes map[string][]byte, err error) {
+	open, err := unix.Openat(dir, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return fmt.Errorf("%s: %w", p.named(path), err)
+		return nil, nil, err
 	}
-	f := os.NewFile(uintptr(open), path)
-	names, err := f.Readdirnames(-1)
-	if err == nil && !same {
-		e := p.entry(opDir, path, st, "")
-		e.Xattrs = xattrsOf(open)
-		err = p.out.Encode(e)
-	}
-	f.Close() // or as many would be open as the tree is deep, twice
-	if err != nil {
-		return fmt.Errorf("%s: %w", p.named(path), err)
-	}
+	f := os.NewFile(uintptr(open), ".")
+	defer f.Close()
+	names, err = f.Readdirnames(-1)
 	slices.Sort(names) // so that of several names of one file the same one is always the first
-	for _, name := range names {
-		if err := p.visit(fd, name, filepath.Join(path, name)); err != nil {
-			return err
-		}
-	}
-	return nil
+	return names, xattrsOf(open), err
 }
 
 var zeros [block]byte
@@ -390,6 +411,10 @@ func xattrs(path string) map[string][]byte {
 func attributes(list func([]byte) (int, error), get func(string, []byte) (int, error)) map[string][]byte {
 	names := make([]byte, 4096)
 	n, err := list(names)
+	if err == unix.ERANGE {
+		names = make([]byte, 64<<10) // more than that no file can have
+		n, err = list(names)
+	}
 	if err != nil || n == 0 {
 		return nil
 	}

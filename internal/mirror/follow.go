@@ -87,8 +87,11 @@ func Follow(name string) (*Follower, error) {
 	return f, nil
 }
 
-// Unfollow removes what a Follower of this name has left in the kernel. It would go on for ever.
-func Unfollow(name string) { os.Remove(filepath.Join(tracing, name)) }
+// Unfollow removes what a Follower and a Disk of this name have left in the kernel. It would go on for ever.
+func Unfollow(name string) {
+	os.Remove(filepath.Join(tracing, name))
+	forgetDisk(name)
+}
 
 func (f *Follower) Close() {
 	close(f.stop)

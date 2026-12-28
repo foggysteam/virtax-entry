@@ -28,8 +28,12 @@ func TestMuteUntilReleased(t *testing.T) {
 	p := wire.Prepare{OldHost: routes[0].Gateway, Machine: way[0].Prefsrc, Tunnel: 4790, Nets: []wire.Net{{Name: "eth0", MAC: "02:00:00:00:00:02", MTU: 1400, Address: "10.99.0.2/24", Gateway: "10.99.0.1", GatewayMAC: "02:00:00:00:00:01", VNI: 77}}}
 	a := &agent{state: &state{Prepare: p}}
 	defer a.disconnect(ctx)
+	defer run.Out(ctx, "nft", "delete", "table", "inet", "wall")
 	if err := network(ctx, p, nil); err != nil {
 		t.Fatal(err)
+	}
+	if out, err := run.Out(ctx, "nft", "list", "chain", "inet", "wall", "in"); err != nil || !strings.Contains(out, "ip saddr != "+p.OldHost+" drop") {
+		t.Error("anybody could send something into the tunnel before the copy is released:", out, err)
 	}
 	said := func() (sent int) {
 		// To a neighbour, which it has to ask for first, and to somebody behind the gateway.
@@ -53,7 +57,6 @@ func TestMuteUntilReleased(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	defer run.Out(ctx, "nft", "delete", "table", "inet", "wall")
 	if said() == 0 {
 		t.Fatal("it says nothing after it was released")
 	}
@@ -73,5 +76,13 @@ func TestMuteUntilReleased(t *testing.T) {
 	}
 	if said(); !held() {
 		t.Fatal("a fork speaks for the original")
+	}
+}
+
+// The copy was made, and then the machine started again. What is left of it are files, and the original has everything.
+func TestNoReleaseWithoutItsMemory(t *testing.T) {
+	a := &agent{left: &state{Prepare: wire.Prepare{Move: "m"}}}
+	if err := a.release(t.Context(), wire.Which{Move: "m"}); err == nil || a.state != nil {
+		t.Errorf("released: %v, %v", err, a.state)
 	}
 }

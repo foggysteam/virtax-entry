@@ -409,6 +409,96 @@ func TestSpokeAfterAll(t *testing.T) {
 	}
 }
 
+// committed is a move that was cut off right after the commit. Nothing was heard from the copy yet, and the original is still there.
+func committed(t *testing.T, d *fakeDocker) (*journal, fakeVirtax, *fakeAgent) {
+	j, v, a := hasMoved(t, "virtax-try")
+	ctx, c := t.Context(), &j.Container
+	if err := Recover(ctx, c.dir(), t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	if err := nft(ctx, "add chain netdev "+c.table()+" heard_0 { type filter hook ingress device \"tptried\" priority 0; }\nflush chain netdev "+c.table()+" heard_0\nadd rule netdev "+c.table()+" heard_0 counter packets 0 bytes 0\n"); err != nil {
+		t.Fatal(err)
+	}
+	j.Step, j.Boot = "commit", bootID()
+	if err := j.write(); err != nil {
+		t.Fatal(err)
+	}
+	if c.gate(t) != moved {
+		t.Fatal("this test shows nothing: ", c.gate(t))
+	}
+	d.Lock()
+	d.runs, d.off = true, false
+	d.Unlock()
+	return j, v, a
+}
+
+// refuses is a Docker that does not do one thing.
+type refuses struct {
+	http.RoundTripper
+	what string
+}
+
+func (r refuses) RoundTrip(q *http.Request) (*http.Response, error) {
+	if strings.HasSuffix(q.URL.Path, r.what) {
+		return nil, errors.New("Docker does not do that now")
+	}
+	return r.RoundTripper.RoundTrip(q)
+}
+
+// The machine ended after it had written down that the copy may speak, and was never heard. The original gets the connection back, and
+// then something fails. Whoever comes next must not believe the machine, which is up again by then: the original has gone on.
+func TestTakenBackAndCutOff(t *testing.T) {
+	for _, restarted := range []bool{false, true} {
+		d := newDocker(t, true)
+		j, v, a := committed(t, d)
+		ctx, c := t.Context(), &j.Container
+		v.keep(map[string][]thing{"machine": {{ID: "mch_1", Phase: "stopped", Labels: map[string]string{"transplant": "themark"}}}})
+		a.says["release"] = errors.New("no way")
+		good := docker.Transport
+		docker.Transport = refuses{good, "/update"}
+		err := Recover(ctx, c.dir(), t.Logf)
+		docker.Transport = good
+		if err == nil || c.gate(t) != "" {
+			t.Fatalf("this test shows nothing: %v, the gate says %q", err, c.gate(t))
+		}
+		v.keep(map[string][]thing{"machine": {{ID: "mch_1", Phase: "running", Labels: map[string]string{"transplant": "themark"}}}})
+		delete(a.says, "release")
+		if restarted {
+			now, err := readJournal(c.dir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			now.Boot = "the one before"
+			if err := now.write(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := Recover(ctx, c.dir(), t.Logf); err != nil {
+			t.Error(err)
+		}
+		if who := c.gate(t); who != "" || !d.running() {
+			t.Errorf("restarted: %v. The original had the connection back. Now the gate says %q, and that it runs is %v", restarted, who, d.running())
+		}
+		if _, err := os.Stat(c.dir()); err == nil {
+			t.Error("the journal is still there")
+		}
+	}
+}
+
+// The machine started again right after the commit. The copy has no memory any more, and the original has all of it.
+func TestMachineStartedAgainBeforeRelease(t *testing.T) {
+	d := newDocker(t, true)
+	j, _, a := committed(t, d)
+	a.says["status"] = wire.Status{} // which is what the agent says then
+	a.says["release"] = errors.New("it was never released")
+	if err := Recover(t.Context(), j.Container.dir(), t.Logf); err != nil {
+		t.Error(err)
+	}
+	if who := j.Container.gate(t); who != "" || !d.running() {
+		t.Errorf("the gate says %q, and that the original runs is %v", who, d.running())
+	}
+}
+
 // Tidy looks at a list of notes, and by the time it comes to the last of them, that one's maker is done.
 func TestTidyAndAFinishedFork(t *testing.T) {
 	keepsJournalsIn(t)

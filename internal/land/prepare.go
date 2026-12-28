@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -143,6 +144,13 @@ func bundle(p wire.Prepare) (spec []byte, masked []string, sysctls map[string]st
 		}
 	}
 	linux["cgroupsPath"] = p.Cgroup
+	if r := object(linux["resources"]); r != nil {
+		number, err := disk(base)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		limits(r, number, runtime.NumCPU())
+	}
 	for _, path := range list(linux["maskedPaths"]) {
 		if text, ok := path.(string); ok {
 			masked = append(masked, text)
@@ -156,6 +164,69 @@ func bundle(p wire.Prepare) (spec []byte, masked []string, sysctls map[string]st
 	}
 	spec, err = json.Marshal(c)
 	return spec, masked, sysctls, err
+}
+
+// disk is the number of the whole disk that something is on.
+func disk(of string) (uint64, error) {
+	var st unix.Stat_t
+	if err := unix.Stat(of, &st); err != nil {
+		return 0, err
+	}
+	dir := fmt.Sprintf("/sys/dev/block/%d:%d", unix.Major(st.Dev), unix.Minor(st.Dev))
+	if _, err := os.Stat(dir + "/partition"); err != nil {
+		return st.Dev, nil
+	}
+	text, err := os.ReadFile(dir + "/../dev")
+	if err != nil {
+		return 0, err
+	}
+	var major, minor uint32
+	if _, err := fmt.Sscanf(string(text), "%d:%d", &major, &minor); err != nil {
+		return 0, fmt.Errorf("%s: %w", dir, err)
+	}
+	return unix.Mkdev(major, minor), nil
+}
+
+// limits fits what the container may use to this machine. How fast it may read and write is said with the numbers of the old host's
+// disks. Here everything it has is on one disk, so of several such limits the strictest holds. And if it was given processors
+// that this machine does not have, it gets as many others.
+func limits(resources map[string]any, disk uint64, processors int) {
+	io, _ := resources["blockIO"].(map[string]any)
+	for _, name := range []string{"throttleReadBpsDevice", "throttleWriteBpsDevice", "throttleReadIOPSDevice", "throttleWriteIOPSDevice"} {
+		strictest := uint64(0)
+		all, _ := io[name].([]any)
+		for _, x := range all {
+			one, _ := x.(map[string]any)
+			if rate, err := strconv.ParseUint(fmt.Sprint(one["rate"]), 10, 64); err == nil && rate > 0 && (strictest == 0 || rate < strictest) {
+				strictest = rate
+			}
+		}
+		if delete(io, name); strictest > 0 {
+			io[name] = []any{map[string]any{"major": unix.Major(disk), "minor": unix.Minor(disk), "rate": strictest}}
+		}
+	}
+	cpu, _ := resources["cpu"].(map[string]any)
+	delete(cpu, "mems") // there is one kind of memory here
+	if set, _ := cpu["cpus"].(string); set != "" {
+		n, last := 0, 0
+		for _, part := range strings.Split(set, ",") {
+			from, to, several := strings.Cut(strings.TrimSpace(part), "-")
+			if !several {
+				to = from
+			}
+			a, err1 := strconv.Atoi(from)
+			b, err2 := strconv.Atoi(to)
+			if err1 != nil || err2 != nil || b < a {
+				return // the runtime knows better what that means, or says that it does not
+			}
+			n, last = n+b-a+1, max(last, b)
+		}
+		if n >= processors {
+			delete(cpu, "cpus")
+		} else if last >= processors {
+			cpu["cpus"] = fmt.Sprintf("0-%d", n-1)
+		}
+	}
 }
 
 // makeCgroup gives the container the cgroup path it had, with every controller this kernel has.
@@ -198,6 +269,9 @@ func network(ctx context.Context, p wire.Prepare, sysctls map[string]string) err
 	var routes []struct{ Dev string }
 	if err := run.JSON(ctx, &routes, "ip", "-j", "route", "get", p.OldHost); err != nil || len(routes) == 0 {
 		return fmt.Errorf("no route to the old host %s: %v", p.OldHost, err)
+	}
+	if err := wall(ctx, p); err != nil {
+		return err
 	}
 	var lines strings.Builder
 	for i, n := range p.Nets {
@@ -260,17 +334,8 @@ func (a *agent) release(ctx context.Context, args wire.Which) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.state == nil && a.left != nil && a.left.Move == args.Move {
-		// The machine ended in the middle, after the copy may have spoken. Its memory is lost, its files are not.
-		a.state, a.left = a.left, nil
-		a.state.Released = true
-		if err := a.save(); err != nil {
-			return err
-		}
-		if err := a.begin(ctx); err != nil {
-			return err
-		}
-		a.openPorts()
-		return nil
+		// Nobody has heard the copy, or it would say that it was released. The original still has all that is lost here.
+		return errors.New("this machine has started again since the copy was made, so the copy's memory is gone. It was never released")
 	}
 	if a.state == nil || a.state.Move != args.Move {
 		return errors.New("nothing to release")
@@ -314,15 +379,19 @@ func (a *agent) settled(p wire.Prepare) {
 	}()
 }
 
+// wall lets the tunnels speak only from this machine's address, and hear nobody but the old host. The kernel does not look at who
+// sent what comes out of a tunnel, and any other machine of the same network can send something here.
+func wall(ctx context.Context, p wire.Prepare) error {
+	_, err := run.In(ctx, fmt.Sprintf("table inet wall\ndelete table inet wall\ntable inet wall {\n  chain out { type filter hook output priority 0; udp dport %[1]d ip saddr != %[2]s counter drop; }\n"+
+		"  chain in { type filter hook input priority 0; udp dport %[1]d ip saddr != %[3]s drop; }\n}\n", p.Tunnel, p.Machine, p.OldHost), "nft", "-f", "-")
+	return err
+}
+
 // speak tells the tunnels where their other end is, and the container's network the gateway's hardware address, for which its
 // first packets wait. The tunnels only speak from this machine's address. A fork wakes up with the same tunnels and in the
 // middle of the same connections, but with another address, so not one packet of it gets out before the agent has noticed.
 func (a *agent) speak(ctx context.Context) error {
-	// And they hear nobody but the old host. The kernel does not look at who sent what comes out of a tunnel, and any other machine
-	// of the same network can send something here.
-	wall := fmt.Sprintf("table inet wall\ndelete table inet wall\ntable inet wall {\n  chain out { type filter hook output priority 0; udp dport %[1]d ip saddr != %[2]s counter drop; }\n"+
-		"  chain in { type filter hook input priority 0; udp dport %[1]d ip saddr != %[3]s drop; }\n}\n", a.state.Tunnel, a.state.Machine, a.state.OldHost)
-	if _, err := run.In(ctx, wall, "nft", "-f", "-"); err != nil {
+	if err := wall(ctx, a.state.Prepare); err != nil {
 		return err
 	}
 	var lines strings.Builder

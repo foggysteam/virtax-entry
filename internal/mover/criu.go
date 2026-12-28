@@ -79,6 +79,33 @@ func (m *move) dump(ctx context.Context, round int, last bool) (ckpt.Dumped, err
 	}
 	cmd.WaitDelay = 15 * time.Second // then it is killed after all. The program must not stand still for ever
 	cmd.ExtraFiles = []*os.File{socket}
+	stopped := make(chan error, 1)
+	if last {
+		stopped <- nil // since long, and pause has seen to it
+	} else {
+		// CRIU says when it has stopped them, and waits until the disk has done what it still does for them.
+		pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+		if err != nil {
+			return ckpt.Dumped{}, err
+		}
+		ours, theirs := os.NewFile(uintptr(pair[0]), "ours"), os.NewFile(uintptr(pair[1]), "theirs")
+		cmd.ExtraFiles, cmd.Env = append(cmd.ExtraFiles, theirs), append(os.Environ(), "CRIU_STOPPED_FD=4")
+		defer theirs.Close()
+		go func() {
+			defer ours.Close() // which tells CRIU to give up, if it still waits
+			word := make([]byte, 1)
+			if _, err := ours.Read(word); err != nil {
+				stopped <- nil // it ended before, and says itself why
+				return
+			}
+			err := m.landed(ctx)
+			if err == nil {
+				m.files.Landed = time.Now()
+				_, err = ours.Write(word)
+			}
+			stopped <- err
+		}()
+	}
 	// CRIU has helpers, and one that lost its CRIU can stay for ever. So nothing here waits for a pipe that such a helper
 	// holds, and all of them end when CRIU does.
 	said, err := os.Create(filepath.Join(dir, "said"))
@@ -88,9 +115,16 @@ func (m *move) dump(ctx context.Context, round int, last bool) (ckpt.Dumped, err
 	defer said.Close()
 	cmd.Stdout, cmd.Stderr = said, said
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err = cmd.Start(); err == nil {
+	err = cmd.Start()
+	for _, f := range cmd.ExtraFiles[1:] {
+		f.Close() // so that the other end hears when CRIU ends
+	}
+	if err == nil {
 		err = cmd.Wait()
 		unix.Kill(-cmd.Process.Pid, unix.SIGKILL)
+		if why := <-stopped; why != nil {
+			return ckpt.Dumped{}, why
+		}
 	}
 	if err != nil {
 		out, _ := os.ReadFile(said.Name())

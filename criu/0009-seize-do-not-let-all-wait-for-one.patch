@@ -1,15 +1,43 @@
-seize: do not let all tasks wait for one
+seize: do not let all tasks wait for one, and say when all have stopped
 
 CRIU looked every 100 ms whether a cgroup was frozen, so a stop that takes one could
 take a hundred. And a task that waits for a disk cannot be frozen until the disk is
 done: all the others stood still for as long. Now CRIU looks every millisecond, lets
 all of them go after 20, and tries again a little later.
 
+A disk can still be at work for tasks that have stopped (native AIO past the page
+cache). What it writes into their memory is in no page table's marks, so a page that was
+copied too soon would not be copied again. Whoever starts CRIU can wait for that: CRIU
+tells it on a socket that all have stopped, and goes on when it is told to.
+
 diff --git a/criu/seize.c b/criu/seize.c
-index 4966165..396b492 100644
 --- a/criu/seize.c
 +++ b/criu/seize.c
-@@ -593,10 +593,15 @@ static int freeze_processes(void)
+@@ -588,15 +588,39 @@
+ 	}
+ }
+ 
++/*
++ * Nothing runs any more, but the disk may still be at work on what the tasks have asked it for without waiting. It writes
++ * into their memory then, and no page table hears of that. Whoever has started us with a socket for it looks after this:
++ * he is told, and says when it is done.
++ */
++static int tell_stopped(void)
++{
++	const char *fd = getenv("CRIU_STOPPED_FD");
++	char word = 0;
++
++	if (!fd)
++		return 0;
++	if (write(atoi(fd), &word, 1) != 1 || read(atoi(fd), &word, 1) != 1) {
++		pr_err("Nobody says that the disk is done\n");
++		return -1;
++	}
++	return 0;
++}
++
+ static int freeze_processes(void)
+ {
  	int fd, exit_code = -1;
  	enum freezer_state state = THAWED;
  
@@ -26,7 +54,7 @@ index 4966165..396b492 100644
  
  	const struct timespec req = {
  		.tv_nsec = step_ms * 1000000,
-@@ -649,6 +654,28 @@ static int freeze_processes(void)
+@@ -649,6 +673,28 @@
  			if (!cgroup_v2)
  				cgroupv1_freezer_kludges(fd, i, &req);
  
@@ -55,3 +83,13 @@ index 4966165..396b492 100644
  			nanosleep(&req, NULL);
  		}
  
+@@ -661,6 +707,9 @@
+ 		}
+ 
+ 		pr_debug("freezing processes: %lu attempts done\n", i);
++
++		if (tell_stopped())
++			goto err;
+ 	}
+ 
+ 	/*

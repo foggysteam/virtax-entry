@@ -94,6 +94,7 @@ type move struct {
 	j      *journal
 	agent  wire.Client
 	files  *mirror.Sender
+	disk   *mirror.Disk
 	mapped map[mirror.Place]bool
 	still  bool      // the container stands still, or soon will
 	held   time.Time // since when it does
@@ -175,6 +176,11 @@ func Move(ctx context.Context, o Options) (*Result, error) {
 		defer seen.Close()
 		m.files.Seen = seen
 	}
+	defer func() {
+		if m.disk != nil {
+			m.disk.Close()
+		}
+	}()
 	m.r = Result{Container: c.Name, Rehearsal: o.Rehearse, container: c}
 	if err = os.RemoveAll(c.scratch()); err == nil {
 		err = m.run(ctx)
@@ -192,7 +198,7 @@ func Move(ctx context.Context, o Options) (*Result, error) {
 		return nil, errors.Join(err, herr)
 	}
 	if who == moved && errors.Is(err, errNeverSpoke) {
-		if herr := c.takeBack(context.WithoutCancel(ctx)); herr != nil {
+		if herr := m.j.takeBack(context.WithoutCancel(ctx)); herr != nil {
 			return nil, errors.Join(err, herr)
 		}
 		who = nobody
@@ -640,6 +646,9 @@ func (m *move) pause(ctx context.Context) (since time.Time, err error) {
 	_, unaccepted, _, err := m.c.connections()
 	if err == nil && unaccepted > 0 {
 		err = errUnaccepted
+	}
+	if err == nil {
+		err = m.landed(ctx)
 	}
 	return since, err
 }

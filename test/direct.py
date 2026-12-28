@@ -1,7 +1,7 @@
 # A program that reads and writes past the page cache and does not wait for it, as MySQL, MariaDB and nginx can (Linux native AIO with
 # O_DIRECT). When such a container is stopped, its requests go on: the disk writes into its files and into its memory. The program here
 # knows what has to be in each block and in each page, and says what is not. Its disk is held back, so that dozens of requests are
-# under way at any moment. Runs as root on the old host.
+# under way at any moment, and the machine has to hold back its own disk as much. Runs as root on the old host.
 #   direct.py [--times N] [--transplant PATH] -- FLAGS FOR transplant move
 import argparse, ctypes, errno, json, mmap, os, random, socket, struct, subprocess, sys, threading, time
 
@@ -80,6 +80,13 @@ def serve():
             wrong.append(f"page {at} in memory, {when}, holds {struct.unpack('<II', page(at)[:8])} and not {holds[at]}")
             holds.pop(at)
 
+    def limits():
+        of = {}
+        for name in ("io.max", "cpu.max", "memory.max", "cpuset.cpus.effective"):
+            with open("/sys/fs/cgroup/" + name) as f:
+                of[name] = f.read().strip()
+        return of
+
     def answer():
         listening = socket.create_server(("", 7100))
         while True:
@@ -90,7 +97,7 @@ def serve():
                     stop.set()
                     still.wait(60)
                 old = max((time.monotonic() - x[3] for x in list(under_way.values())), default=0)
-                c.sendall(json.dumps({"done": done, "under way": len(under_way), "the oldest since": round(old, 1), "wrong": len(wrong), "such as": wrong[:4], "kernel": os.uname().release, **checked}).encode() + b"\n")
+                c.sendall(json.dumps({"done": done, "under way": len(under_way), "the oldest since": round(old, 1), "wrong": len(wrong), "such as": wrong[:4], "kernel": os.uname().release, "limits": limits(), **checked}).encode() + b"\n")
                 if line == "check\n":
                     still.clear()
                     stop.clear()
@@ -140,7 +147,7 @@ def test():
     failed = 0
     for n in range(a.times):
         sh("docker rm -fv direct; docker volume rm direct", check=False)
-        sh(f"docker run -d --name direct -p 7100:7100 -v direct:/data -v {here}/direct.py:/direct.py:ro --device-read-iops {disk}:{a.rate} --device-write-iops {disk}:{a.rate} python:3.13-alpine python3 -u /direct.py serve")
+        sh(f"docker run -d --name direct -p 7100:7100 -v direct:/data -v {here}/direct.py:/direct.py:ro --device-read-iops {disk}:{a.rate} --device-write-iops {disk}:{a.rate} --cpus 1.5 --cpuset-cpus 1-{os.cpu_count() - 1} --memory 400m python:3.13-alpine python3 -u /direct.py serve")
         for _ in range(240):
             time.sleep(0.5)
             try:
@@ -152,12 +159,20 @@ def test():
             raise SystemExit(f"it does not run: {sh('docker logs direct 2>&1', check=False)}")
         r = subprocess.run([a.transplant, "move", "direct", "--json", *a.flags], capture_output=True, text=True)
         try:
-            time.sleep(3)
+            time.sleep(1)
+            first, since = ask()["done"], time.monotonic()
+            time.sleep(4)
+            fast = (ask()["done"] - first) / (time.monotonic() - since)
             now = ask("check")
         except (OSError, ValueError) as e:
             now = {"error": repr(e), "said": sh("docker logs direct 2>&1", check=False)[-600:]}
         rehearsed = "--rehearse" in a.flags
         good = r.returncode == 0 and now.get("wrong") == 0 and now.get("under way") == 0 and now["done"] > before["done"] and (now["kernel"] == before["kernel"]) == rehearsed
+        if good:
+            was, limits = before.pop("limits"), now.pop("limits")
+            same = [was[x].split(" ", 1)[-1] == limits[x].split(" ", 1)[-1] for x in ("io.max", "cpu.max", "memory.max")]
+            good = all(same) and 0 < fast < 2.6 * a.rate  # as many reads and as many writes, and the clock is not exact
+            now["limits"] = f"{was} before, {limits} now, and {fast:.0f} requests a second"
         failed += not good
         m = json.loads(r.stdout) if r.returncode == 0 else {}
         print(f"{'ok   ' if good else 'FAIL '} move {n + 1}: {before['under way']} requests under way before it, the oldest for {before['the oldest since']} s; stood still for {m.get('held_ms', 0):.0f} ms, stops before of "

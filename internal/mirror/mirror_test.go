@@ -502,3 +502,86 @@ func TestNote(t *testing.T) {
 		}
 	}
 }
+
+// A write changes the time of a file when it begins, and its content when the disk gets to it. Here that takes more than a second. A
+// second store through a mapping stands for the late one, because it changes no time either.
+func TestAWriteThatLandsLate(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	path := filepath.Join(src, "f")
+	must(t, os.WriteFile(path, make([]byte, 3*block), 0o600))
+	must(t, os.WriteFile(filepath.Join(src, "g"), make([]byte, 3*block), 0o600))
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	must(t, err)
+	defer f.Close()
+	mem, err := unix.Mmap(int(f.Fd()), 0, 3*block, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
+	must(t, err)
+	defer unix.Munmap(mem)
+	mem[block] = 1
+	time.Sleep(1500 * time.Millisecond)
+	s := from(t, src)
+	send(t, s, dst, nil)
+	mem[block+1] = 2
+	s.Still = true
+	send(t, s, dst, nil)
+	same(t, src, dst)
+
+	// Once it is known that all writes until now have landed, only what has changed since is compared again. If the kernel has written
+	// the page to the disk in between, the second store did change the time, and that has to be a moment ago as well.
+	time.Sleep(2 * aTick)
+	s.Landed = time.Now()
+	if sent := send(t, s, dst, nil); sent.Read != 6*block {
+		t.Errorf("read %d bytes", sent.Read)
+	}
+	if sent := send(t, s, dst, nil); sent.Read != 0 {
+		t.Errorf("read %d bytes of files that have not changed since", sent.Read)
+	}
+	must(t, os.WriteFile(path, []byte("new"), 0o600))
+	send(t, s, dst, nil)
+	if sent := send(t, s, dst, nil); sent.Read != 3 {
+		t.Errorf("read %d bytes, and the last write may not have landed", sent.Read)
+	}
+	same(t, src, dst)
+}
+
+// Directories come and go while they are read, as those do in which a compiler works. That is no reason to give up.
+func TestDirectoriesThatVanish(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	stop, ended := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(ended)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+				d := filepath.Join(src, fmt.Sprint(i%4))
+				os.MkdirAll(filepath.Join(d, "a", "b"), 0o755)
+				os.WriteFile(filepath.Join(d, "a", "b", "c"), []byte("d"), 0o644)
+				os.RemoveAll(filepath.Join(src, fmt.Sprint((i+2)%4)))
+			}
+		}
+	}()
+	s := from(t, src)
+	for end := time.Now().Add(3 * time.Second); time.Now().Before(end); {
+		send(t, s, dst, nil)
+	}
+	close(stop)
+	<-ended
+	s.Still = true
+	send(t, s, dst, nil)
+	same(t, src, dst)
+}
+
+// More names of attributes than fit into 4096 bytes. Not every file system can hold that many.
+func TestManyAttributes(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	path, n := filepath.Join(src, "f"), 0
+	must(t, os.WriteFile(path, nil, 0o644))
+	for n < 40 && unix.Setxattr(path, fmt.Sprintf("user.%d.%s", n, strings.Repeat("n", 200)), nil, 0) == nil {
+		n++
+	}
+	send(t, from(t, src), dst, nil)
+	if got := len(xattrs(filepath.Join(dst, "f"))); got != n {
+		t.Errorf("%d attributes there, %d in the copy", n, got)
+	}
+}
