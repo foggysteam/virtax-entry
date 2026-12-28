@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 270" width="560" height="270" role="img" font-family="-apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
+<title>Three forks beside a database that goes on working</title>
+<rect width="560" height="270" rx="16" fill="#0d1117"/>
+<marker id="tip4ac95e" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="4.2" markerHeight="4.2" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#4ac95e"/></marker>
+<path d="M20 135H78" fill="none" stroke="#4ac95e" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#tip4ac95e)"/>
+<path d="M90 86.9v96.2a70 16.9 0 0 0 140 0v-96.2" fill="#4ac95e" fill-opacity="0.2" stroke="#4ac95e" stroke-width="2.5"/><ellipse cx="160" cy="86.9" rx="70" ry="16.9" fill="#4ac95e" fill-opacity="0.2" stroke="#4ac95e" stroke-width="2.5"/>
+<text x="160" y="146" fill="#ecf1f6" font-size="20" font-weight="600" text-anchor="middle">original</text>
+<text x="160" y="174" fill="#4ac95e" font-size="16" font-weight="600" text-anchor="middle">at work</text>
+<marker id="tipbe96ff" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="4.2" markerHeight="4.2" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#be96ff"/></marker>
+<path d="M236 135C290 135 280 52 330 52" fill="none" stroke="#be96ff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#tipbe96ff)"/>
+<rect x="342" y="19" width="198" height="66" rx="10" fill="#1c1a2b" stroke="#be96ff" stroke-width="2"/>
+<text x="358" y="47" fill="#ecf1f6" font-size="18" font-weight="600" text-anchor="start">fork 1</text>
+<text x="358" y="71" fill="#96a0ab" font-size="15" font-weight="500" text-anchor="start">try the update</text>
+<path d="M236 135C290 135 280 135 330 135" fill="none" stroke="#be96ff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#tipbe96ff)"/>
+<rect x="342" y="102" width="198" height="66" rx="10" fill="#1c1a2b" stroke="#be96ff" stroke-width="2"/>
+<text x="358" y="130" fill="#ecf1f6" font-size="18" font-weight="600" text-anchor="start">fork 2</text>
+<text x="358" y="154" fill="#96a0ab" font-size="15" font-weight="500" text-anchor="start">drop the tables</text>
+<path d="M236 135C290 135 280 218 330 218" fill="none" stroke="#be96ff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#tipbe96ff)"/>
+<rect x="342" y="185" width="198" height="66" rx="10" fill="#1c1a2b" stroke="#be96ff" stroke-width="2"/>
+<text x="358" y="213" fill="#ecf1f6" font-size="18" font-weight="600" text-anchor="start">fork 3</text>
+<text x="358" y="237" fill="#96a0ab" font-size="15" font-weight="500" text-anchor="start">ask it anything</text>
+</svg>

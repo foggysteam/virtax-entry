@@ -462,7 +462,7 @@ func (m *move) run(ctx context.Context) error {
 	m.j.Step = "done"
 	say("moved: %s, held still for %.0f ms", processes(back.Processes), m.r.HeldMS)
 	if c.Service != "" {
-		say("docker compose does not know that yet. Before its next down or up, mark %s as moved in the compose file, as the README shows", strings.Split(c.Service, "/")[1])
+		say("docker compose does not know that yet. Before its next down or up, mark %s as moved in the compose file. docs/usage.md shows how", strings.Split(c.Service, "/")[1])
 	}
 	err = m.j.write()
 	die("done", "after")

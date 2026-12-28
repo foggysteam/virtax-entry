@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 270" width="560" height="270" role="img" font-family="-apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
+<title>Clients reach the machine directly, and the old server is off</title>
+<rect width="560" height="270" rx="16" fill="#0d1117"/>
+<rect x="24" y="90" width="120" height="90" rx="14" fill="#262e3a" stroke="#3c444e" stroke-width="2"/>
+<text x="84" y="142" fill="#ecf1f6" font-size="20" font-weight="600" text-anchor="middle">clients</text>
+<marker id="tip4ac95e" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="4.2" markerHeight="4.2" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#4ac95e"/></marker>
+<path d="M84 84V62Q84 40 106 40H415Q437 40 437 62V74" fill="none" stroke="#4ac95e" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#tip4ac95e)"/>
+<rect x="196" y="104" width="140" height="100" rx="14" fill="#0d1117" stroke="#3c444e" stroke-width="2"/>
+<text x="266" y="150" fill="#96a0ab" font-size="19" font-weight="600" text-anchor="middle">old server</text>
+<text x="266" y="176" fill="#96a0ab" font-size="15" font-weight="500" text-anchor="middle">switched off</text>
+<path d="M212 192L320 116" fill="none" stroke="#ff5f57" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" opacity="0.75"/>
+<path d="M352 100.2v103.6a85 18.2 0 0 0 170 0v-103.6" fill="#4ac95e" fill-opacity="0.2" stroke="#4ac95e" stroke-width="2.5"/><ellipse cx="437" cy="100.2" rx="85" ry="18.2" fill="#4ac95e" fill-opacity="0.2" stroke="#4ac95e" stroke-width="2.5"/>
+<text x="437" y="165" fill="#ecf1f6" font-size="21" font-weight="600" text-anchor="middle">Postgres</text>
+<text x="437" y="193" fill="#4ac95e" font-size="17" font-weight="600" text-anchor="middle">at work</text>
+<text x="260" y="70" fill="#4ac95e" font-size="17" font-weight="600" text-anchor="middle">its own address</text>
+</svg>

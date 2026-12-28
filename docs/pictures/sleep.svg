@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 270" width="560" height="270" role="img" font-family="-apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
+<title>A sleeping database whose client is still connected</title>
+<rect width="560" height="270" rx="16" fill="#0d1117"/>
+<rect x="24" y="90" width="130" height="90" rx="14" fill="#262e3a" stroke="#3c444e" stroke-width="2"/>
+<text x="89" y="130" fill="#ecf1f6" font-size="20" font-weight="600" text-anchor="middle">client</text>
+<text x="89" y="157" fill="#4ac95e" font-size="16" font-weight="600" text-anchor="middle">connected</text>
+<path d="M158 135H326" fill="none" stroke="#4ac95e" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="186" y="112" width="104" height="46" rx="9" fill="#ecf1f6" stroke="#ecf1f6" stroke-width="2"/>
+<text x="238" y="142" fill="#0d1117" font-size="18" font-weight="600" text-anchor="middle">question</text>
+<path d="M335 73.2v103.6a85 18.2 0 0 0 170 0v-103.6" fill="#96a0ab" fill-opacity="0.04" stroke="#96a0ab" stroke-width="2.5" stroke-dasharray="7 6"/><ellipse cx="420" cy="73.2" rx="85" ry="18.2" fill="#96a0ab" fill-opacity="0.04" stroke="#96a0ab" stroke-width="2.5" stroke-dasharray="7 6"/>
+<text x="420" y="152" fill="#96a0ab" font-size="24" font-weight="600" text-anchor="middle">asleep</text>
+<text x="420" y="234" fill="#96a0ab" font-size="16" font-weight="600" text-anchor="middle">needs no processor and no memory</text>
+<text x="512" y="62" fill="#96a0ab" font-size="22" font-weight="600" text-anchor="middle">z</text>
+<text x="532" y="42" fill="#96a0ab" font-size="28" font-weight="600" text-anchor="middle">z</text>
+</svg>

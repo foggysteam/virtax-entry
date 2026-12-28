@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 470" width="1200" height="470" role="img" font-family="-apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
+<title>How clients reach a container after its move</title>
+<rect width="1200" height="470" rx="16" fill="#0d1117"/>
+<rect x="270" y="40" width="380" height="390" rx="14" fill="#141921" stroke="#3c444e" stroke-width="2"/>
+<text x="296" y="80" fill="#ecf1f6" font-size="23" font-weight="600" text-anchor="start">Old server: Docker</text>
+<rect x="790" y="40" width="370" height="390" rx="14" fill="#141921" stroke="#3c444e" stroke-width="2"/>
+<text x="816" y="80" fill="#ecf1f6" font-size="23" font-weight="600" text-anchor="start">virtax</text>
+<rect x="40" y="190" width="150" height="110" rx="14" fill="#262e3a" stroke="#3c444e" stroke-width="2"/>
+<text x="115" y="240" fill="#ecf1f6" font-size="23" font-weight="600" text-anchor="middle">clients</text>
+<text x="115" y="270" fill="#4ac95e" font-size="16" font-weight="600" text-anchor="middle">stay connected</text>
+<marker id="tip4ac95e" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="4.2" markerHeight="4.2" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#4ac95e"/></marker>
+<path d="M190 245H318" fill="none" stroke="#4ac95e" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#tip4ac95e)"/>
+<rect x="326" y="170" width="26" height="150" rx="8" fill="#17331f" stroke="#4ac95e" stroke-width="3"/>
+<text x="288" y="352" fill="#4ac95e" font-size="18" font-weight="600" text-anchor="start">the switch</text>
+<text x="288" y="374" fill="#96a0ab" font-size="15" font-weight="600" text-anchor="start">says who</text>
+<text x="288" y="393" fill="#96a0ab" font-size="15" font-weight="600" text-anchor="start">may answer</text>
+<path d="M356 285C440 285 420 392 500 392H700C770 392 740 255 838 255" fill="none" stroke="#4ac95e" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#tip4ac95e)"/>
+<path d="M356 215H430" fill="none" stroke="#3c444e" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="2 9"/>
+<path d="M440 161.9v96.2a85 16.9 0 0 0 170 0v-96.2" fill="#96a0ab" fill-opacity="0.04" stroke="#96a0ab" stroke-width="2.5" stroke-dasharray="7 6"/><ellipse cx="525" cy="161.9" rx="85" ry="16.9" fill="#96a0ab" fill-opacity="0.04" stroke="#96a0ab" stroke-width="2.5" stroke-dasharray="7 6"/>
+<text x="525" y="222" fill="#96a0ab" font-size="20" font-weight="600" text-anchor="middle">original</text>
+<text x="525" y="249" fill="#96a0ab" font-size="16" font-weight="600" text-anchor="middle">silent</text>
+<text x="720" y="424" fill="#4ac95e" font-size="18" font-weight="600" text-anchor="middle">tunnel</text>
+<rect x="850" y="110" width="270" height="235" rx="14" fill="#101f16" stroke="#4ac95e" stroke-width="2"/>
+<text x="870" y="143" fill="#4ac95e" font-size="18" font-weight="600" text-anchor="start">machine</text>
+<path d="M885 176.9v96.2a100 16.9 0 0 0 200 0v-96.2" fill="#4ac95e" fill-opacity="0.2" stroke="#4ac95e" stroke-width="2.5"/><ellipse cx="985" cy="176.9" rx="100" ry="16.9" fill="#4ac95e" fill-opacity="0.2" stroke="#4ac95e" stroke-width="2.5"/>
+<text x="985" y="236" fill="#ecf1f6" font-size="20" font-weight="600" text-anchor="middle">copy</text>
+<text x="985" y="264" fill="#4ac95e" font-size="16" font-weight="600" text-anchor="middle">answers</text>
+<text x="985" y="322" fill="#96a0ab" font-size="14" font-weight="600" text-anchor="middle">same processes, memory, connections</text>
+<text x="975" y="392" fill="#ecf1f6" font-size="18" font-weight="600" text-anchor="middle">with a kernel of its own</text>
+<marker id="tip58a6ff" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="4.2" markerHeight="4.2" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#58a6ff"/></marker>
+<path d="M115 184V48Q115 18 145 18H1000Q1030 18 1030 48V102" fill="none" stroke="#58a6ff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="9 8" marker-end="url(#tip58a6ff)"/>
+<rect x="560" y="5" width="280" height="27" rx="6" fill="#0d1117" stroke="#0d1117" stroke-width="1"/>
+<text x="700" y="25" fill="#58a6ff" font-size="17" font-weight="600" text-anchor="middle">later: an address of its own</text>
+</svg>
