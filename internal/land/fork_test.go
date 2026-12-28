@@ -71,7 +71,8 @@ func TestFirstClientOfAFork(t *testing.T) {
 }
 
 // Clients come while the container is getting a network of its own, because this is a fork, or because it leaves the old host. Each of
-// them has to wait for it, and none may be turned away. This changes settings of the kernel, so it runs in a network of its own.
+// them has to wait for it, and none may be turned away, also when one of the commands that make it fails. This changes settings of the
+// kernel, so it runs in a network of its own.
 func TestClientsWhileTheNetworkIsMade(t *testing.T) {
 	if os.Getuid() != 0 {
 		t.Skip("needs root")
@@ -109,10 +110,14 @@ func TestClientsWhileTheNetworkIsMade(t *testing.T) {
 	go everyone(program, func(c net.Conn) { go io.Copy(c, c) })
 	port := program.Addr().(*net.TCPAddr).Port
 
+	spoil := spoiler(t, "ip", "nft")
 	a := &agent{ports: map[int]net.Listener{}}
 	defer a.shutPorts()
 	for round := range 80 {
 		when, leaves := time.Duration(round/2)*time.Millisecond/2, round%2 == 1
+		if round%8 > 5 {
+			spoil(1 + round/8%3)
+		}
 		a.mu.Lock()
 		machine := before
 		if leaves {
@@ -142,6 +147,28 @@ func TestClientsWhileTheNetworkIsMade(t *testing.T) {
 		<-over
 		if !leaves && (!a.state.Fork || *a.self.Load() != own) {
 			t.Fatal("it does not know that it is a fork")
+		}
+	}
+}
+
+// spoiler puts something in front of these programs that lets one of the next calls with "-" for input fail, the first, second or third.
+func spoiler(t *testing.T, programs ...string) func(which int) {
+	dir := t.TempDir()
+	for _, name := range programs {
+		real, err := exec.LookPath(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		script := fmt.Sprintf("#!/bin/sh\nfor last; do :; done\nn=$(cat %[1]s/n 2>/dev/null || echo 0)\n"+
+			"if [ \"$last\" = - ] && [ $n -gt 0 ]; then echo $((n - 1)) > %[1]s/n; [ $n != 1 ] || { echo made to fail >&2; exit 1; }; fi\nexec %[2]s \"$@\"\n", dir, real)
+		if err := os.WriteFile(dir+"/"+name, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	return func(which int) {
+		if err := os.WriteFile(dir+"/n", []byte(strconv.Itoa(which)), 0o644); err != nil {
+			t.Fatal(err)
 		}
 	}
 }

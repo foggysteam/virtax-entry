@@ -133,9 +133,20 @@ func (a *agent) nowFork(own string) error {
 	return a.save()
 }
 
-func (a *agent) forkNetwork(ctx context.Context) error {
+// forkNetwork begins again if one of its commands fails, as may happen in a machine that has just woken up on a busy host.
+func (a *agent) forkNetwork(ctx context.Context) (err error) {
 	a.anew.Lock()
 	defer a.anew.Unlock()
+	for range 5 {
+		if err = a.ownNetwork(ctx); err == nil || ctx.Err() != nil {
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	return err
+}
+
+func (a *agent) ownNetwork(ctx context.Context) error {
 	s := a.state
 	for i, n := range s.Nets {
 		run.Out(ctx, "ip", "link", "del", fmt.Sprintf("fk%d", i)) // left from before the container started again
