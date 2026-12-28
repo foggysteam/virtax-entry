@@ -222,7 +222,8 @@ if a.part == "second":
             time.sleep(0.2)
             if sh("docker inspect -f '{{.State.Running}}' shop-db-1") == "false":
                 break
-        check(sh("docker inspect -f '{{.State.Running}}' shop-db-1") == "false", "the old copy is stopped after: " + how.split(" -f ")[0])
+        ran = float(sh("date +%s.%N -d $(docker inspect -f '{{.State.FinishedAt}}' shop-db-1)")) - float(sh("date +%s.%N -d $(docker inspect -f '{{.State.StartedAt}}' shop-db-1)"))
+        check(sh("docker inspect -f '{{.State.Running}}' shop-db-1") == "false" and 0 < ran < 3, f"the old copy is stopped after it ran for {ran:.2f} s: " + how.split(" -f ")[0])
         buys(3, "and after that", broken=4)
     now = web()
     kept |= {"orders": now["orders"], "last": now["last"]}
