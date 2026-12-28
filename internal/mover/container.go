@@ -51,6 +51,7 @@ type container struct {
 	Restart  restartPolicy
 	Stop     int                 // the signal that ends it
 	Names    map[string][]string // who it finds by name through Docker, if it does
+	Unsure   bool                // its neighbours may have other hardware addresses than those that it has in mind
 	OneTime  bool                // docker run --rm
 	Memory   int64               // what its processes hold, without the files the kernel keeps for them
 	Shared   int64               // the part of it that they share

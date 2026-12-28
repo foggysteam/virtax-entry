@@ -200,6 +200,28 @@ func TestOnTheOtherNetwork(t *testing.T) {
 	}
 }
 
+// Its network was made again, so its neighbours have other hardware addresses, even if they have the same names and addresses as before. Its
+// machine is told once.
+func TestNeighboursUnderTheSameAddresses(t *testing.T) {
+	j, _, a := hasMoved(t, "virtax-try")
+	newDocker(t, false)
+	c, err := &j.Container, error(nil)
+	if c.Names, err = c.neighbours(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.write(); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := Recover(t.Context(), c.dir(), t.Logf); err != nil {
+			t.Error(err)
+		}
+	}
+	if n := strings.Count(a.heard(), "names "); n != 1 {
+		t.Errorf("the machine is told of it %d times", n)
+	}
+}
+
 // without lets Docker know nothing of some things any more.
 func without(t *testing.T, paths ...string) {
 	real := docker.Transport

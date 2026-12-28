@@ -293,7 +293,7 @@ func (a *agent) do(conn *net.TCPConn, q wire.Request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return nil, a.rename(args)
+		return nil, a.rename(ctx, args)
 	case "idle", "connections", "settle", "clients", "open", "close", "only", "shut", "leave":
 		a.mu.Lock()
 		defer a.mu.Unlock()

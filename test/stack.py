@@ -223,10 +223,11 @@ for time_ in range(1, 4):
         new = {n: (json.loads(sh(f"docker inspect pair-{n}-1", check=False) or "[]") or [{}])[0].get("NetworkSettings", {}).get("Networks") for n in "ab"}
         got = told()
     runs = [sh(f"docker inspect -f '{{{{.State.Running}}}}' pair-{n}-1", check=False) for n in "ab"]
-    good = r.returncode == 0 and got == right and not any(new.values()) and runs == ["true"] * 2
+    took = time.monotonic() - began
+    good = r.returncode == 0 and got == right and not any(new.values()) and runs == ["true"] * 2 and took < 10
     watch.terminate()
     said = watch.communicate()[1]
-    check(good, f"docker compose down and up, time {time_}: both new ones run and nobody reaches them, and those that moved are found {time.monotonic() - began:.1f} s later: {got} {'' if good else (new, runs, r.stderr[-300:], said)}")
+    check(good, f"docker compose down and up, time {time_}: both new ones run and nobody reaches them, and those that moved are found {took:.1f} s later: {got} {'' if good else (new, runs, r.stderr[-300:], said)}")
 
 # The network is gone, and one of the two leaves for good.
 r = subprocess.run([a.transplant, "open", "pair-a-1", "--from", "everybody"], capture_output=True, text=True)

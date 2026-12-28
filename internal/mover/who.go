@@ -62,4 +62,22 @@ func (l link) answer(q []byte) []byte {
 	return append(append(append(a, mac...), own...), who...)
 }
 
+// questions are those that the bridge would ask for this link's address, one from each of its own addresses.
+func (l link) questions() (all [][]byte) {
+	bridge, err := net.InterfaceByName(l.Bridge)
+	if err != nil {
+		return nil
+	}
+	own, _ := bridge.Addrs()
+	for _, a := range own {
+		if from, ok := a.(*net.IPNet); ok && from.IP.To4() != nil && len(bridge.HardwareAddr) == 6 && net.ParseIP(l.ip()).To4() != nil {
+			q := binary.BigEndian.AppendUint64(nil, 0x0001_0800_0604_0001)
+			q = append(append(q, bridge.HardwareAddr...), from.IP.To4()...)
+			q = append(append(q, make([]byte, 6)...), net.ParseIP(l.ip()).To4()...)
+			all = append(all, append(q, make([]byte, 46-len(q))...))
+		}
+	}
+	return all
+}
+
 func ntohs(n uint16) uint16 { return n>>8 | n<<8 }

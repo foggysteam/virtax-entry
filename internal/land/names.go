@@ -1,6 +1,7 @@
 package land
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -9,6 +10,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"transplant/internal/run"
 )
 
 // On a network that a user made, Docker itself answers a container's questions about names, at this address within the
@@ -80,7 +83,8 @@ func (a *agent) answerNames() error {
 	})
 }
 
-func (a *agent) rename(names map[string][]string) error {
+// rename is told who the container's neighbours are now. One of them may be another container at the same address.
+func (a *agent) rename(ctx context.Context, names map[string][]string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.state == nil || a.state.Names == nil {
@@ -88,6 +92,7 @@ func (a *agent) rename(names map[string][]string) error {
 	}
 	a.state.Names = names
 	a.known.Store(&names)
+	run.Out(ctx, "ip", "-n", netns, "neigh", "flush", "all") // or it goes on looking for them where they were, for up to a minute
 	return a.save()
 }
 

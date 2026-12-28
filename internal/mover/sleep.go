@@ -113,6 +113,7 @@ func (j *journal) wake(ctx context.Context) error {
 	}
 	die("speak", "after")
 	j.Asleep = nil
+	j.Container.Unsure = true // it did not hear who came meanwhile
 	return j.write()
 }
 

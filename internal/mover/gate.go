@@ -657,6 +657,10 @@ func (c *container) lead(ctx context.Context) error {
 // knock sends a packet through the tunnels. virtax lets a machine only answer, so without it a container that speaks first after the
 // move, such as a client of somebody else, would not be heard. And a firewall on the way may let in only what answers something that
 // went out in the last minutes. So the watcher repeats it. Its type is one that every kernel ignores.
+//
+// Then the bridge asks for the container's hardware address. It has no need to, but the container learns the bridge's from the question.
+// docker compose down and up, and a restart of this host, give the bridge another one, and the container, which was not there, would go
+// on sending its answers to the old one for up to a minute.
 func (c *container) knock() error {
 	const experimental = 0x88B5
 	fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
@@ -673,10 +677,14 @@ func (c *container) knock() error {
 		if err != nil {
 			return err
 		}
-		to := unix.SockaddrLinklayer{Protocol: experimental>>8 | experimental&0xff<<8, Ifindex: tunnel.Index, Halen: 6}
+		to := unix.SockaddrLinklayer{Protocol: ntohs(experimental), Ifindex: tunnel.Index, Halen: 6}
 		copy(to.Addr[:], mac)
 		if err := unix.Sendto(fd, make([]byte, 46), 0, &to); err != nil {
 			return fmt.Errorf("first packet through %s: %w", l.Tunnel, err)
+		}
+		to.Protocol = ntohs(unix.ETH_P_ARP)
+		for _, q := range l.questions() {
+			unix.Sendto(fd, q, 0, &to) // the next one comes in a few seconds
 		}
 	}
 	return nil

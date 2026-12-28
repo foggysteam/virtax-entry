@@ -187,17 +187,24 @@ func TestKnocksAgain(t *testing.T) {
 	}
 	time.Sleep(50 * time.Millisecond)
 	const inside = 14 + 20 + 8 + 8 + 12 // where the tunnel's packet says what it brings. The device sends others of its own
-	knocks := 0
+	knocks, asks := 0, 0
+	bridge, _ := net.InterfaceByName("br-tried")
+	question := append(append([]byte{0, 1, 8, 0, 6, 4, 0, 1}, bridge.HardwareAddr...), 198, 19, 0, 1, 0, 0, 0, 0, 0, 0, 198, 19, 0, 2)
 	for buf := make([]byte, 2000); ; {
 		n, _, err := unix.Recvfrom(fd, buf, 0)
 		if err != nil {
 			break
 		} else if n > inside+2 && buf[inside] == 0x88 && buf[inside+1] == 0xb5 {
 			knocks++
+		} else if n > inside+2 && buf[inside] == 8 && buf[inside+1] == 6 && bytes.HasPrefix(buf[inside+2:n], question) {
+			asks++
 		}
 	}
 	if knocks == 0 {
 		t.Error("virtax has a way to the machine now, and nobody knocks")
+	}
+	if asks == 0 {
+		t.Error("the container does not learn the hardware address of the bridge")
 	}
 }
 

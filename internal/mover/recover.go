@@ -276,7 +276,7 @@ func (j *journal) tend(ctx context.Context, say func(string, ...any)) error {
 	} else if gate == moved {
 		c.knock()
 	}
-	if renamed { // only now, because the disk may be full, and the names can be found again
+	if c.Unsure = c.Unsure || again; renamed || again { // only now, because the disk may be full, and the names can be found again
 		if err := j.write(); err != nil {
 			say("%s: %v", c.Name, err)
 		}
@@ -303,7 +303,8 @@ func (j *journal) tend(ctx context.Context, say func(string, ...any)) error {
 	return errors.Join(j.letIn(ctx), j.rename(ctx, say))
 }
 
-// rename tells the container's machine when its neighbours have other addresses or names than before, or there are others.
+// rename tells the container's machine when its neighbours have other addresses or names than before, or there are others. The machine
+// then forgets their hardware addresses, and has to ask for them.
 func (j *journal) rename(ctx context.Context, say func(string, ...any)) error {
 	if j.Container.Names == nil {
 		return nil
@@ -312,14 +313,17 @@ func (j *journal) rename(ctx context.Context, say func(string, ...any)) error {
 	if err != nil {
 		return fmt.Errorf("its neighbours: %w", err)
 	}
-	if maps.EqualFunc(now, j.Container.Names, slices.Equal) {
+	same := maps.EqualFunc(now, j.Container.Names, slices.Equal)
+	if same && !j.Container.Unsure {
 		return nil
 	}
 	if err := j.Machine.client().Call(ctx, "names", now, nil); err != nil {
 		return err
 	}
-	say("%s: its neighbours have changed, and it finds them by their names again", j.Container.Name)
-	j.Container.Names = now
+	if !same {
+		say("%s: its neighbours have changed, and it finds them by their names again", j.Container.Name)
+	}
+	j.Container.Names, j.Container.Unsure = now, false
 	return j.write()
 }
 
