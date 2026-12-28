@@ -127,12 +127,13 @@ def serve():
                 finish()
             for at in range(FRAMES):
                 look(at, "read some time ago")
-            for block, (fd, offset) in enumerate(blocks):
-                if block not in busy:
-                    os.preadv(fd, [memoryview(arena)[FRAMES * PAGE:(FRAMES + 1) * PAGE]], offset)
-                    if page(FRAMES) != content(block, version[block]):
-                        wrong.append(f"block {block} on the disk holds {struct.unpack('<II', page(FRAMES)[:8])} and not {(block, version[block])}")
-            checked.update({"pages": sum(1 for x in holds.values() if x), "blocks": len(blocks) - len(busy)})
+            for first in range(0, 0 if busy else len(blocks), STAGE):  # many at once, because its disk is slow
+                fd, offset = blocks[first]
+                os.preadv(fd, [memoryview(arena)[FRAMES * PAGE:]], offset)
+                for i in range(STAGE):
+                    if page(FRAMES + i) != content(first + i, version[first + i]):
+                        wrong.append(f"block {first + i} on the disk holds {struct.unpack('<II', page(FRAMES + i)[:8])} and not {(first + i, version[first + i])}")
+            checked.update({"pages": sum(1 for x in holds.values() if x), "blocks": 0 if busy else len(blocks)})
             still.set()
         if stop.is_set():
             time.sleep(0.01)
@@ -186,7 +187,7 @@ def test():
         except (OSError, ValueError) as e:
             now = {"error": repr(e), "said": sh("docker logs direct 2>&1", check=False)[-600:]}
         rehearsed = "--rehearse" in a.flags
-        good = r.returncode == 0 and now.get("wrong") == 0 and now.get("under way") == 0 and now["done"] > before["done"] and (now["kernel"] == before["kernel"]) == rehearsed
+        good = r.returncode == 0 and now.get("wrong") == 0 and now.get("under way") == 0 and now.get("blocks") and now["done"] > before["done"] and (now["kernel"] == before["kernel"]) == rehearsed
         if good:
             was, limits = before.pop("limits"), now.pop("limits")
             same = [was[x].split(" ", 1)[-1] == limits[x].split(" ", 1)[-1] for x in ("io.max", "cpu.max", "memory.max")]
