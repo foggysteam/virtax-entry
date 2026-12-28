@@ -46,7 +46,8 @@ server() { # NAME MEMORY ADDRESS...
     -drive "file=$name.qcow2,if=virtio,cache=unsafe,discard=unmap" -drive "file=$name.seed,if=virtio,format=raw,readonly=on" \
     -netdev tap,id=n,ifname="$name",script=no,downscript=no,vhost=on -device virtio-net-pci,netdev=n,mac=$mac
   for _ in $(seq 120); do ssh -o ConnectTimeout=2 -o StrictHostKeyChecking=accept-new "ubuntu@$1" true 2>/dev/null && break; sleep 1; done
-  ssh "ubuntu@$1" 'cloud-init status --wait >/dev/null; sudo sh -c "apt-get update -qq; DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends dkms linux-headers-$(uname -r) nftables '"$([ "$name" != old ] || echo docker.io jq)"' >/dev/null 2>&1"; echo "$(hostname): kernel $(uname -r), $(nproc) processors, $(free -m | sed -n 2p | tr -s " " | cut -d" " -f2) MiB"'
+  ssh "ubuntu@$1" 'cloud-init status --wait >/dev/null; sudo systemctl mask -q --now apt-daily.timer apt-daily-upgrade.timer # updates restart services
+    sudo sh -c "apt-get update -qq; DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends dkms linux-headers-$(uname -r) nftables '"$([ "$name" != old ] || echo docker.io jq)"' >/dev/null 2>&1"; echo "$(hostname): kernel $(uname -r), $(nproc) processors, $(free -m | sed -n 2p | tr -s " " | cut -d" " -f2) MiB"'
 }
 worker() { # NAME ADDRESS
   printf '[[worker]]\nname = "%s"\nssh = "ubuntu@%s"\nat = "%s"\n[worker.storage.target]\nhost_nqn = "nqn.2014-08.dev.transplant:%s"\nhost_id = "%s"\n' $1 $2 $2 $1 "$(cat /proc/sys/kernel/random/uuid)"
