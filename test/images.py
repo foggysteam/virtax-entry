@@ -39,6 +39,9 @@ IMAGES = {
     "consul": ("hashicorp/consul:latest", 8500, "/v1/status/leader", "", "agent -dev -client 0.0.0.0"),
     "etcd": ("quay.io/coreos/etcd:v3.6.7", 2379, "/health", "", "etcd --listen-client-urls http://0.0.0.0:2379 --advertise-client-urls http://127.0.0.1:2379"),
     "cockroach": ("cockroachdb/cockroach:latest", 8080, "/health", "", "start-single-node --insecure"),
+    # These two wait for their connections and for their disks through one and the same thing (Linux native AIO).
+    "scylla": ("scylladb/scylla:latest", 9042, (b"\x04\0\0\0\x05\0\0\0\0", b"\x84\0"), "", "--smp 1 --memory 750M --overprovisioned 1 --developer-mode 1"),
+    "redpanda": ("redpandadata/redpanda:latest", 9644, "/v1/status/ready", "", "redpanda start --mode dev-container --smp 1 --memory 750M"),
     "envoy": ("envoyproxy/envoy:v1.36-latest", 10000, "/nothing"),
     "couchdb": ("couchdb:3", 5984, "/_up", "-e COUCHDB_USER=admin -e COUCHDB_PASSWORD=admin"),
     "neo4j": ("neo4j:community", 7474, "/"),
