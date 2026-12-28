@@ -134,6 +134,8 @@ func (a *agent) nowFork(own string) error {
 }
 
 func (a *agent) forkNetwork(ctx context.Context) error {
+	a.anew.Lock()
+	defer a.anew.Unlock()
 	s := a.state
 	for i, n := range s.Nets {
 		run.Out(ctx, "ip", "link", "del", fmt.Sprintf("fk%d", i)) // left from before the container started again

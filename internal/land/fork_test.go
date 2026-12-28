@@ -70,9 +70,9 @@ func TestFirstClientOfAFork(t *testing.T) {
 	}
 }
 
-// Clients come while a fork is getting a network of its own. Each of them has to wait for it, and none may be turned away. This
-// changes settings of the kernel, so it runs in a network of its own.
-func TestClientsWhileItBecomesAFork(t *testing.T) {
+// Clients come while the container is getting a network of its own, because this is a fork, or because it leaves the old host. Each of
+// them has to wait for it, and none may be turned away. This changes settings of the kernel, so it runs in a network of its own.
+func TestClientsWhileTheNetworkIsMade(t *testing.T) {
 	if os.Getuid() != 0 {
 		t.Skip("needs root")
 	}
@@ -111,10 +111,14 @@ func TestClientsWhileItBecomesAFork(t *testing.T) {
 
 	a := &agent{ports: map[int]net.Listener{}}
 	defer a.shutPorts()
-	turnedAway := 0
-	for round := range 40 {
+	for round := range 80 {
+		when, leaves := time.Duration(round/2)*time.Millisecond/2, round%2 == 1
 		a.mu.Lock()
-		a.state = &state{Released: true, Prepare: wire.Prepare{Machine: before, Ports: []int{port},
+		machine := before
+		if leaves {
+			machine = own
+		}
+		a.state = &state{Released: true, Prepare: wire.Prepare{Machine: machine, Ports: []int{port},
 			Nets: []wire.Net{{Name: "eth0", MAC: "02:00:00:00:00:02", Address: "10.94.0.2/24", Gateway: "10.94.0.1", GatewayMAC: "02:00:00:00:00:01", MTU: 1400}}}}
 		if err := a.openPorts(); err != nil {
 			t.Fatal(err)
@@ -125,20 +129,20 @@ func TestClientsWhileItBecomesAFork(t *testing.T) {
 			defer close(over)
 			a.mu.Lock()
 			defer a.mu.Unlock()
-			a.lookAround()
+			if !leaves {
+				a.lookAround()
+			} else if err := a.forkNetwork(t.Context()); err != nil {
+				t.Error(err)
+			}
 		}()
-		time.Sleep(time.Duration(round) * time.Millisecond / 2)
+		time.Sleep(when)
 		if err := asked(net.JoinHostPort(own, strconv.Itoa(port))); err != nil {
-			turnedAway++
-			t.Logf("%v after it began: %v", time.Duration(round)*time.Millisecond/2, err)
+			t.Errorf("%v after it began, leaves %v: %v", when, leaves, err)
 		}
 		<-over
-		if !a.state.Fork || *a.self.Load() != own {
+		if !leaves && (!a.state.Fork || *a.self.Load() != own) {
 			t.Fatal("it does not know that it is a fork")
 		}
-	}
-	if turnedAway > 0 {
-		t.Errorf("%d of 40 clients were turned away", turnedAway)
 	}
 }
 

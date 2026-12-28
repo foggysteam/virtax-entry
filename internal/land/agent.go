@@ -47,6 +47,7 @@ type agent struct {
 	ports  map[int]net.Listener
 	direct direct
 	self   atomic.Pointer[string] // the address that it takes for its own
+	anew   sync.RWMutex           // held while the container's network is made anew. Whoever comes straight here waits for that
 	names  []io.Closer
 	known  atomic.Pointer[map[string][]string] // the containers that it finds by name, and where
 	left   *state                              // of a copy whose machine ended before it was released

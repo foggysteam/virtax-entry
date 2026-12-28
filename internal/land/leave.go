@@ -224,7 +224,9 @@ func (a *agent) listen(host string, port int, ip string) error {
 		go func() {
 			defer a.direct.exit(c)
 			dialling <- struct{}{}
+			a.anew.RLock()
 			to, err := dialInside(fmt.Sprintf("%s:%d", ip, port))
+			a.anew.RUnlock()
 			<-dialling
 			if err != nil {
 				c.Close()
