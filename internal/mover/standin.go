@@ -354,7 +354,7 @@ func (c *container) shutOut(ctx context.Context, i *inspected, why string, say f
 			off = append(off, err)
 		}
 	}
-	if len(off) == 0 {
+	if len(off) == 0 && len(i.NetworkSettings.Networks) > 0 {
 		triedBefore.Delete(c.ID) // its address and its ports are free now
 	}
 	if len(off) == 0 && service(i.Config.Labels) != "" && i.fresh(time.Now()) && Watched() {
