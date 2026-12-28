@@ -249,7 +249,7 @@ func Leave(ctx context.Context, name string, sure bool, quietFor time.Duration, 
 		return err
 	}
 	die("leave", "before")
-	if err := c.hush(ctx); err != nil {
+	if err := c.hush(ctx); err != nil && !c.noWay(ctx) {
 		return errors.Join(err, j.stay(ctx))
 	}
 	// Once more, now that nobody can come any more. Whoever is still there gets to know that it is over.

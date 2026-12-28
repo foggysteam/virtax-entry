@@ -105,7 +105,7 @@ func (c *container) standIn(ctx context.Context, say func(string, ...any)) error
 	return closed
 }
 
-// taken fails if somebody has one of these ports of this host.
+// taken fails if somebody has one of these ports of this host, or it is at an address that this host does not have now.
 func taken(ports map[string][]binding) error {
 	for port, at := range ports {
 		for _, b := range at {
@@ -116,7 +116,7 @@ func taken(ports map[string][]binding) error {
 			} else if strings.HasSuffix(port, "/tcp") {
 				has, err = net.Listen("tcp", where)
 			}
-			if errors.Is(err, syscall.EADDRINUSE) {
+			if errors.Is(err, syscall.EADDRINUSE) || errors.Is(err, syscall.EADDRNOTAVAIL) {
 				return err
 			}
 			if err == nil && has != nil {
@@ -163,8 +163,8 @@ func (c *container) takeAddress(ctx context.Context, l link, say func(string, ..
 		if err != nil {
 			return again, err
 		}
-		if c.replacedBy(i.ID, []string{i.Name}, i.Config.Labels, i.Mounts) { // it has just come, and does not come back
-			return again, c.shutOut(ctx, i, "somebody made another container in its place, "+strings.TrimPrefix(i.Name, "/"), say)
+		if of := c.whosePlace(ctx, i); of != nil { // it has just come, and does not come back
+			return again, of.shutOut(ctx, i, "somebody made another container in its place, "+strings.TrimPrefix(i.Name, "/"), say)
 		}
 		end, name := i.on(l.Network), strings.TrimPrefix(i.Name, "/")
 		if end.IPAMConfig != nil && end.IPAMConfig.IPv4Address != "" {
@@ -178,11 +178,15 @@ func (c *container) takeAddress(ctx context.Context, l link, say func(string, ..
 		}
 		die("neighbour", "before")
 		if err := engine(ctx, "POST", "/networks/"+l.Network+"/disconnect", map[string]any{"Container": id}, nil); err != nil {
+			if !errors.Is(err, errRefused) && !errors.Is(err, errNotThere) {
+				off.By = 0 // Docker may do it all the same. So the note stays, and the watcher goes by that
+				return again, errors.Join(err, off.write())
+			}
 			return again, errors.Join(err, os.Remove(off.note()))
 		}
 		die("neighbour", "after")
 		return func() {
-			if err := off.end(context.WithoutCancel(ctx)); err != nil {
+			if _, err := off.end(context.WithoutCancel(ctx), true); err != nil {
 				off.By = 0 // so that the watcher tries again
 				off.write()
 				say("%s is off its network. Run: docker network connect %s %s. %v", name, l.Network, name, err)
@@ -217,16 +221,19 @@ func (o *offline) write() error {
 	return writeSafely(o.note(), raw)
 }
 
-// end connects it again. It may be repeated.
-func (o *offline) end(ctx context.Context) error {
+// end connects it again. It may be repeated. Unless it is sure that Docker has taken it off by now, one that is still connected may be
+// taken off yet, so the note stays.
+func (o *offline) end(ctx context.Context, sure bool) (back bool, err error) {
 	i, err := inspect(ctx, o.Container)
-	if err == nil && i.on(o.Network).NetworkID == "" {
-		err = engine(ctx, "POST", "/networks/"+o.Network+"/connect", map[string]any{"Container": o.Container, "EndpointConfig": o.Settings}, nil)
+	if err == nil && i.on(o.Network).NetworkID != "" && !sure {
+		return false, nil
+	} else if err == nil && i.on(o.Network).NetworkID == "" {
+		back, err = true, engine(ctx, "POST", "/networks/"+o.Network+"/connect", map[string]any{"Container": o.Container, "EndpointConfig": o.Settings}, nil)
 	}
 	if err != nil && !errors.Is(err, errNotThere) {
-		return err
+		return false, err
 	}
-	return os.Remove(o.note())
+	return back && err == nil, os.Remove(o.note())
 }
 
 // online connects those again that somebody left off their network who was killed in between.
@@ -238,8 +245,12 @@ func online(ctx context.Context, say func(string, ...any)) error {
 		if raw, err := os.ReadFile(note); err != nil || json.Unmarshal(raw, &o) != nil || len(o.Container) < 12 || o.Since == started(o.By) {
 			continue
 		}
-		err := o.end(ctx)
-		if err == nil {
+		written, err := os.Stat(note)
+		if err != nil {
+			continue
+		}
+		back, err := o.end(ctx, time.Since(written.ModTime()) > 5*time.Minute)
+		if back {
 			say("%s is on its network %s again", o.Name, o.Network)
 		}
 		errs = append(errs, err)
@@ -331,6 +342,8 @@ func makeImage(ctx context.Context) (string, error) {
 	if err := t.Close(); err != nil {
 		return "", err
 	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
 	q, err := http.NewRequestWithContext(ctx, "POST", "http://docker/images/create?fromSrc=-&repo="+standInImage+"&tag="+tag+"&changes="+url.QueryEscape(`ENTRYPOINT ["/transplant", "stand-in"]`), &layer)
 	if err != nil {
 		return "", err
@@ -373,10 +386,24 @@ func (c *container) replacedBy(id string, names []string, labels map[string]stri
 	return id != c.ID && (c.Service != "" && service(labels) == c.Service || slices.Contains(names, "/"+c.Name) && same)
 }
 
-// service is what docker compose knows a container by, if it made it.
+// whosePlace says for which of all containers that have moved somebody made this one. Two of one stack may have moved.
+func (c *container) whosePlace(ctx context.Context, i *inspected) *container {
+	in := func(c *container) bool { return c.replacedBy(i.ID, []string{i.Name}, i.Config.Labels, i.Mounts) }
+	if in(c) {
+		return c
+	}
+	for _, dir := range Journals() {
+		if j, err := readJournal(dir); err == nil && j.Step == "done" && j.Leaving != decided && j.Leaving != gone && in(&j.Container) {
+			return &j.Container
+		}
+	}
+	return nil
+}
+
+// service is what docker compose knows a container by, if it made it to run that service. docker compose run makes others.
 func service(labels map[string]string) string {
 	const compose = "com.docker.compose."
-	if labels[compose+"service"] == "" {
+	if labels[compose+"service"] == "" || strings.EqualFold(labels[compose+"oneoff"], "true") {
 		return ""
 	}
 	return labels[compose+"project"] + "/" + labels[compose+"service"] + "/" + labels[compose+"container-number"]
@@ -415,14 +442,25 @@ func (c *container) shutOut(ctx context.Context, i *inspected, why string, say f
 	var off []error
 	for network := range i.NetworkSettings.Networks {
 		if err := engine(ctx, "POST", "/networks/"+network+"/disconnect", map[string]any{"Container": i.ID, "Force": true}, nil); err != nil && !errors.Is(err, errNotThere) {
-			off = append(off, err)
+			if now, no := inspect(ctx, i.ID); no == nil && now.on(network).NetworkID != "" || no != nil && !errors.Is(no, errNotThere) {
+				off = append(off, err) // or else somebody was quicker
+			}
 		}
 	}
 	if len(off) == 0 && len(i.NetworkSettings.Networks) > 0 {
 		triedBefore.Delete(c.ID) // its address and its ports are free now
 		shutOutAt.Store(c.ID, time.Now())
 	}
-	if until := i.State.StartedAt.Add(2 * time.Minute); len(off) == 0 && service(i.Config.Labels) != "" && time.Now().Before(until) && Watched() {
+	// Not since it was started: one that ends without a network, and that Docker starts again each time, would never be stopped.
+	last, _ := outSince.Load(i.ID)
+	out, _ := last.(seen)
+	now := time.Now()
+	if now.Sub(out.last) > time.Minute { // it had ended meanwhile, or is new
+		out.first = now
+	}
+	out.last = now
+	outSince.Store(i.ID, out)
+	if until := out.first.Add(2 * time.Minute); len(off) == 0 && service(i.Config.Labels) != "" && time.Now().Before(until) && Watched() {
 		runsUntil.Store(until.Add(10 * time.Second).UnixNano())
 		say("%s: %s, with the files from before the move. Nobody reaches that one any more, and it is stopped once docker compose has started the rest", c.Name, why)
 		return nil
@@ -430,6 +468,7 @@ func (c *container) shutOut(ctx context.Context, i *inspected, why string, say f
 	if err := engine(ctx, "POST", "/containers/"+i.ID+"/stop?t=2", nil, nil); err != nil {
 		return errors.Join(fmt.Errorf("%s, and it runs on: %w", why, err), errors.Join(off...))
 	}
+	outSince.Delete(i.ID)
 	say("%s: %s, with the files from before the move. That one is stopped, because %s has moved", c.Name, why, c.Name)
 	return nil
 }
@@ -454,6 +493,8 @@ func (c *container) guardPlace(ctx context.Context, say func(string, ...any)) er
 	return err
 }
 
+type seen struct{ first, last time.Time }
+
 type attempt struct {
 	again time.Time
 	wait  time.Duration
@@ -462,6 +503,7 @@ type attempt struct {
 var (
 	triedBefore sync.Map     // by container, the last attempt, if it failed
 	shutOutAt   sync.Map     // by container, when another one was last found in its place
+	outSince    sync.Map     // by the ID of such another one, when it was found first and last
 	runsUntil   atomic.Int64 // when the last of those is to be stopped, so somebody has to be there then
 	placing     sync.Mutex   // on Docker's own bridge two stand-ins at once would take each other's address
 )

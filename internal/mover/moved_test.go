@@ -180,7 +180,6 @@ func TestComposeWaitsForTheOldCopy(t *testing.T) {
 	j, _, _ := hasMoved(t, "virtax-try")
 	somebodyWatches(t)
 	d := newDocker(t, true)
-	d.began = time.Now().Add(-110 * time.Second)
 	d.labels = map[string]string{"com.docker.compose.project": "tried", "com.docker.compose.service": "db", "com.docker.compose.container-number": "1"}
 	look := func() {
 		t.Helper()
@@ -189,10 +188,22 @@ func TestComposeWaitsForTheOldCopy(t *testing.T) {
 	if look(); !d.off || !d.runs {
 		t.Errorf("it is off its network: %v. It runs: %v", d.off, d.runs)
 	}
-	d.began = time.Now().Add(-121 * time.Second)
+	d.began = time.Now() // it had ended without its network, and Docker has started it again
+	outSince.Store(j.Container.ID, seen{time.Now().Add(-121 * time.Second), time.Now()})
 	if look(); d.runs {
 		t.Error("it runs on")
 	}
+	for _, last := range []seen{{}, {time.Now().Add(-time.Hour), time.Now().Add(-50 * time.Minute)}} { // some time later somebody starts it once more
+		d.runs = true
+		if outSince.Store(j.Container.ID, last); last.first.IsZero() {
+			outSince.Delete(j.Container.ID)
+		}
+		if look(); !d.runs {
+			t.Error("docker compose waits for it, and it was stopped at once")
+		}
+	}
+	outSince.Delete(j.Container.ID)
+	runsUntil.Store(0)
 }
 
 // Somebody works on the container, as transplant back does, perhaps for minutes. Nobody may reach the old copy meanwhile either.

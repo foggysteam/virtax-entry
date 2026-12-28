@@ -149,6 +149,21 @@ fresh, got = answered()
 check(got.get("secret") == first["secret"], f"a new client woke it, and was answered after {1000 * (time.monotonic() - began):.0f} ms")
 transplant("wake ledger")
 
+# Somebody makes a machine of their own from this one, and keeps a copy of its disk, by hand, as virtax's pages show. virtax gives
+# them the labels that transplant finds its own things by.
+def theirs_are_there():
+    return json.loads(sh(f"vx machine get {theirs} --json"))["phase"] == "running" and sh(f"vx disk get {kept} --json", check=False).startswith("{")
+
+
+m = json.loads(sh(f"vx machine get {transplant('status')[0]['MachineID']} --json"))
+network = next(d["network"] for d in m["shape"]["devices"] if d["kind"] == "net")
+by_hand = json.loads(sh(f"vx machine capture {m['id']} --name by-hand --json"))["id"]
+disk = sh(f"vx point wait {by_hand} >&2; vx disk copy $(vx point get {by_hand} --json | jq -r '.disks[] | select(.name == \"boot\") | .disk') --name theirs --json | jq -r .id")
+theirs = json.loads(sh(f"vx disk wait {disk} >&2; vx machine create {disk} --point {by_hand} --name theirs --net eth0={network} --wait --json"))["id"]
+kept = json.loads(sh(f"vx disk copy {next(d['disk'] for d in m['shape']['devices'] if d['name'] == 'boot')} --name theirs-too --json"))["id"]
+labels = [json.loads(sh(f"vx {what} --json"))["labels"] for what in (f"machine get {theirs}", f"disk get {kept}")]
+check(all(any(k.startswith("transplant") for k in l) for l in labels) and theirs_are_there(), f"a machine and a disk made from it by hand, which virtax gave its labels: {labels}")
+
 # Back to a point. One connection is used after it, one is opened after it, and the others say nothing.
 transplant("point ledger evening")
 at_point = fresh.ask(2)["total"]
@@ -184,6 +199,9 @@ check(now["MachineID"] != machine and had == lets(now["MachineID"]) and len(had)
 if "virtax" in sh(f"ip route get {now['Address']}", check=False):
     straight = Asker(f"{now['Address']}:7000").ask()
     check("total" in straight, f"and it lets those in who come straight to the machine: {straight}")
+
+check(theirs_are_there() and now["MachineID"] != theirs, "going back twice has left alone what somebody made of it by hand")
+sh(f"vx machine stop {theirs} --force --wait; vx machine remove {theirs} --disks all; vx disk remove {kept}; vx point remove {by_hand}")
 
 state = transplant("status")
 check(state[0]["Owner"] == "moved" and not state[0].get("CopyError") and not state[0].get("Forks"), f"transplant status: {state[0]}")

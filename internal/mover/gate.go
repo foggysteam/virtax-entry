@@ -406,7 +406,7 @@ func (c *container) hush(ctx context.Context) error {
 	}
 	// That it is quiet is written down with the first change, so that whoever finds it half done undoes it.
 	script, links := fmt.Sprintf("delete chain netdev %[1]s moved\nadd chain netdev %[1]s quiet\n", c.table()), strings.Builder{}
-	for i, l := range c.Links {
+	for i, l := range c.links() {
 		// From here on nobody learns the container's hardware address anew, and then this host forgets it.
 		script += c.unlearned(l.Tunnel, i)
 		links.WriteString(l.forget())
@@ -419,10 +419,20 @@ func (c *container) hush(ctx context.Context) error {
 		return err
 	}
 	script = ""
-	for i, l := range c.Links {
+	for i, l := range c.links() {
 		script += c.drop("new", l.Tunnel, i)
 	}
 	return nft(ctx, script)
+}
+
+// noWay says that nobody can reach the container by way of this host, because none of its networks is there any more, nor its gate:
+// somebody took the stack down, and this host has restarted since.
+func (c *container) noWay(ctx context.Context) bool {
+	for range c.links() {
+		return false
+	}
+	who, err := c.holds(ctx)
+	return err == nil && who == ""
 }
 
 // unlearned keeps this host from learning the copy's hardware address.

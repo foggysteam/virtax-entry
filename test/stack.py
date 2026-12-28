@@ -1,7 +1,8 @@
 # A stack on a network of its own, as docker compose makes one: visitors -> web -> store, each found by name. Only web moves.
 # Then web ends, its machine stops and starts, and its machine loses its power: each time it has to come back by itself.
+# In a second stack, of docker compose, both have moved, and somebody who does not know of it takes the stack down and up.
 #   stack.py [--transplant PATH] -- FLAGS FOR transplant move
-import argparse, http.client, json, os, subprocess, sys, time, urllib.request
+import argparse, http.client, json, os, socket, subprocess, sys, time, urllib.request
 
 from moves import drop, here, sh
 
@@ -169,5 +170,76 @@ r = subprocess.run([a.transplant, "forget", "web", "--yes"], capture_output=True
 check(r.returncode == 0, f"forget {r.stderr}")
 drop(result["machine"])
 sh("docker rm -f web store other; docker network rm shop", check=False)
+
+# Two that have nothing but what is in their memory.
+PAIR = """
+name: pair
+services:
+  a: {image: "redis:8-alpine", command: --save '', ports: ["7101:6379"], healthcheck: &ready {test: redis-cli ping, interval: 1s}}
+  b: {image: "redis:8-alpine", command: --save '', ports: ["7102:6379"], healthcheck: *ready, depends_on: {a: {condition: service_healthy}}}
+"""
+
+
+def compose(words):
+    return subprocess.run(["docker", "compose", "--progress", "quiet", "-f", "-", *words.split()], input=PAIR, capture_output=True, text=True)
+
+
+def say(words, at):
+    try:
+        with socket.create_connection(at, 5) as s:
+            s.sendall(words.encode() + b"\r\n")
+            return s.recv(100).decode().split("\r\n")[-2]
+    except (OSError, IndexError) as e:
+        return repr(e)
+
+
+def told():
+    """What both have in their memory, through their published ports, and for a neighbour that asks for them by name."""
+    return [say("GET word", ("127.0.0.1", port)) for port in (7101, 7102)] + [
+        sh(f"docker run --rm --network pair_default redis:8-alpine timeout 5 redis-cli -h {n} get word", check=False) for n in "ab"]
+
+
+compose("down")
+sh("docker network rm pair_default", check=False)
+r = compose("up -d --wait")
+check(r.returncode == 0, f"a second stack {r.stderr[-200:]}")
+machines = {}
+for n, port in ("a", 7101), ("b", 7102):
+    say(f"SET word {n}-from-before", ("127.0.0.1", port))
+    r = subprocess.run([a.transplant, "move", f"pair-{n}-1", "--json", *a.flags], capture_output=True, text=True)
+    if r.returncode:
+        raise SystemExit(r.stderr)
+    machines[n] = json.loads(r.stdout)
+right = ["a-from-before", "b-from-before"] * 2
+check((got := told()) == right, f"both have moved: {got}")
+for time_ in range(1, 4):
+    sh("docker rm -f $(docker ps -aq --filter name=transplant-)", check=False)  # what keeps their places, or docker compose would be refused their ports
+    compose("down")
+    watch = subprocess.Popen([a.transplant, "watch"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    r = compose("up -d --wait")
+    began, got, new = time.monotonic(), [], {}
+    while time.monotonic() - began < 30 and (got != right or any(new.values())):
+        time.sleep(0.5)
+        new = {n: (json.loads(sh(f"docker inspect pair-{n}-1", check=False) or "[]") or [{}])[0].get("NetworkSettings", {}).get("Networks") for n in "ab"}
+        got = told()
+    runs = [sh(f"docker inspect -f '{{{{.State.Running}}}}' pair-{n}-1", check=False) for n in "ab"]
+    good = r.returncode == 0 and got == right and not any(new.values()) and runs == ["true"] * 2
+    watch.terminate()
+    said = watch.communicate()[1]
+    check(good, f"docker compose down and up, time {time_}: both new ones run and nobody reaches them, and those that moved are found {time.monotonic() - began:.1f} s later: {got} {'' if good else (new, runs, r.stderr[-300:], said)}")
+
+# The network is gone, and one of the two leaves for good.
+r = subprocess.run([a.transplant, "open", "pair-a-1", "--from", "everybody"], capture_output=True, text=True)
+sh("docker rm -f $(docker ps -aq --filter name=transplant-)", check=False)
+compose("down")
+gone = not sh("docker network ls -q --filter name=pair_default")
+r = subprocess.run([a.transplant, "leave", "pair-a-1", "--yes"], capture_output=True, text=True)
+state = json.loads(sh(f"{a.transplant} status"))
+got = say("GET word", (machines["a"]["address"], 6379))
+check(gone and r.returncode == 0 and [s["Container"] for s in state] == ["pair-b-1"] and got == "a-from-before", f"after docker compose down the first one leaves this host all the same, and goes on: {got} {r.stderr.strip()}")
+r = subprocess.run([a.transplant, "forget", "pair-b-1", "--yes"], capture_output=True, text=True)
+check(r.returncode == 0 and "transplant_" not in sh("nft list tables"), f"and this host forgets the other one {r.stderr}")
+for m in machines.values():
+    drop(m["machine"])
 print(json.dumps({"failed": len(wrong)}))
 sys.exit(1 if wrong else 0)

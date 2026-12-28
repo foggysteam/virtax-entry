@@ -33,19 +33,29 @@ func newNeighbour(t *testing.T) *neighbour {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { run.Out(ctx, "ip", "link", "del", "web0") })
+	fd := hears(t, "web1")
+	i, err := net.InterfaceByName("web1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &neighbour{fd, i.Index, i.HardwareAddr}
+}
+
+// hears is a socket with all that a device sends or gets from now on.
+func hears(t *testing.T, device string) int {
 	fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_RAW|unix.SOCK_NONBLOCK, int(ntohs(unix.ETH_P_ALL)))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { unix.Close(fd) })
-	i, err := net.InterfaceByName("web1")
+	i, err := net.InterfaceByName(device)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := unix.Bind(fd, &unix.SockaddrLinklayer{Protocol: ntohs(unix.ETH_P_ALL), Ifindex: i.Index}); err != nil {
 		t.Fatal(err)
 	}
-	return &neighbour{fd, i.Index, i.HardwareAddr}
+	return fd
 }
 
 // asks says who answers to an address, if it asks everybody or the one that it knew.
@@ -116,9 +126,10 @@ func TestNewNeighbourOfASleeper(t *testing.T) {
 		if who := c.gate(t); who != quiet || strings.Contains(v.asked(), "machine wake") {
 			t.Fatalf("the gate says %q, and it is awake: %v", who, strings.Contains(v.asked(), "machine wake"))
 		}
-		answering, stop := context.WithCancel(ctx)
+		watched, stop := context.WithCancel(ctx)
 		ended := make(chan error)
-		go func() { ended <- c.answerWho(answering) }()
+		w := watcher{dir: c.dir(), say: t.Logf}
+		go func() { ended <- w.night(watched, j) }()
 		time.Sleep(50 * time.Millisecond)
 		web := newNeighbour(t)
 		own, _ := net.ParseMAC(c.Links[0].MAC)
@@ -148,13 +159,11 @@ func TestNewNeighbourOfASleeper(t *testing.T) {
 		if c.waitedFor(ctx) {
 			t.Errorf("restarted %v: it would be woken for a question about its hardware address", restarted)
 		}
-		if web.connects("198.19.0.2", own); !c.waitedFor(ctx) {
-			t.Errorf("restarted %v: a neighbour connects, and nobody would wake it", restarted)
+		if web.connects("198.19.0.2", own); !strings.Contains(v.asked(), "machine wake") {
+			t.Errorf("restarted %v: a neighbour connects, and nobody wakes it", restarted)
 		}
 		stop()
-		if err := <-ended; err != nil {
-			t.Error(err)
-		}
+		t.Log("the night ended:", <-ended) // there is no machine here that could wake up
 		run.Out(ctx, "ip", "link", "del", "web0")
 	}
 }
@@ -172,16 +181,22 @@ func TestKnocksAgain(t *testing.T) {
 	}
 	defer run.Out(context.Background(), "ip", "link", "del", "virtax-try")
 	time.Sleep(50 * time.Millisecond)
-	sent := func() string {
-		raw, _ := os.ReadFile("/sys/class/net/virtax-try/statistics/tx_packets")
-		return string(raw)
-	}
-	before := sent()
+	fd := hears(t, "virtax-try")
 	if err := Recover(ctx, c.dir(), t.Logf); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(50 * time.Millisecond)
-	if sent() == before {
+	const inside = 14 + 20 + 8 + 8 + 12 // where the tunnel's packet says what it brings. The device sends others of its own
+	knocks := 0
+	for buf := make([]byte, 2000); ; {
+		n, _, err := unix.Recvfrom(fd, buf, 0)
+		if err != nil {
+			break
+		} else if n > inside+2 && buf[inside] == 0x88 && buf[inside+1] == 0xb5 {
+			knocks++
+		}
+	}
+	if knocks == 0 {
 		t.Error("virtax has a way to the machine now, and nobody knocks")
 	}
 }

@@ -307,7 +307,7 @@ func (c *container) neighbours(ctx context.Context) (map[string][]string, error)
 	for _, l := range c.Links {
 		add(l.ip(), l.Names...)
 		var network struct{ Containers map[string]struct{} }
-		if err := engine(ctx, "GET", "/networks/"+l.Network, nil, &network); err != nil {
+		if err := engine(ctx, "GET", "/networks/"+l.Network, nil, &network); err != nil && !errors.Is(err, errNotThere) {
 			return nil, err
 		}
 		for id := range network.Containers {

@@ -290,12 +290,19 @@ func (m *move) makeMachine(ctx context.Context) error {
 		memory = max(1<<30, m.c.Memory+m.c.Memory/4+768<<20)
 	}
 	const mib = 1 << 20
-	labels := []string{"--label", x.label(), "--label", of(m.c.ID)}
+	labels := []string{x.label(), of(m.c.ID)}
 	if m.Fork {
-		labels = append(labels, "--label", "transplant-fork="+x.Mark)
+		labels = append(labels, "transplant-fork="+x.Mark)
+	}
+	labelled := []string{"--name", x.Name}
+	for _, l := range labels {
+		labelled = append(labelled, "--label", l)
 	}
 	var disk named
-	if err := vx(ctx, &disk, append([]string{"disk", "copy", landing, "--name", x.Name}, labels...)...); err != nil {
+	if err := vx(ctx, &disk, append([]string{"disk", "copy", landing}, labelled...)...); err != nil {
+		return err
+	}
+	if err := sign(ctx, "disk", disk.ID, labels...); err != nil {
 		return err
 	}
 	limited, cancel := context.WithTimeoutCause(ctx, 2*time.Minute, errSlow)
@@ -314,7 +321,7 @@ func (m *move) makeMachine(ctx context.Context) error {
 		egress = "eth0=none" // what the move needs are answers to this host, which it is never kept from
 	}
 	made := func(at string) (string, error) {
-		return create(ctx, append(append([]string{disk.ID, "--name", x.Name}, labels...), "--cpus", fmt.Sprint(m.CPUs), "--memory", fmt.Sprintf("%dM", (memory+mib-1)/mib),
+		return create(ctx, append(append([]string{disk.ID}, labelled...), "--cpus", fmt.Sprint(m.CPUs), "--memory", fmt.Sprintf("%dM", (memory+mib-1)/mib),
 			"--net", "eth0="+network+at, "--egress", egress, "--command", "/usr/local/bin/transplant", "--", "land")...)
 	}
 	at := farIn(block)
@@ -329,6 +336,9 @@ func (m *move) makeMachine(ctx context.Context) error {
 		return err
 	}
 	x.ID = id
+	if err := sign(ctx, "machine", id, labels...); err != nil {
+		return err
+	}
 	if err := x.started(ctx); err != nil {
 		return err
 	}

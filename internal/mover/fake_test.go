@@ -11,6 +11,8 @@ import (
 	"sync"
 	"testing"
 
+	"golang.org/x/sys/unix"
+
 	"transplant/internal/wire"
 )
 
@@ -72,8 +74,9 @@ func (s fakeVirtax) answer(args []string) error {
 	if err != nil {
 		return err
 	}
+	defer log.Close()
+	unix.Flock(int(log.Fd()), unix.LOCK_EX) // one after the other
 	fmt.Fprintln(log, command)
-	log.Close()
 	broken, _ := os.ReadFile(filepath.Join(s.dir, "broken"))
 	for _, b := range strings.Split(string(broken), "\n") {
 		if b != "" && strings.Contains(command, b) {
@@ -81,7 +84,7 @@ func (s fakeVirtax) answer(args []string) error {
 		}
 	}
 	there, kind := s.there(), args[0]
-	labels, name := map[string]string{}, ""
+	labels, name, point := map[string]string{}, "", ""
 	for i := range args[:len(args)-1] {
 		switch args[i] {
 		case "--label":
@@ -89,9 +92,23 @@ func (s fakeVirtax) answer(args []string) error {
 			labels[label] = value
 		case "--name":
 			name = args[i+1]
+		case "--point":
+			point = args[i+1]
 		}
 	}
-	at := slices.IndexFunc(there[kind], func(x thing) bool { return len(args) > 2 && x.ID == args[2] })
+	find := func(kind, id string) int {
+		return slices.IndexFunc(there[kind], func(x thing) bool { return x.ID == id })
+	}
+	at := -1
+	if len(args) > 2 {
+		at = find(kind, args[2])
+	}
+	// As virtax does: who names no labels gets those of the machine, the point or the disk that it is from.
+	inherit := func(kind, id string) {
+		if i := find(kind, id); i >= 0 && len(labels) == 0 {
+			labels = there[kind][i].Labels
+		}
+	}
 	switch args[1] {
 	case "list":
 		found := slices.DeleteFunc(there[kind], func(x thing) bool {
@@ -103,12 +120,21 @@ func (s fakeVirtax) answer(args []string) error {
 			return false
 		})
 		return json.NewEncoder(os.Stdout).Encode(map[string]any{kind + "s": append([]thing{}, found...)})
-	case "copy", "create":
+	case "copy", "create", "capture":
+		switch args[1] {
+		case "copy":
+			inherit("disk", args[2])
+		case "create":
+			inherit("point", point)
+		case "capture":
+			inherit("machine", args[2])
+			kind = "point"
+		}
 		x := thing{ID: fmt.Sprintf("new_%s_%d", kind, len(strings.Split(s.asked(), "\n"))), Name: name, Labels: labels, Phase: "running", Ready: true}
 		there[kind] = append(there[kind], x)
 		s.keep(there)
 		return json.NewEncoder(os.Stdout).Encode(x)
-	case "get", "remove", "stop", "release":
+	case "get", "remove", "stop", "release", "update":
 		if at < 0 {
 			return fmt.Errorf("there is no %s %s", kind, args[2])
 		}
@@ -117,6 +143,9 @@ func (s fakeVirtax) answer(args []string) error {
 				thing
 				At string `json:"address"`
 			}{there[kind][at], "198.18.0.2"})
+		} else if args[1] == "update" {
+			there[kind][at].Labels = labels
+			s.keep(there)
 		} else if args[1] != "stop" {
 			there[kind] = slices.Delete(there[kind], at, at+1)
 			s.keep(there)

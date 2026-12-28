@@ -85,6 +85,7 @@ type mount struct {
 var (
 	errNotThere = errors.New("the Docker engine")
 	errUnderWay = errors.New("the Docker engine")
+	errRefused  = errors.New("the Docker engine")
 )
 
 func engine(ctx context.Context, method, path string, body, into any) error {
@@ -125,7 +126,7 @@ func engine(ctx context.Context, method, path string, body, into any) error {
 		if r.StatusCode == http.StatusConflict && strings.Contains(e.Message, "already in progress") {
 			return fmt.Errorf("%w: %s", errUnderWay, e.Message)
 		}
-		return fmt.Errorf("the Docker engine: %s: %s", r.Status, e.Message)
+		return fmt.Errorf("%w: %s: %s", errRefused, r.Status, e.Message)
 	}
 	if into != nil {
 		return json.Unmarshal(raw, into)

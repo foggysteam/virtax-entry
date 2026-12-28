@@ -113,7 +113,23 @@ func list(ctx context.Context, kind, label string) ([]thing, error) {
 		return nil, fmt.Errorf("vx %s list: %w", kind, err)
 	}
 	slices.SortFunc(found, func(a, b thing) int { return strings.Compare(a.Made, b.Made) })
-	return found, nil
+	return slices.DeleteFunc(found, func(t thing) bool {
+		return (kind == "machine" || kind == "disk") && t.Labels[itsOwn] != "" && t.Labels[itsOwn] != t.ID
+	}), nil
+}
+
+// itsOwn is a label that says which machine or disk it was put on. virtax hands labels on, unless others are named: from a machine to a
+// point that somebody takes of it, from there to the machine that they make of that, and from a disk to its copies. So whatever has the
+// ID of another one there belongs to somebody else, and list leaves it out. It must never be removed, nor taken for one of ours.
+const itsOwn = "transplant-is"
+
+// sign puts that label on a machine or a disk that was just made, beside those that it was made with.
+func sign(ctx context.Context, kind, id string, labels ...string) error {
+	words := []string{kind, "update", id}
+	for _, l := range append(slices.Clone(labels), itsOwn+"="+id) {
+		words = append(words, "--label", l)
+	}
+	return vx(ctx, nil, words...)
 }
 
 func of(id string) string { return "transplant-of=" + id[:12] }
@@ -318,8 +334,11 @@ func carryOn(ctx context.Context, p *thing, name, address string, egress []strin
 	unneeded := func(err error) error { return errors.Join(err, vx(ctx, nil, "disk", "remove", disk.ID)) }
 	limited, cancel := context.WithTimeoutCause(ctx, 2*time.Minute, errSlow)
 	defer cancel()
-	if err := vx(limited, nil, "disk", "wait", disk.ID); err != nil {
-		return nil, unneeded(cmp.Or(context.Cause(limited), err))
+	signed := make(chan error, 1)
+	go func() { signed <- sign(ctx, "disk", disk.ID, labels...) }()
+	err := vx(limited, nil, "disk", "wait", disk.ID)
+	if err = errors.Join(cmp.Or(context.Cause(limited), err), <-signed); err != nil {
+		return nil, unneeded(err)
 	}
 	at := "eth0=" + p.network()
 	if address != "" {
@@ -334,7 +353,9 @@ func carryOn(ctx context.Context, p *thing, name, address string, egress []strin
 		return nil, unneeded(err)
 	}
 	x.ID = id
-	if err := x.started(ctx); err != nil {
+	go func() { signed <- sign(ctx, "machine", id, labels...) }()
+	err = x.started(ctx)
+	if err = errors.Join(err, <-signed); err != nil {
 		return nil, errors.Join(err, scrap(ctx, id))
 	}
 	return x, nil
@@ -1088,7 +1109,7 @@ func (j *journal) speakBack(ctx context.Context, say func(string, ...any)) error
 func (j *journal) goTo(ctx context.Context, point, next string) (on []tcp.Connection, err error) {
 	x := &j.Machine
 	if next != "" {
-		err = (&machine{ID: next}).started(ctx)
+		err = errors.Join((&machine{ID: next}).started(ctx), j.signRest(ctx))
 	} else {
 		var p thing
 		if err := vx(ctx, &p, "point", "get", point); err != nil {
@@ -1142,12 +1163,34 @@ func (j *journal) goTo(ctx context.Context, point, next string) (on []tcp.Connec
 	return on, nil
 }
 
-// scrap removes a machine and its disk.
+// signRest does it for those that somebody made who was cut off before he could.
+func (j *journal) signRest(ctx context.Context) error {
+	for _, kind := range []string{"disk", "machine"} {
+		all, err := list(ctx, kind, j.Machine.label())
+		if err != nil {
+			return err
+		}
+		for _, x := range all {
+			var labels []string
+			for name, value := range x.Labels {
+				labels = append(labels, name+"="+value)
+			}
+			if x.Labels[itsOwn] == "" {
+				if err := sign(ctx, kind, x.ID, labels...); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// scrap removes a machine and the disk that it was made with.
 func scrap(ctx context.Context, id string) error {
 	if err := stop(ctx, id); err != nil {
 		return err
 	}
-	return vx(ctx, nil, "machine", "remove", id, "--disks", "all")
+	return vx(ctx, nil, "machine", "remove", id, "--disks", "boot")
 }
 
 // stay gives up a way back whose machine still runs, or a leave before it was decided.
