@@ -52,6 +52,8 @@ func (a *agent) lookAround() {
 	if own != "" && own != s.Machine {
 		if err := a.becomeFork(context.Background(), own); err != nil {
 			fmt.Fprintln(os.Stderr, "transplant: this fork has no network:", err)
+		} else {
+			a.openPorts() // the point may be one of a moment when they were shut, see mover.Back
 		}
 	} else if by > 100*time.Millisecond && containerPID() > 0 {
 		if n, err := a.catchUp(by); err != nil {

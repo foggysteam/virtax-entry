@@ -168,10 +168,22 @@ began = time.monotonic()
 now = quiet[1].ask(3)
 took = time.monotonic() - began
 check(now.get("here") == 3 and now.get("secret") == first["secret"] and took < 1, f"a connection from before the move, not used since the point, goes on after {1000 * took:.0f} ms: {now}")
-# And back again, for it was a mistake.
+# And back again, for it was a mistake. A fork from there is as good as any, though nobody was let in at that moment. What the machine
+# may send out stays as somebody has set it since.
+at = fork("--point before-back-1", first["kernel"])
+check(at == latest["total"] + 1, f"a fork of the moment before that has all that anybody was told: {at}")
+machine = transplant("status")[0]["MachineID"]
+sh(f"vx machine egress {machine} eth0 --rule 'deny 192.0.2.77/32 tcp 25' --rule 'allow 0.0.0.0/0'")
+lets = lambda x: next(d["egress"] for d in json.loads(sh(f"vx machine get {x} --json"))["shape"]["devices"] if d["kind"] == "net")
+had = lets(machine)
 transplant("back ledger before-back-1")
 new, got = answered()
 check(got.get("total") == latest["total"] + 1, f"and back to the moment before that: it had counted {latest['total']}, and now says {got.get('total')}")
+now = transplant("status")[0]
+check(now["MachineID"] != machine and had == lets(now["MachineID"]) and len(had) == 2, f"what the machine may send out is as it was: {had}")
+if "virtax" in sh(f"ip route get {now['Address']}", check=False):
+    straight = Asker(f"{now['Address']}:7000").ask()
+    check("total" in straight, f"and it lets those in who come straight to the machine: {straight}")
 
 state = transplant("status")
 check(state[0]["Owner"] == "moved" and not state[0].get("CopyError") and not state[0].get("Forks"), f"transplant status: {state[0]}")

@@ -2,6 +2,8 @@ package mover
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -24,5 +26,30 @@ func TestPool(t *testing.T) {
 	}
 	if err := (pool{}).takes(gib); err != nil {
 		t.Error("a virtax that says nothing stops somebody:", err)
+	}
+}
+
+// Somebody was killed on the way back before the moment before was kept, and now virtax does not answer. The machine has all
+// that there is, so nobody may take it for gone.
+func TestNotBackYet(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"vx", "nft", "ip", "conntrack"} { // each fails, and says that it was asked
+		os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\necho \"$(basename \"$0\") $*\" >> \"$(dirname \"$0\")/asked\"\nexit 1\n"), 0o755)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	for _, c := range []struct {
+		name, safe string
+		goes       bool
+	}{{"before the moment before was kept", "", false}, {"after that", "pnt_safe", true}} {
+		os.Remove(filepath.Join(dir, "asked"))
+		j := &journal{Machine: machine{ID: "mch_left", Mark: "m"}, Back: &back{Point: "pnt_there", Left: "mch_left", Safe: c.safe}}
+		j.Container.ID = strings.Repeat("c", 64)
+		if err := j.goOnBack(t.Context(), func(string, ...any) {}); err == nil {
+			t.Error(c.name, "nothing works, and nobody says so")
+		}
+		asked, _ := os.ReadFile(filepath.Join(dir, "asked"))
+		if goes := strings.Contains(string(asked), "vx machine list"); goes != c.goes {
+			t.Errorf("%s: it goes on back is %v. It asked:\n%s", c.name, goes, asked)
+		}
 	}
 }

@@ -232,6 +232,9 @@ func Leave(ctx context.Context, name string, sure bool, quietFor time.Duration, 
 			return err
 		}
 	}
+	if err := j.letIn(ctx); err != nil { // if it is still shut after a way back that was given up
+		return err
+	}
 	if len(doors) > 0 { // that they answer cannot be put right any more afterwards
 		if err := j.Machine.client().Call(ctx, "open", slices.Sorted(maps.Keys(doors)), nil); err != nil {
 			return err

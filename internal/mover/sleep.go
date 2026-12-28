@@ -39,9 +39,11 @@ var (
 // not ask again. The gate may also have closed on an answer that was on its way. A machine that sleeps cannot send it again,
 // so then the gate opens for a moment, and it is tried again.
 func (j *journal) fallAsleep(ctx context.Context, must bool) error {
-	if err := j.room(ctx); err != nil {
+	alone, err := j.room(ctx, 5*time.Second)
+	if err != nil {
 		return err
 	}
+	defer alone.Close()
 	for try := 1; ; try++ {
 		err := j.fallAsleepNow(ctx, must && try == 10)
 		if again := errors.Is(err, errUnsaid) || must && (errors.Is(err, errBusy) || errors.Is(err, errDirect)); !again || try == 10 {

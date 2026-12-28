@@ -109,9 +109,13 @@ outside()
 for name in args or IMAGES:
     image, port, what, options, command, hello = IMAGES[name] + ("", "", b"")[len(IMAGES[name]) - 3:]
     sh(f"docker rm -fv {name}", check=False)
-    pulled = subprocess.run(f"docker pull -q {image}", shell=True, capture_output=True, text=True)
+    for wait in 20, 60, 0:
+        if not (pulled := subprocess.run(f"docker pull -q {image}", shell=True, capture_output=True, text=True)).returncode:
+            break
+        time.sleep(wait)
     if pulled.returncode:
-        print(f"----  {name}: no image: {pulled.stderr.strip()[-200:]}", flush=True)
+        print(f"FAIL  {name}: not tried, because there is no image: {pulled.stderr.strip()[-200:]}", flush=True)
+        failed.append(name)
         continue
     sh(f"docker run -d --name {name} --restart unless-stopped -p {port}:{port} {options} {image} {command}")
     began, good = time.monotonic(), 0

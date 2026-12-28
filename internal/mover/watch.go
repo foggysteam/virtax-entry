@@ -189,7 +189,7 @@ func (w *watcher) sleep(ctx context.Context, rest time.Duration) bool {
 		return nil
 	})
 	full := errors.Is(err, errFull)
-	if err != nil && !errors.Is(err, errBusy) && !errors.Is(err, errUnsaid) && !errors.Is(err, errDirect) && !(full && w.full) {
+	if err != nil && !errors.Is(err, errBusy) && !errors.Is(err, errUnsaid) && !errors.Is(err, errDirect) && !errors.Is(err, errWriting) && !(full && w.full) {
 		w.say("it does not fall asleep: %v", err)
 	}
 	w.full = full

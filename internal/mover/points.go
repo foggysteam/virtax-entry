@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"transplant/internal/tcp"
 	"transplant/internal/wire"
 )
@@ -167,6 +169,7 @@ func pointsOf(ctx context.Context, id string) ([]Point, error) {
 }
 
 // capture keeps the container as it is at this moment. It runs on meanwhile.
+// It is of the moment of the call, and may be used once it is written.
 func (j *journal) capture(ctx context.Context, name string) (*Point, error) {
 	all, err := pointsOf(ctx, j.Container.ID)
 	if err != nil {
@@ -185,11 +188,46 @@ func (j *journal) capture(ctx context.Context, name string) (*Point, error) {
 		return nil, fmt.Errorf("%s has a point %s already", j.Container.Name, name)
 	}
 	var p thing
-	if err := vx(ctx, &p, "machine", "capture", j.Machine.ID, "--name", name, "--label", of(j.Container.ID)); err != nil {
+	limited, cancel := context.WithTimeoutCause(ctx, 2*time.Minute, errors.New("virtax did not take a point within two minutes"))
+	defer cancel()
+	if err := vx(limited, &p, "machine", "capture", j.Machine.ID, "--name", name, "--label", of(j.Container.ID)); err != nil {
+		if limited.Err() != nil { // virtax may have taken it all the same
+			err = context.Cause(limited)
+			all, _ := pointsOf(context.WithoutCancel(ctx), j.Container.ID)
+			for _, p := range all {
+				if p.Name == name {
+					err = errors.Join(err, p.remove(ctx))
+				}
+			}
+		}
 		return nil, err
 	}
 	at, _ := time.Parse(time.RFC3339, p.Made)
-	return &Point{Name: name, Taken: at, ID: p.ID}, vx(ctx, nil, "point", "wait", p.ID)
+	return &Point{Name: name, Taken: at, ID: p.ID}, nil
+}
+
+// written waits until virtax has written a point down. If it does not get that far, nothing is left of the point.
+func (p *Point) written(ctx context.Context, most time.Duration) error {
+	limited, cancel := context.WithTimeoutCause(ctx, most, fmt.Errorf("virtax did not write %s down within %s. Is its storage pool full? vx cluster pool shows it", p.Name, most))
+	defer cancel()
+	err := vx(limited, nil, "point", "wait", p.ID)
+	if err == nil {
+		return nil
+	}
+	if limited.Err() != nil {
+		err = context.Cause(limited)
+	}
+	return errors.Join(err, p.remove(ctx))
+}
+
+// remove takes a point away, also when whoever wanted it does not wait any more.
+func (p *Point) remove(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+	defer cancel()
+	if err := vx(ctx, nil, "point", "remove", p.ID); err != nil {
+		return fmt.Errorf("the point %s is left over: %w", p.Name, err)
+	}
+	return nil
 }
 
 // Keep takes a point of a container that has moved.
@@ -202,10 +240,17 @@ func Keep(ctx context.Context, container, name string) (*Point, error) {
 	if name == "" {
 		name = "point-#"
 	}
-	if err := j.room(ctx); err != nil {
+	alone, err := j.room(ctx, 30*time.Second)
+	if err != nil {
 		return nil, err
 	}
-	return j.capture(ctx, name)
+	defer alone.Close()
+	p, err := j.capture(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	held.Close() // it has its moment. If the container sleeps, somebody may need it while the point is written
+	return p, p.written(ctx, 10*time.Minute)
 }
 
 // Points lists what a container can go back to.
@@ -289,7 +334,10 @@ type pool struct {
 	Reserve uint64
 }
 
-var errFull = errors.New("virtax's storage pool has too little room")
+var (
+	errFull    = errors.New("virtax's storage pool has too little room")
+	errWriting = errors.New("the memory of another container is being written down right now. Try again in a moment")
+)
 
 // takes says whether the pool can hold this much more, and what is wrong if not.
 func (p pool) takes(more uint64) error {
@@ -307,26 +355,35 @@ func (p pool) takes(more uint64) error {
 
 // room makes sure that the memory of the container's machine can be written down. That may use what virtax keeps for what is
 // new, but the writes of a disk that is there already may not. They would wait then, without an end and without an error, and
-// with them this container and its neighbours. A virtax that cannot say how full it is does not stop anybody.
-func (j *journal) room(ctx context.Context) error {
+// with them this container and its neighbours. A virtax that cannot say how full it is does not stop anybody. Until the file
+// is closed, nobody else on this host begins with that, because two could each find room for one.
+func (j *journal) room(ctx context.Context, wait time.Duration) (*os.File, error) {
+	alone, err := claim(filepath.Join(journals, "pool"), wait)
+	if errors.Is(err, unix.EWOULDBLOCK) {
+		return nil, errWriting
+	} else if err != nil {
+		return nil, err
+	}
 	var p pool
 	var x struct{ Shape struct{ Memory uint64 } }
-	if vx(ctx, &p, "cluster", "pool") != nil || vx(ctx, &x, "machine", "get", j.Machine.ID) != nil {
-		return nil
+	if vx(ctx, &p, "cluster", "pool") == nil && vx(ctx, &x, "machine", "get", j.Machine.ID) == nil {
+		if err := p.takes(x.Shape.Memory); err != nil {
+			alone.Close()
+			return nil, err
+		}
 	}
-	return p.takes(x.Shape.Memory)
+	return alone, nil
 }
 
 // calm waits until the container's machine answers at once again, for half a second on end, and says how long that took. After a
 // point it is slow for a moment, because it has to fetch its memory anew. Machines that start from the point in that moment take
-// the same processors, and then the clients wait for seconds.
-func (j *journal) calm(ctx context.Context) time.Duration {
+// the same processors, and then the clients wait for seconds. An answer took usual before.
+func (j *journal) calm(ctx context.Context, usual time.Duration) time.Duration {
 	limited, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	began := time.Now()
 	for since := began; time.Since(since) < 500*time.Millisecond && limited.Err() == nil; {
-		asked := time.Now()
-		if err := j.Machine.client().Call(limited, "status", struct{}{}, nil); err != nil || time.Since(asked) > 50*time.Millisecond {
+		if took, err := j.answer(limited); err != nil || took > 2*usual+50*time.Millisecond {
 			since = time.Now()
 		}
 		select {
@@ -335,6 +392,13 @@ func (j *journal) calm(ctx context.Context) time.Duration {
 		}
 	}
 	return time.Since(began)
+}
+
+// answer says how long the machine's agent takes to say something.
+func (j *journal) answer(ctx context.Context) (time.Duration, error) {
+	asked := time.Now()
+	err := j.Machine.client().Call(ctx, "status", struct{}{}, nil)
+	return time.Since(asked), err
 }
 
 // create makes a machine. If there is no room, it waits a little: the memory of one that was just removed comes back later.
@@ -439,17 +503,32 @@ func Copies(ctx context.Context, o Options, from string, count int) ([]Fork, err
 	}
 	defer held.Close()
 	if from == "" {
-		if err := j.room(ctx); err != nil {
+		alone, err := j.room(ctx, 30*time.Second)
+		if err != nil {
 			return nil, err
+		}
+		defer alone.Close()
+		var usual time.Duration
+		if j.Asleep == nil {
+			for range 3 { // the first one may have been unlucky
+				if took, err := j.answer(ctx); err == nil && (usual == 0 || took < usual) {
+					usual = took
+				}
+			}
 		}
 		p, err := j.capture(ctx, "for-a-fork-#")
 		if err != nil {
 			return nil, err
 		}
+		held.Close() // from here on somebody may need it, if it sleeps
+		if err := p.written(ctx, 10*time.Minute); err != nil {
+			return nil, err
+		}
+		alone.Close()
 		from = p.ID
-		defer vx(context.WithoutCancel(ctx), nil, "point", "remove", p.ID)
+		defer p.remove(ctx)
 		if j.Asleep == nil {
-			o.Say("%s answers as before, %.1f s after the point", j.Container.Name, j.calm(ctx).Seconds())
+			o.Say("%s answers as before, %.1f s after the point", j.Container.Name, j.calm(ctx, usual).Seconds())
 		}
 	}
 	p, err := j.point(ctx, from)
@@ -611,11 +690,6 @@ func Drop(ctx context.Context, container string, names []string, say func(string
 	if err != nil {
 		return err
 	}
-	needed, held, err := onItsWay(id)
-	if err != nil {
-		return err
-	}
-	defer held.Close()
 	machines, err := list(ctx, "machine", of(id))
 	if err != nil {
 		return err
@@ -640,9 +714,9 @@ func Drop(ctx context.Context, container string, names []string, say func(string
 		for _, p := range points {
 			if p.Name == name {
 				found = true
-				if slices.Contains(needed, p.ID) { // after its machine is gone, there is nothing else left of it
+				if err := dropPoint(ctx, id, p.ID); errors.Is(err, errNeeded) {
 					errs = append(errs, fmt.Errorf("%s is on its way back to a point, and needs %s for that. First: transplant recover", container, name))
-				} else if err := vx(ctx, nil, "point", "remove", p.ID); err != nil {
+				} else if err != nil {
 					errs = append(errs, err)
 				} else {
 					say("the point %s is gone", name)
@@ -656,20 +730,34 @@ func Drop(ctx context.Context, container string, names []string, say func(string
 	return errors.Join(errs...)
 }
 
-// onItsWay says which points a container needs that is on its way back to one, and keeps it from setting out meanwhile.
-func onItsWay(id string) (needed []string, held *os.File, err error) {
+var errNeeded = errors.New("somebody needs it")
+
+// dropPoint removes a point of the container id, unless that is on its way back to it, or sets out meanwhile. After its machine
+// is gone, there is nothing else left of it. It has the container for no longer than that takes: if it sleeps, somebody may
+// need it.
+func dropPoint(ctx context.Context, id, point string) error {
 	for _, dir := range Journals() {
 		if j, err := readJournal(dir); err != nil || j.Container.ID != id {
 			continue
 		}
-		if held, err = lock(dir, 10*time.Second); err != nil {
-			return nil, nil, err
+		held, err := lock(dir, 10*time.Second)
+		if err != nil {
+			return err
 		}
-		if j, err := readJournal(dir); err == nil && j.Back != nil {
-			needed = []string{j.Back.Point, j.Back.Safe}
+		defer held.Close()
+		if j, err := readJournal(dir); err != nil {
+			return err
+		} else if j.Back != nil && (point == j.Back.Point || point == j.Back.Safe) {
+			return errNeeded
 		}
 	}
-	return needed, held, nil
+	limited, cancel := context.WithTimeoutCause(ctx, time.Minute, errors.New("virtax did not remove the point within a minute"))
+	defer cancel()
+	err := vx(limited, nil, "point", "remove", point)
+	if limited.Err() != nil {
+		err = context.Cause(limited)
+	}
+	return err
 }
 
 // forksOf lists the forks of a container.
@@ -699,6 +787,7 @@ func forksOf(ctx context.Context, id string) ([]Fork, error) {
 // back is what somebody else needs to end a way back to a point that was cut off.
 type back struct {
 	Point string           // where it goes
+	Let   []string         // what the machine may send out now, which whoever set it may have changed since that point
 	Left  string           // the machine that it goes on without
 	Safe  string           // a point of the moment before, with all that anybody was told until then
 	Now   []tcp.Connection // how far its connections had come by then, if the machine could say
@@ -723,10 +812,20 @@ func Back(ctx context.Context, container, name string, say func(string, ...any))
 			return err
 		}
 	}
-	if err := j.room(ctx); err != nil { // for the point of the moment before
+	var now thing
+	if err := vx(ctx, &now, "machine", "get", j.Machine.ID); err != nil {
 		return err
 	}
-	b := &back{Point: p.ID, Left: j.Machine.ID}
+	let, err := now.egress()
+	if err != nil {
+		return err
+	}
+	alone, err := j.room(ctx, 30*time.Second) // for the point of the moment before
+	if err != nil {
+		return err
+	}
+	defer alone.Close()
+	b := &back{Point: p.ID, Let: let, Left: j.Machine.ID}
 	j.Back, j.Shut = b, true
 	if err := j.write(); err != nil {
 		return err
@@ -745,15 +844,14 @@ func Back(ctx context.Context, container, name string, say func(string, ...any))
 		say("the machine cannot say how far its connections have come, so all of them end: %v", err)
 	}
 	// Only now, when nobody can be told any more that something was done: this point has to hold all that anybody was told.
-	limited, cancel := context.WithTimeoutCause(ctx, 2*time.Minute, errors.New("virtax did not write it within two minutes"))
-	kept, err := j.capture(limited, "before-back-#")
-	if limited.Err() != nil {
-		err = context.Cause(limited)
+	kept, err := j.capture(ctx, "before-back-#")
+	if err == nil {
+		err = kept.written(ctx, 2*time.Minute)
 	}
-	cancel()
 	if err != nil {
 		return errors.Join(fmt.Errorf("%s goes on as it is, because the moment before cannot be kept: %w", container, err), j.stay(ctx))
 	}
+	alone.Close()
 	b.Safe = kept.ID
 	say("kept as %s, in case this was a mistake", kept.Name)
 	if err := j.write(); err != nil {
@@ -870,7 +968,7 @@ func (j *journal) goTo(ctx context.Context, point, next string) (on []tcp.Connec
 		if err := vx(ctx, &p, "point", "get", point); err != nil {
 			return nil, err
 		}
-		made, err := carryOn(ctx, &p, x.Name, x.Address, nil, x.label(), of(j.Container.ID))
+		made, err := carryOn(ctx, &p, x.Name, x.Address, j.Back.Let, x.label(), of(j.Container.ID))
 		if err != nil {
 			return nil, err
 		}
@@ -910,10 +1008,9 @@ func (j *journal) goTo(ctx context.Context, point, next string) (on []tcp.Connec
 	if err != nil {
 		return nil, err
 	}
-	if len(doors) > 0 { // the machine does not know those that were opened after the point
-		if err := x.client().Call(ctx, "open", slices.Sorted(maps.Keys(doors)), nil); err != nil {
-			return nil, err
-		}
+	// The machine does not know those that were opened after the point, and at a point before a way back it let nobody in.
+	if err := x.client().Call(ctx, "open", slices.AppendSeq([]int{}, maps.Keys(doors)), nil); err != nil {
+		return nil, err
 	}
 	for port, p := range doors {
 		if err := vx(ctx, nil, "port", "route", p.ID, "--to", fmt.Sprintf("%s:eth0:%d", next, port)); err != nil {
@@ -952,10 +1049,11 @@ func (j *journal) letIn(ctx context.Context) error {
 	return j.write()
 }
 
-// goOnBack ends a way back that was cut off. If the machine is still there, it has not gone back yet, and does not.
+// goOnBack ends a way back that was cut off. If the machine is still there, it has not gone back yet, and does not. Before the
+// moment before was kept, nobody has touched the machine, whatever virtax can say of it now.
 func (j *journal) goOnBack(ctx context.Context, say func(string, ...any)) error {
 	var now struct{ Phase string }
-	if j.Machine.ID == j.Back.Left && vx(ctx, &now, "machine", "get", j.Back.Left) == nil && now.Phase == "running" {
+	if j.Back.Safe == "" || j.Machine.ID == j.Back.Left && vx(ctx, &now, "machine", "get", j.Back.Left) == nil && now.Phase == "running" {
 		say("%s: it had not gone back to the point yet, and goes on as it is", j.Container.Name)
 		return j.stay(ctx)
 	}

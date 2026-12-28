@@ -63,7 +63,7 @@ func (c *container) holds(ctx context.Context) (owner, error) {
 	if !strings.Contains(out+"\n", " "+c.table()+"\n") {
 		return "", nil
 	}
-	out, err = run.Out(ctx, "nft", "list", "table", "netdev", c.table())
+	out, err = run.Out(ctx, "nft", "-t", "list", "table", "netdev", c.table())
 	if err != nil {
 		return "", err
 	}

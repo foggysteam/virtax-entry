@@ -25,6 +25,17 @@ def run(*words, **env):
     return r
 
 
+def halted(guard):
+    """Waits until the mover has stopped itself where TRANSPLANT_HALT says, and returns its process id."""
+    end = time.monotonic() + 120
+    while not (pid := sh(f"pgrep -P {guard.pid} transplant", check=False)) or open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] != "T":
+        if guard.poll() is not None or time.monotonic() > end:
+            guard.kill()
+            raise SystemExit(f"the move did not get to where it was to stop: {guard.communicate()[1][-600:]}")
+        time.sleep(0.02)
+    return int(pid)
+
+
 def status():
     return json.loads(run("status").stdout)
 
@@ -63,11 +74,10 @@ def cut_network():
     for at, copy in {"copy:before": False, "commit:after": True}.items():
         world = World()
         guard = subprocess.Popen([a.transplant, "move", "ledger"], env=os.environ | {"TRANSPLANT_HALT": at}, stderr=subprocess.PIPE, text=True)
-        while not (pid := sh(f"pgrep -P {guard.pid} transplant", check=False)) or open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] != "T":
-            time.sleep(0.02)
+        pid = halted(guard)
         agent = json.load(open(sh("ls /var/lib/transplant/*/journal.json")))["Machine"]["Agent"].rsplit(":", 1)[0]
         sh(f"nft 'add table inet cut; add chain inet cut o {{ type filter hook output priority -400; }}; add rule inet cut o ip daddr {agent} drop'")
-        os.kill(int(pid), signal.SIGCONT)
+        os.kill(pid, signal.SIGCONT)
         began = time.monotonic()
         time.sleep(17)
         during = world.say("look")
@@ -88,10 +98,9 @@ def machine_gone():
     # The program may end in the machine right after the commit, and the machine with it. Nobody has heard the copy yet, so the original goes on.
     world = World()
     guard = subprocess.Popen([a.transplant, "move", "ledger"], env=os.environ | {"TRANSPLANT_HALT": "commit:after"}, stderr=subprocess.PIPE, text=True)
-    while not (pid := sh(f"pgrep -P {guard.pid} transplant", check=False)) or open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] != "T":
-        time.sleep(0.02)
+    pid = halted(guard)
     sh(f"vx machine stop {status()[0]['MachineID']} --force --wait")
-    os.kill(int(pid), signal.SIGCONT)
+    os.kill(pid, signal.SIGCONT)
     began = time.monotonic()
     said = guard.communicate()[1].strip().splitlines()
     took = time.monotonic() - began
@@ -169,6 +178,42 @@ while True: threading.Thread(target=serve, args=s.accept()[:1]).start()
     check(r.returncode == 0 and host not in now and len(set(now)) == 1, f"without it the server moves, and the connection from before, a new one and one that would like MPTCP are answered: {now} {r.said if r.returncode else ''}")
     gone()
     sh("docker rm -f multi")
+
+
+def kernel_files():
+    # What the machine's kernel does not have becomes an empty file. But what /proc says of one of its own threads must not: that one
+    # is only not made yet when the files are opened. So while a program has such a file open it cannot move, and goes on.
+    program = """
+import os, socket, threading, time
+ids = []
+threading.Thread(target=lambda: (ids.append(threading.get_native_id()), time.sleep(99999)), daemon=True).start()
+while not ids: time.sleep(0.01)
+thread, load = open(f'/proc/{os.getpid()}/task/{ids[0]}/stat'), open('/proc/pressure/memory')
+c = socket.create_server(('', 7000)).accept()[0]
+for line in c.makefile():
+    if line == 'close\\n': thread.close()
+    load.seek(0); thread.closed or thread.seek(0)
+    c.sendall(f"{os.uname().release} {0 if thread.closed else len(thread.read())} {len(load.read())}\\n".encode())
+"""
+    sh("docker rm -f files", check=False)
+    subprocess.run(["docker", "run", "-d", "--name", "files", "python:3.13-alpine", "python", "-uc", program], check=True, stdout=subprocess.DEVNULL)
+    time.sleep(1)
+    c = socket.create_connection((inspect("files", ".NetworkSettings.Networks.bridge.IPAddress"), 7000), 20)
+
+    def ask(word="look"):
+        c.sendall(word.encode() + b"\n")
+        kernel, thread, load = c.recv(200).decode().split()
+        return kernel, int(thread) > 0, int(load) > 0
+
+    before = ask()
+    r = run("move", "files")
+    check(r.returncode == 1 and before == ask() == (host, True, True), f"a program that watches one of its threads in /proc cannot move, and goes on: {[x for x in r.said if '/task/' in x][:1] or r.said[-3:]}")
+    ask("close")
+    r = run("move", "files")
+    now = ask()
+    check(r.returncode == 0 and now[0] != host and now[1:] == (False, False), f"without that it moves, and a file that the machine's kernel does not have is empty: {now} {r.said[-3:] if r.returncode else ''}")
+    gone()
+    sh("docker rm -f files")
 
 
 def way_back():
@@ -258,7 +303,7 @@ def old_copy():
 
 sh("docker network create shop; docker rm -f ledger slow squatter", check=False)
 outside()
-for part in failing_steps, cut_network, machine_gone, slow_answer, mptcp, way_back, forget_asks, old_copy:
+for part in failing_steps, cut_network, machine_gone, slow_answer, mptcp, kernel_files, way_back, forget_asks, old_copy:
     if a.only in part.__name__:
         part()
 sh("docker rm -f ledger; docker network rm shop; docker volume rm ledger-files", check=False)
