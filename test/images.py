@@ -1,6 +1,6 @@
 # Moves programs as they come from Docker Hub, in many languages, while a client goes on asking on one connection. Runs as root on the old host.
 #   images.py [--transplant PATH] [NAME...]
-import http.client, json, os, subprocess, sys, time
+import http.client, json, os, re, subprocess, sys, time
 
 from moves import drop, outside, sh
 

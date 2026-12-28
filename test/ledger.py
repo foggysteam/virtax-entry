@@ -1,6 +1,6 @@
 # The program under test: it counts what it was asked, in memory only. A request that is lost, or done twice, or done by
 # another copy, shows as a wrong count. Its timers run on the monotonic clock, which differs between two hosts.
-import asyncio, json, os, secrets, sys, time
+import asyncio, json, os, secrets, time
 
 secret, total, ballast = secrets.token_hex(4), 0, []
 

@@ -3,9 +3,9 @@
 #   powercut.py judge                                                                      after it has started again
 # The program appends to a file and makes sure that it is on the disk before it answers. So every answer has to be found later
 # in the files of whoever goes on. The answers are kept on the disk too, by a client that makes sure of each before the next.
-import argparse, json, os, signal, subprocess, sys, time
+import argparse, json, os, subprocess, sys, time
 
-from moves import drop, sh
+from moves import sh
 
 here = os.path.dirname(os.path.abspath(__file__))
 p = argparse.ArgumentParser()
