@@ -3,6 +3,7 @@ package mirror
 import (
 	"bytes"
 	"encoding/gob"
+	"errors"
 	"fmt"
 	"maps"
 	"math/rand/v2"
@@ -572,13 +573,19 @@ func TestDirectoriesThatVanish(t *testing.T) {
 	same(t, src, dst)
 }
 
-// More names of attributes than fit into 4096 bytes. Not every file system can hold that many.
+// More names of attributes than fit into 4096 bytes. ext4 cannot hold that many, but memory can.
 func TestManyAttributes(t *testing.T) {
-	src, dst := t.TempDir(), t.TempDir()
+	both, err := os.MkdirTemp("/dev/shm", "")
+	must(t, err)
+	defer os.RemoveAll(both)
+	src, dst := filepath.Join(both, "src"), filepath.Join(both, "dst")
 	path, n := filepath.Join(src, "f"), 0
-	must(t, os.WriteFile(path, nil, 0o644))
+	must(t, errors.Join(os.Mkdir(src, 0o755), os.Mkdir(dst, 0o755), os.WriteFile(path, nil, 0o644)))
 	for n < 40 && unix.Setxattr(path, fmt.Sprintf("user.%d.%s", n, strings.Repeat("n", 200)), nil, 0) == nil {
 		n++
+	}
+	if n < 40 {
+		t.Skipf("no room for more than %d here", n)
 	}
 	send(t, from(t, src), dst, nil)
 	if got := len(xattrs(filepath.Join(dst, "f"))); got != n {

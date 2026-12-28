@@ -183,7 +183,7 @@ func Move(ctx context.Context, o Options) (*Result, error) {
 	}()
 	m.r = Result{Container: c.Name, Rehearsal: o.Rehearse, container: c}
 	if !Watched() {
-		o.Say("nobody looks after moves here. If this server loses its power now, %s starts again only with: transplant recover. With transplant watch --install that happens by itself", c.Name)
+		o.Say("nobody looks after moves here. If this server loses its power while %s stands still, it takes a transplant recover to start it again. With transplant watch --install that happens by itself", c.Name)
 	}
 	if err = os.RemoveAll(c.scratch()); err == nil {
 		err = m.run(ctx)
