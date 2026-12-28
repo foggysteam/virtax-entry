@@ -3,10 +3,11 @@
 # The host stays outside of the cluster, as any Docker server would: it has vx, and it serves the disk that the workers share, over
 # NVMe/TCP. After https://docs.virtax.dev/setup/install/servers
 # With OLD=1 there is one worker, and the Docker server is a virtual machine too, "old", so that it can lose its power.
+# With ALONE=1 there is only "old", with Docker and a one-server virtax on it.
 # Only for a host you can throw away. Writes ./virtax.env for the tests.
 set -euo pipefail
 trap 'echo "cluster-up.sh: line $LINENO failed: $BASH_COMMAND" >&2' ERR
-version=${VIRTAX_VERSION:-0.1.24}; base=https://storage.googleapis.com/virtax-releases; dir=${VIRTAX_DIR:-$HOME/virtax}
+here=$(cd "$(dirname "$0")" && pwd); version=${VIRTAX_VERSION:-0.1.24}; base=https://storage.googleapis.com/virtax-releases; dir=${VIRTAX_DIR:-$HOME/virtax}
 net=10.200.0; subsystem=nqn.2026-12.dev.transplant:pool; nguid=$(cat /proc/sys/kernel/random/uuid)
 mkdir -p "$dir" ~/.ssh ~/.local/bin; cd "$dir"
 image=https://cloud-images.ubuntu.com/releases/26.04/release; image_file=ubuntu-26.04-server-cloudimg-amd64.img
@@ -20,7 +21,7 @@ sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommen
 # joined or moved their memory. So there they get large pages that are set aside now, and that it leaves alone.
 back() { :; }
 if [ "$(systemd-detect-virt)" = microsoft ]; then
-  third=4608; [ -z "${OLD:-}" ] || third=3072; pages=$(((1536 + 4608 + third) / 2))
+  third=4608; [ -z "${OLD:-}" ] || third=3072; pages=$(((1536 + 4608 + third) / 2)); [ -z "${ALONE:-}" ] || pages=$((8192 / 2))
   sudo sh -c "sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory; echo $pages > /proc/sys/vm/nr_hugepages"
   if [ "$(cat /proc/sys/vm/nr_hugepages)" -ge $pages ]; then
     back() { echo "-object memory-backend-memfd,id=ram,size=$1,hugetlb=on,hugetlbsize=2M,prealloc=on -machine memory-backend=ram"; }
@@ -36,6 +37,7 @@ sudo sysctl -qw net.ipv4.ip_forward=1
 sudo iptables -I FORWARD -i servers -j ACCEPT; sudo iptables -I FORWARD -o servers -j ACCEPT
 sudo iptables -t nat -A POSTROUTING -s $net.0/24 ! -o servers -j MASQUERADE
 
+if [ -z "${ALONE:-}" ]; then
 # The shared disk: a file that takes only the room it needs.
 truncate -s 192G pool.img
 sudo modprobe nvmet-tcp 2>/dev/null || { sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)" >/dev/null; sudo modprobe nvmet-tcp; }
@@ -45,6 +47,7 @@ sudo bash -euc '
   echo 1 > $s/attr_allow_any_host; echo -n "$2" > $s/namespaces/1/device_path; echo "$3" > $s/namespaces/1/device_nguid; echo 1 > $s/namespaces/1/enable
   echo tcp > ports/1/addr_trtype; echo ipv4 > ports/1/addr_adrfam; echo "$4" > ports/1/addr_traddr; echo 4420 > ports/1/addr_trsvcid
   ln -s $PWD/$s ports/1/subsystems/' - $subsystem "$dir/pool.img" "$nguid" $net.1
+fi
 
 # The servers.
 wait $downloads
@@ -66,6 +69,13 @@ server() { # NAME MEMORY ADDRESS...
 worker() { # NAME ADDRESS
   printf '[[worker]]\nname = "%s"\nssh = "ubuntu@%s"\nat = "%s"\n[worker.storage.target]\nhost_nqn = "nqn.2014-08.dev.transplant:%s"\nhost_id = "%s"\n' $1 $2 $2 $1 "$(cat /proc/sys/kernel/random/uuid)"
 }
+if [ -n "${ALONE:-}" ]; then
+  server old 8192M $net.6; scp -q "$here/virtax-up.sh" "ubuntu@$net.6:"
+  ssh "ubuntu@$net.6" 'bash virtax-up.sh && sudo install -m 755 ~/.local/bin/vx /usr/local/bin/vx && sudo install -m 600 ~/virtax/virtax.env /root/virtax.env'
+  key=$(ssh "ubuntu@$net.6" 'cat ~/virtax/.virtax-state/api-key'); [ -z "${GITHUB_ACTIONS:-}" ] || echo "::add-mask::$key"
+  echo "export OLD=$net.6 OLD_KEY=$HOME/.ssh/id_ed25519 OLD_PID=$dir/old.pid PATH=$HOME/.local/bin:\$PATH" > virtax.env
+  exit
+fi
 server front 1536M $net.4 $net.5 $net.10 & a=$!; server one 4608M $net.2 & b=$!
 if [ -n "${OLD:-}" ]; then server old 3072M $net.6 & else server two 4608M $net.3 & fi; c=$!; wait $a; wait $b; wait $c
 

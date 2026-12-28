@@ -20,7 +20,7 @@ cat ~/.ssh/id_ed25519.pub >> ~/.ssh/authorized_keys; chmod 700 ~/.ssh; chmod 600
 sudo systemctl start ssh   # which may take a moment to answer
 for try in $(seq 20); do ssh-keyscan -H "$addr" >> ~/.ssh/known_hosts 2>/dev/null && break; [ "$try" -lt 20 ]; sleep 1; done
 # Docker's FORWARD policy is DROP, and strict reverse path filtering loses the machines' packets.
-sudo sysctl -qw net.ipv4.conf.all.rp_filter=2
+echo net.ipv4.conf.all.rp_filter=2 | sudo tee /etc/sysctl.d/90-virtax.conf >/dev/null; sudo sysctl -qp /etc/sysctl.d/90-virtax.conf   # also after a restart
 sudo iptables -I FORWARD -s 10.64.0.0/10 -j ACCEPT; sudo iptables -I FORWARD -d 10.64.0.0/10 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
 [ -f cluster.toml ] || ./virtax-install init --example single-node >/dev/null
 sed -i "s/^version = \"latest\"/version = \"$version\"/; s/ubuntu@192\.0\.2\.10/$USER@$addr/; s/192\.0\.2\.10/$addr/g; s/^outside = .*/outside = \"$card\"/; s/^size = \"64GiB\"/size = \"${pool}GiB\"/" cluster.toml
