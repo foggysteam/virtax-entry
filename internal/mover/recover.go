@@ -50,17 +50,6 @@ func (j *journal) forward(ctx context.Context) error {
 
 var errNeverSpoke = errors.New("the machine ended right after the commit, and nothing was ever heard from the copy")
 
-// takeBack makes the original the owner again, although the move was committed, because nothing was ever heard from the copy. The
-// machine may say that it was released all the same. So the journal has to know better before the original runs, or whoever reads
-// it later, when the gate is gone, would believe the machine.
-func (j *journal) takeBack(ctx context.Context) error {
-	if err := j.Container.takeBack(ctx); err != nil {
-		return err
-	}
-	j.Step = "taken back"
-	return j.write()
-}
-
 // undo gives the connection back to the original and removes every trace of the move. It may be repeated, and it does not
 // matter how far the move had come, as long as it was not committed.
 func (j *journal) undo(ctx context.Context, say func(string, ...any)) error {
@@ -76,6 +65,14 @@ func (j *journal) undo(ctx context.Context, say func(string, ...any)) error {
 	}
 	if who.left() {
 		return errors.New("the move was committed: the copy has the connection, and the original may not have it back")
+	}
+	if j.Step == "commit" || j.Step == "release" {
+		// Nothing was ever heard from the copy, but the machine may say that it was released all the same. So the journal has to know
+		// better before the original runs. Whoever reads it later, when the gate is gone, would believe the machine.
+		j.Step = "taken back"
+		if err := j.write(); err != nil {
+			return err
+		}
 	}
 	i, err := inspect(ctx, c.ID)
 	gone := errors.Is(err, errNotThere)
@@ -239,7 +236,7 @@ func Recover(ctx context.Context, dir string, say func(string, ...any)) error {
 	say("%s: stopped after the commit. The copy goes on", c.Name)
 	if err := j.forward(ctx); errors.Is(err, errNeverSpoke) {
 		say("%s: %v. The original goes on", c.Name, err)
-		if err := j.takeBack(ctx); err != nil {
+		if err := c.takeBack(ctx); err != nil {
 			return err
 		}
 		return j.undo(ctx, say)

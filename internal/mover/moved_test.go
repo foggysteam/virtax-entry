@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -448,39 +449,48 @@ func (r refuses) RoundTrip(q *http.Request) (*http.Response, error) {
 // The machine ended after it had written down that the copy may speak, and was never heard. The original gets the connection back, and
 // then something fails. Whoever comes next must not believe the machine, which is up again by then: the original has gone on.
 func TestTakenBackAndCutOff(t *testing.T) {
-	for _, restarted := range []bool{false, true} {
-		d := newDocker(t, true)
-		j, v, a := committed(t, d)
-		ctx, c := t.Context(), &j.Container
-		v.keep(map[string][]thing{"machine": {{ID: "mch_1", Phase: "stopped", Labels: map[string]string{"transplant": "themark"}}}})
-		a.says["release"] = errors.New("no way")
-		good := docker.Transport
-		docker.Transport = refuses{good, "/update"}
-		err := Recover(ctx, c.dir(), t.Logf)
-		docker.Transport = good
-		if err == nil || c.gate(t) != "" {
-			t.Fatalf("this test shows nothing: %v, the gate says %q", err, c.gate(t))
-		}
-		v.keep(map[string][]thing{"machine": {{ID: "mch_1", Phase: "running", Labels: map[string]string{"transplant": "themark"}}}})
-		delete(a.says, "release")
-		if restarted {
-			now, err := readJournal(c.dir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			now.Boot = "the one before"
-			if err := now.write(); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if err := Recover(ctx, c.dir(), t.Logf); err != nil {
-			t.Error(err)
-		}
-		if who := c.gate(t); who != "" || !d.running() {
-			t.Errorf("restarted: %v. The original had the connection back. Now the gate says %q, and that it runs is %v", restarted, who, d.running())
-		}
-		if _, err := os.Stat(c.dir()); err == nil {
-			t.Error("the journal is still there")
+	for _, killed := range []bool{false, true} { // right after the gate was taken back, or only when the original has it again
+		for _, restarted := range []bool{false, true} {
+			t.Run(fmt.Sprintf("killed %v, restarted %v", killed, restarted), func(t *testing.T) {
+				d := newDocker(t, true)
+				j, v, a := committed(t, d)
+				ctx, c := t.Context(), &j.Container
+				v.keep(map[string][]thing{"machine": {{ID: "mch_1", Phase: "stopped", Labels: map[string]string{"transplant": "themark"}}}})
+				a.says["release"] = errors.New("no way")
+				if killed {
+					if err := c.takeBack(ctx); err != nil {
+						t.Fatal(err)
+					}
+				}
+				good := docker.Transport
+				docker.Transport = refuses{good, "/update"}
+				err := Recover(ctx, c.dir(), t.Logf)
+				docker.Transport = good
+				if err == nil || c.gate(t) != "" {
+					t.Fatalf("this test shows nothing: %v, the gate says %q", err, c.gate(t))
+				}
+				v.keep(map[string][]thing{"machine": {{ID: "mch_1", Phase: "running", Labels: map[string]string{"transplant": "themark"}}}})
+				delete(a.says, "release")
+				if restarted {
+					now, err := readJournal(c.dir())
+					if err != nil {
+						t.Fatal(err)
+					}
+					now.Boot = "the one before"
+					if err := now.write(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := Recover(ctx, c.dir(), t.Logf); err != nil {
+					t.Error(err)
+				}
+				if who := c.gate(t); who != "" || !d.running() {
+					t.Errorf("the original had the connection back. Now the gate says %q, and that it runs is %v", who, d.running())
+				}
+				if _, err := os.Stat(c.dir()); err == nil {
+					t.Error("the journal is still there")
+				}
+			})
 		}
 	}
 }
