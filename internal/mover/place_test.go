@@ -128,6 +128,17 @@ func TestNewNeighbourOfASleeper(t *testing.T) {
 		if at := web.asks("198.19.0.77", everybody); at != nil {
 			t.Errorf("restarted %v: %s answers for an address that nobody has", restarted, at)
 		}
+		if !restarted { // the network is made again under another name, and the journal says so
+			for _, bridge := range []string{"br-other", "br-tried"} {
+				j.Container.Links[0].Bridge = bridge
+				if err := j.write(); err != nil {
+					t.Fatal(err)
+				}
+				if at := web.asks("198.19.0.2", everybody); (at == nil) != (bridge == "br-other") {
+					t.Errorf("its network is on %s, and on br-tried a neighbour hears that it is at %q", bridge, at)
+				}
+			}
+		}
 		if c.waitedFor(ctx) {
 			t.Errorf("restarted %v: it would be woken for a question about its hardware address", restarted)
 		}

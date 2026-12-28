@@ -20,12 +20,6 @@ func (c *container) answerWho(ctx context.Context) error {
 	if err := unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &unix.Timeval{Usec: 200_000}); err != nil {
 		return err
 	}
-	at := map[int]link{}
-	for _, l := range c.links() {
-		if bridge, err := net.InterfaceByName(l.Bridge); err == nil {
-			at[bridge.Index] = l
-		}
-	}
 	for buf := make([]byte, 128); ctx.Err() == nil; {
 		n, from, err := unix.Recvfrom(fd, buf, 0)
 		if err == unix.EAGAIN || err == unix.EINTR {
@@ -34,14 +28,24 @@ func (c *container) answerWho(ctx context.Context) error {
 			return err
 		}
 		if ll, ok := from.(*unix.SockaddrLinklayer); ok && ll.Pkttype != unix.PACKET_OUTGOING {
-			if l, ours := at[ll.Ifindex]; ours {
-				if a := l.answer(buf[:n]); a != nil {
+			for i, l := range c.Links {
+				if a := l.answer(buf[:n]); a != nil && c.isOn(i, ll.Ifindex) {
 					unix.Sendto(fd, a, 0, &unix.SockaddrLinklayer{Ifindex: ll.Ifindex}) // or it asks again
 				}
 			}
 		}
 	}
 	return nil
+}
+
+// isOn says whether a network of the container has this device as its bridge now. docker compose may have made it again meanwhile.
+func (c *container) isOn(network, device int) bool {
+	j, err := readJournal(c.dir())
+	if err != nil || network >= len(j.Container.Links) {
+		return false
+	}
+	bridge, err := net.InterfaceByName(j.Container.Links[network].Bridge)
+	return err == nil && bridge.Index == device
 }
 
 // answer is the one to an ARP question for this link's address, or nil.

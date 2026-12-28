@@ -145,6 +145,11 @@ func Move(ctx context.Context, o Options) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	if !o.Fork {
+		if err := c.lendsNetwork(ctx); err != nil {
+			return nil, err
+		}
+	}
 	held, err := claim(c.dir(), 0)
 	if err != nil {
 		return nil, err

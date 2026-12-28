@@ -98,9 +98,6 @@ func examine(ctx context.Context, name string, copyShared bool) (*container, err
 			return nil, fmt.Errorf("%s cannot move: %s", name, no.why)
 		}
 	}
-	if err := lendsNetwork(ctx, i); err != nil {
-		return nil, fmt.Errorf("%s cannot move: %w", name, err)
-	}
 	if !copyShared {
 		if err := sharesFiles(ctx, i); err != nil {
 			return nil, fmt.Errorf("%s: %w", name, err)
@@ -240,7 +237,7 @@ func overlap(a, b string) bool {
 }
 
 // lendsNetwork finds a running container that is in this one's network (network_mode: service:NAME). It would stay behind without any.
-func lendsNetwork(ctx context.Context, i *inspected) error {
+func (c *container) lendsNetwork(ctx context.Context) error {
 	var others []struct {
 		Names      []string
 		HostConfig struct{ NetworkMode string }
@@ -249,8 +246,8 @@ func lendsNetwork(ctx context.Context, i *inspected) error {
 		return err
 	}
 	for _, o := range others {
-		if of, ok := strings.CutPrefix(o.HostConfig.NetworkMode, "container:"); ok && (of == i.ID || "/"+of == i.Name) {
-			return fmt.Errorf("the container %s is in its network, and would stay behind without one", strings.TrimPrefix(strings.Join(o.Names, " "), "/"))
+		if of, ok := strings.CutPrefix(o.HostConfig.NetworkMode, "container:"); ok && (of == c.ID || of == c.Name) {
+			return fmt.Errorf("%s cannot move: the container %s is in its network, and would stay behind without one", c.Name, strings.TrimPrefix(strings.Join(o.Names, " "), "/"))
 		}
 	}
 	return nil
