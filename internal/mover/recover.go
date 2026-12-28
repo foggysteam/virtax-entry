@@ -166,7 +166,7 @@ func Recover(ctx context.Context, dir string, say func(string, ...any)) error {
 	if err != nil {
 		return err
 	}
-	if j.Boot == bootID() && j.Mover != os.Getpid() && j.Since != "" && started(j.Mover) == j.Since {
+	if j.Boot == bootID() && j.Mover != os.Getpid() && j.Since != "" && Started(j.Mover) == j.Since {
 		say("%s: a move of it is under way", j.Container.Name)
 		return nil
 	}
@@ -382,6 +382,14 @@ func Unfinished(mover int) bool {
 	return slices.ContainsFunc(Journals(), func(dir string) bool {
 		j, err := readJournal(dir)
 		return err == nil && j.Mover == mover && j.Step != "done"
+	})
+}
+
+// Moved says whether a move had ended well before the process that did it was gone. The number alone could be that of an earlier one.
+func Moved(mover int, since string) bool {
+	return slices.ContainsFunc(Journals(), func(dir string) bool {
+		j, err := readJournal(dir)
+		return err == nil && j.Mover == mover && j.Since == since && j.Step == "done"
 	})
 }
 

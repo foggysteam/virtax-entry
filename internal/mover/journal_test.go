@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -37,7 +38,7 @@ func TestKilledButStuck(t *testing.T) {
 		t.Fatal(err)
 	}
 	time.Sleep(200 * time.Millisecond)
-	if started(stuck.Process.Pid) == "" {
+	if Started(stuck.Process.Pid) == "" {
 		t.Fatal("a process that waits for its disk counts as dead")
 	}
 	stuck.Process.Kill()
@@ -45,7 +46,7 @@ func TestKilledButStuck(t *testing.T) {
 	if raw, _ := os.ReadFile(filepath.Join("/proc", strconv.Itoa(stuck.Process.Pid), "stat")); len(raw) == 0 {
 		t.Fatal("it ended at once: this test shows nothing")
 	}
-	if since := started(stuck.Process.Pid); since != "" {
+	if since := Started(stuck.Process.Pid); since != "" {
 		t.Fatalf("a killed process counts as alive, since %s", since)
 	}
 }
@@ -101,5 +102,27 @@ func TestOwnerWhenTheGateIsGone(t *testing.T) {
 	j.Step = "commit"
 	if who, err := j.owner(context.Background()); err == nil {
 		t.Errorf("nobody could say it, and still: %s", who)
+	}
+}
+
+// The process that did a move can be killed when all is done. Whoever watched over it must not say that the move failed, nor take an
+// earlier move for it that had the same number.
+func TestMovedBeforeItsEnd(t *testing.T) {
+	keepsJournalsIn(t)
+	j := journal{Container: container{ID: strings.Repeat("d", 64)}, Mover: 4711, Since: "88", Step: "release"}
+	if err := os.Mkdir(j.Container.dir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, x := range []struct {
+		step, since string
+		moved       bool
+	}{{"release", "88", false}, {"done", "88", true}, {"done", "99", false}} {
+		j.Step = x.step
+		if err := j.write(); err != nil {
+			t.Fatal(err)
+		}
+		if got := Moved(4711, x.since); got != x.moved {
+			t.Errorf("%+v: %v", x, got)
+		}
 	}
 }

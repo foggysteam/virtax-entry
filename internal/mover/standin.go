@@ -171,7 +171,7 @@ func (c *container) takeAddress(ctx context.Context, l link, say func(string, ..
 			return again, fmt.Errorf("the container %s has its address %s, and asks for it by its own settings", name, l.ip())
 		}
 		// Nothing may keep it off its network, not even the end of this program. So it is written down first.
-		off := offline{Container: id, Name: name, Network: l.Network, By: os.Getpid(), Since: started(os.Getpid()),
+		off := offline{Container: id, Name: name, Network: l.Network, By: os.Getpid(), Since: Started(os.Getpid()),
 			Settings: map[string]any{"Aliases": end.Aliases, "Links": end.Links, "DriverOpts": end.DriverOpts, "GwPriority": end.GwPriority}}
 		if err := off.write(); err != nil {
 			return again, err
@@ -242,7 +242,7 @@ func online(ctx context.Context, say func(string, ...any)) error {
 	var errs []error
 	for _, note := range notes {
 		var o offline
-		if raw, err := os.ReadFile(note); err != nil || json.Unmarshal(raw, &o) != nil || len(o.Container) < 12 || o.Since == started(o.By) {
+		if raw, err := os.ReadFile(note); err != nil || json.Unmarshal(raw, &o) != nil || len(o.Container) < 12 || o.Since == Started(o.By) {
 			continue
 		}
 		written, err := os.Stat(note)

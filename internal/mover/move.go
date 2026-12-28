@@ -167,7 +167,7 @@ func Move(ctx context.Context, o Options) (*Result, error) {
 		return nil, errors.Join(fmt.Errorf("%s: %w", c.Name, err), c.remove())
 	}
 	m := &move{Options: o, c: c, files: mirror.NewSender(trees...), mapped: map[mirror.Place]bool{}}
-	m.j = &journal{Container: *c, Boot: bootID(), Mover: os.Getpid(), Since: started(os.Getpid())}
+	m.j = &journal{Container: *c, Boot: bootID(), Mover: os.Getpid(), Since: Started(os.Getpid())}
 	if err := m.j.write(); err != nil { // before there is anything that somebody would have to clean up
 		return nil, errors.Join(err, c.remove())
 	}
@@ -463,7 +463,9 @@ func (m *move) run(ctx context.Context) error {
 	if c.Service != "" {
 		say("docker compose does not know that yet. Before its next down or up, mark %s as moved in the compose file, as the README shows", strings.Split(c.Service, "/")[1])
 	}
-	return m.j.write()
+	err = m.j.write()
+	die("done", "after")
+	return err
 }
 
 func pathTo(ctx context.Context, address string) (self, device string, err error) {

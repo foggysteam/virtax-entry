@@ -518,7 +518,7 @@ func abandon(ctx context.Context, label string) error {
 // making notes that this process is about to make something in virtax that nobody can find by a name before it is complete. If it is
 // killed, Tidy removes what has that label. made ends that.
 func making(label string) error {
-	return note(label, fmt.Sprintf("%d %s", os.Getpid(), started(os.Getpid())))
+	return note(label, fmt.Sprintf("%d %s", os.Getpid(), Started(os.Getpid())))
 }
 
 // onlyPorts comes before a label if the rest that has it is to stay.
@@ -541,7 +541,7 @@ func Tidy(ctx context.Context, say func(string, ...any)) error {
 			continue // it is complete by now
 		}
 		pid, since, _ := strings.Cut(string(raw), " ")
-		if n, _ := strconv.Atoi(pid); n > 0 && started(n) == since {
+		if n, _ := strconv.Atoi(pid); n > 0 && Started(n) == since {
 			continue // somebody is about to make it
 		}
 		if _, err := os.Stat(note); err != nil {

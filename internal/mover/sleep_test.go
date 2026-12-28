@@ -130,7 +130,7 @@ func TestWatchEnds(t *testing.T) {
 	}
 	defer held.Close()
 	defer os.RemoveAll(c.dir())
-	j := journal{Container: c, Boot: bootID(), Step: "files", Mover: other.Process.Pid, Since: started(other.Process.Pid)}
+	j := journal{Container: c, Boot: bootID(), Step: "files", Mover: other.Process.Pid, Since: Started(other.Process.Pid)}
 	if err := j.write(); err != nil {
 		t.Fatal(err)
 	}

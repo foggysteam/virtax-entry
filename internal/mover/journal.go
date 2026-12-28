@@ -39,10 +39,10 @@ type journal struct {
 	runs time.Time // since when the original goes on, after undo
 }
 
-// started says when a process started, in the kernel's words, or nothing if there is none. With the number it makes sure
+// Started says when a process started, in the kernel's words, or nothing if there is none. With the number it makes sure
 // that a process is still the same one. One that was killed may be there for some time yet, while the kernel ends what it was
 // doing, such as a write to a slow disk. It counts as gone.
-func started(pid int) string {
+func Started(pid int) string {
 	raw, _ := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
 	f := strings.Fields(string(raw[strings.LastIndexByte(string(raw), ')')+1:]))
 	if len(f) < 20 || f[0] == "Z" {
@@ -155,7 +155,7 @@ func lock(dir string, wait time.Duration) (*holding, error) {
 			if unix.Fstat(fd, &mine) == nil && unix.Stat(path, &now) == nil && mine.Ino == now.Ino && mine.Dev == now.Dev {
 				held := &holding{os.NewFile(uintptr(fd), path)}
 				held.Truncate(0)
-				held.WriteAt(fmt.Appendf(nil, "%d %s", os.Getpid(), started(os.Getpid())), 0)
+				held.WriteAt(fmt.Appendf(nil, "%d %s", os.Getpid(), Started(os.Getpid())), 0)
 				return held, nil
 			}
 			unix.Close(fd)
@@ -209,7 +209,7 @@ func worked(dir string) bool {
 	raw, _ := os.ReadFile(filepath.Join(dir, "lock"))
 	pid, since, _ := strings.Cut(string(raw), " ")
 	n, _ := strconv.Atoi(pid)
-	return n > 0 && since != "" && started(n) == since
+	return n > 0 && since != "" && Started(n) == since
 }
 
 // holders are the processes that have the lock file open.

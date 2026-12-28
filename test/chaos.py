@@ -210,7 +210,7 @@ def trial(world, how, when, guard=True, late=False):
     if how == "step":
         if move.returncode != (3 if guard else -signal.SIGKILL):
             wrong.append(f"the move ended with {move.returncode} before it came to {when}")
-        if (owner == "moved") != (when in ("commit:after", "release:before", "release:after")):
+        if (owner == "moved") != (when in ("commit:after", "release:before", "release:after", "done:after")):
             wrong.append(f"{owner} has the connection after a kill at {when}")
     elif how in ("mid-dump", "mid-round") and trial.hit:
         # A process that has just ended can be killed as well, until its parent has collected it, and then nothing was hit. The
@@ -251,7 +251,8 @@ def trial(world, how, when, guard=True, late=False):
 trial.count, plan = 0, []
 if a.steps:
     plan += [("step", f"{s}:{w}", g) for s in STEPS for w in ("before", "after") for g in (True, False)]
-    plan += [("step", "memory:stopped", g) for g in (True, False)]  # when CRIU has stopped the container, and asks whether the disk is done
+    # When CRIU has stopped the container, and asks whether the disk is done. And when all is over, but for the end of the process.
+    plan += [("step", s, g) for s in ("memory:stopped", "done:after") for g in (True, False)]
 hows = ["worker", "mover and guard", "criu", "mid-dump", "mid-round", "all of it", "stop", "stop in a round", "stop in the last copy", "stop all of it", "the machine", "the agent"]
 hows = [h for h in hows if h.startswith(a.only)]
 world = World(workers=a.workers)

@@ -393,6 +393,7 @@ func guard(self string) error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
+	since := mover.Started(cmd.Process.Pid)
 	go func() {
 		for s := range signals {
 			cmd.Process.Signal(s)
@@ -406,6 +407,10 @@ func guard(self string) error {
 	tell := say(time.Now())
 	if !ended.Exited() {
 		tell("the mover was killed: %v", ended)
+	}
+	if !ended.Exited() && mover.Moved(cmd.Process.Pid, since) {
+		tell("the move had ended well before that")
+		os.Exit(3)
 	}
 	if !mover.Unfinished(cmd.Process.Pid) {
 		os.Exit(1) // it has said why, and has cleaned up, or it had not begun
