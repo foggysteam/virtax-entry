@@ -159,8 +159,12 @@ func TestNewNeighbourOfASleeper(t *testing.T) {
 		if c.waitedFor(ctx) {
 			t.Errorf("restarted %v: it would be woken for a question about its hardware address", restarted)
 		}
-		if web.connects("198.19.0.2", own); !strings.Contains(v.asked(), "machine wake") {
-			t.Errorf("restarted %v: a neighbour connects, and nobody wakes it", restarted)
+		web.connects("198.19.0.2", own)
+		for began := time.Now(); !strings.Contains(v.asked(), "machine wake"); time.Sleep(20 * time.Millisecond) {
+			if time.Since(began) > 10*time.Second {
+				t.Errorf("restarted %v: a neighbour connects, and nobody wakes it", restarted)
+				break
+			}
 		}
 		stop()
 		t.Log("the night ended:", <-ended) // there is no machine here that could wake up
