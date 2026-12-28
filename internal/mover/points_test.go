@@ -2,6 +2,7 @@ package mover
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,7 +10,6 @@ import (
 )
 
 func TestPool(t *testing.T) {
-	const gib = 1 << 30
 	var p pool // as vx cluster pool --json says it
 	if err := json.Unmarshal([]byte(`{"volumes": [{"volume": "a", "size": 8589934592, "used": 4294967296, "by": []}, {"volume": "b", "size": 4294967296, "used": 1073741824}], "reserve": 3221225472}`), &p); err != nil {
 		t.Fatal(err)
@@ -20,11 +20,17 @@ func TestPool(t *testing.T) {
 	if err := p.takes(4*gib, "this"); err == nil || !strings.Contains(err.Error(), "7.0 GiB are free, this may take 4.0 GiB, and once no more than 3.0 GiB") {
 		t.Error("exactly what is kept is too little:", err)
 	}
+	if err := p.lasts(gib); err != nil { // 7 are free, 3 are kept, and twice what was lost would leave 2
+		t.Error(err)
+	}
+	if err := p.lasts(2 * gib); err == nil || !strings.Contains(err.Error(), "only 7.0 GiB are free") {
+		t.Error("the next look would come too late:", err)
+	}
 	p.Volumes[0].Used = 9 * gib // it may count what it is about to give back
 	if p.takes(1, "this") == nil {
 		t.Error("a pool with nothing free takes more")
 	}
-	if err := (pool{}).takes(gib, "this"); err != nil {
+	if err := errors.Join((pool{}).takes(gib, "this"), (pool{}).lasts(gib)); err != nil {
 		t.Error("a virtax that says nothing stops somebody:", err)
 	}
 }

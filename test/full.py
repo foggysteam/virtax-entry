@@ -78,16 +78,40 @@ settled()
 spare, spare_disk = filler("full-spare", 3000)
 settled()
 sh(f"vx machine stop {spare} --force --wait; vx machine remove {spare}")
-full, full_disk = filler("full", int((settled() - kept - 1.5) * 1024))
+full, full_disk = filler("full", int((settled() - kept - 2) * 1024))
 settled()
 
-# It fills up while a move is on its way, after that has looked whether there is room.
+
+def begun():
+    """A move that has looked whether there is room, and waits before it copies the files."""
+    move = subprocess.Popen([a.transplant, "move", "ledger"], env=dict(os.environ, TRANSPLANT_WORKER="1", TRANSPLANT_HALT="files:before"), stderr=subprocess.PIPE, text=True)
+    while open(f"/proc/{move.pid}/stat").read().rsplit(")", 1)[1].split()[0] != "T":
+        if move.poll() is not None:
+            raise SystemExit(f"the move did not get to its files: {move.communicate()[1]}")
+        time.sleep(0.02)
+    return move
+
+
+# During a move somebody else takes nearly all that is left. The move ends while there is still room, and leaves nothing.
 world = World()
-halted = subprocess.Popen([a.transplant, "move", "ledger"], env=dict(os.environ, TRANSPLANT_WORKER="1", TRANSPLANT_HALT="files:before"), stderr=subprocess.PIPE, text=True)
-while open(f"/proc/{halted.pid}/stat").read().rsplit(")", 1)[1].split()[0] != "T":
-    if halted.poll() is not None:
-        raise SystemExit(f"the move did not get to its files: {halted.communicate()[1]}")
-    time.sleep(0.02)
+halted = begun()
+more, more_disk = filler("full-more", int((settled() - kept - 0.1) * 1024), size=None)
+left = settled()
+print(f"the pool is nearly full: {left:.1f} GiB are left, and virtax keeps {kept:.1f} of them", flush=True)
+began = time.monotonic()
+os.kill(halted.pid, signal.SIGCONT)
+said = halted.communicate()[1].strip().splitlines()[-1]
+took = time.monotonic() - began
+machines = [m["name"] for m in json.loads(sh("vx machine list --json"))["machines"] if m["name"].startswith("ledger")]
+last = world.end()
+check(halted.returncode == 1 and "too little room" in said and took < 30 and not machines and json.loads(sh(f"{a.transplant} status")) == [], f"the move ends before the pool is full, after {took:.0f} s, and nothing is left of it: {said} {machines}")
+check(not last["wrong"] and last["last"] == os.uname().release and last["longest_ms"] < 1500, f"the original goes on: {last['answered']} requests, longest wait {last['longest_ms']} ms, {last['wrong'] or 'none lost'}")
+sh(f"vx machine stop {more} --force --wait; vx machine remove {more}; vx disk remove {more_disk}")
+settled()
+
+# The same, but the pool is full before the move can see it.
+world = World()
+halted = begun()
 sh(f"vx machine exec {full} --no-terminal -- sh -c 'dd if=/dev/urandom of=/more bs=1M count=999999 >/dev/null 2>&1 &'")
 left = settled()
 print(f"the pool is full: {left:.1f} GiB are left, and virtax keeps them for new disks", flush=True)
@@ -95,7 +119,7 @@ began = time.monotonic()
 os.kill(halted.pid, signal.SIGCONT)
 said = " | ".join(halted.communicate()[1].strip().splitlines()[-2:])
 took = time.monotonic() - began
-check(halted.returncode == 1 and "storage pool full" in said and took < 180, f"the move gives up after {took:.0f} s: {said}")
+check(halted.returncode == 1 and "storage pool" in said and took < 180, f"the move gives up after {took:.0f} s: {said}")
 began = time.monotonic()
 r = subprocess.run([a.transplant, "move", "ledger"], capture_output=True, text=True)
 took = time.monotonic() - began

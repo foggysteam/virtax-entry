@@ -372,18 +372,37 @@ var (
 	errWriting = errors.New("the memory of another container is being written down right now. Try again in a moment")
 )
 
-// takes says whether the pool can hold this much more, and what is wrong if not.
-func (p pool) takes(more uint64, what string) error {
+const gib = 1 << 30
+
+func (p pool) free() (free uint64, known bool) {
 	var size, used uint64
 	for _, v := range p.Volumes {
 		size, used = size+v.Size, used+v.Used
 	}
-	if size == 0 || used+more+p.Reserve < size {
+	return size - min(used, size), size > 0
+}
+
+// takes says whether the pool can hold this much more, and what is wrong if not.
+func (p pool) takes(more uint64, what string) error {
+	free, known := p.free()
+	if !known || more+p.Reserve < free {
 		return nil
 	}
-	const gib = 1 << 30
 	return fmt.Errorf("%w: %.1f GiB are free, %s may take %.1f GiB, and once no more than %.1f GiB are left, everything that machines write waits. vx cluster pool shows it",
-		errFull, float64(size-min(used, size))/gib, what, float64(more)/gib, float64(p.Reserve)/gib)
+		errFull, float64(free)/gib, what, float64(more)/gib, float64(p.Reserve)/gib)
+}
+
+// spare is what a move leaves of the pool, so that it can still end, and take its machine away again.
+const spare = gib / 4
+
+// lasts says whether the pool will still have room when somebody looks again. Since the last look it lost this much.
+func (p pool) lasts(lost uint64) error {
+	free, known := p.free()
+	if !known || p.Reserve+spare+2*lost < free {
+		return nil
+	}
+	return fmt.Errorf("%w: only %.1f GiB are free, and once no more than %.1f GiB are left, everything that machines write waits. So this ends before that. vx cluster pool shows it",
+		errFull, float64(free)/gib, float64(p.Reserve)/gib)
 }
 
 // room makes sure that the memory of the container's machine can be written down. That may use what virtax keeps for what is

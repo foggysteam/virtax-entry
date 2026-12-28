@@ -505,8 +505,9 @@ func size(bytes int64) string {
 	return fmt.Sprintf("%d MiB", bytes>>20)
 }
 
-// watch makes sure, until it is told to stop, that the machine lives and that its disk still does what it is asked. virtax
-// lets writes wait without an end while its storage pool has no room.
+// watch makes sure, until it is told to stop, that the machine lives, that its disk still does what it is asked, and that virtax's
+// storage pool does not fill up. Without room there, virtax lets the writes of all its machines wait without an end, also of those that
+// have nothing to do with this move.
 func (m *move) watch(ctx context.Context) (watched context.Context, stop func()) {
 	watched, dead := context.WithCancelCause(ctx)
 	asking, enough := context.WithCancel(watched)
@@ -518,6 +519,22 @@ func (m *move) watch(ctx context.Context) (watched context.Context, stop func())
 				dead(err)
 			} else if now.Stuck > time.Minute {
 				dead(fmt.Errorf("the machine's disk has not finished anything for %s. Is virtax's storage pool full? vx node list --json shows poolFree", now.Stuck.Round(time.Second)))
+			}
+			select {
+			case <-asking.Done():
+			case <-time.After(time.Second):
+			}
+		}
+	})
+	all.Go(func() {
+		for last := uint64(0); asking.Err() == nil; {
+			var p pool
+			if vx(asking, &p, "cluster", "pool") == nil {
+				free, _ := p.free()
+				if err := p.lasts(max(last, free) - free); err != nil {
+					dead(err)
+				}
+				last = free
 			}
 			select {
 			case <-asking.Done():
