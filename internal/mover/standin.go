@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -53,9 +54,18 @@ func (c *container) standIn(ctx context.Context, say func(string, ...any)) error
 	if len(c.Links) == 0 {
 		return nil
 	}
-	if i, err := inspect(ctx, c.standInName()); err == nil && i.State.Running && c.sameAddresses(i) {
+	i, err := inspect(ctx, c.standInName())
+	if err != nil && !errors.Is(err, errNotThere) {
+		return err
+	}
+	there := i.State.Running && c.sameAddresses(i)
+	if there && (len(c.Opened) == 0 || len(i.HostConfig.PortBindings) > 0) {
 		return nil
-	} else if err != nil && !errors.Is(err, errNotThere) {
+	}
+	// Whoever makes a stack with a new network may be about to start another container in this one's place, and that has to find the
+	// ports free, or docker compose does not start the rest either. So the ports wait until it has come and gone.
+	awaited, err := c.awaited(ctx)
+	if err != nil || awaited && there {
 		return err
 	}
 	if err := discard(ctx, c.standInName()); err != nil {
@@ -72,15 +82,39 @@ func (c *container) standIn(ctx context.Context, say func(string, ...any)) error
 			return err
 		}
 	}
-	err = c.takePlace(ctx, image, c.Opened)
-	if err != nil && len(c.Opened) > 0 {
-		say("%s: its ports stay closed: %v", c.Name, err)
-		err = c.takePlace(ctx, image, nil)
+	ports := c.Opened
+	if awaited {
+		ports = nil
 	}
-	if err == nil {
+	closed := c.takePlace(ctx, image, ports)
+	if closed != nil && len(ports) > 0 {
+		closed = fmt.Errorf("its ports stay closed for now: %w", closed)
+		if err := c.takePlace(ctx, image, nil); err != nil {
+			return errors.Join(closed, err)
+		}
+	}
+	if closed == nil || len(ports) > 0 {
 		say("%s: in Docker the container %s keeps its address, names and ports from now on", c.Name, c.standInName())
 	}
-	return err
+	return closed
+}
+
+// awaited says whether docker compose has just made one of its networks, and has not had the time to start its stack. It fails if one
+// is not there, so that nobody is taken off the others for nothing.
+func (c *container) awaited(ctx context.Context) (bool, error) {
+	var newest time.Time
+	for _, l := range c.Links {
+		var network struct{ Created time.Time }
+		if err := engine(ctx, "GET", "/networks/"+l.Network, nil, &network); err != nil {
+			return false, fmt.Errorf("its network %s: %w", l.Network, err)
+		}
+		if network.Created.After(newest) && l.Network != "bridge" {
+			newest = network.Created
+		}
+	}
+	came, _ := shutOutAt.Load(c.ID)
+	last, _ := came.(time.Time)
+	return c.Service != "" && time.Since(newest) < 30*time.Second && last.Before(newest) && Watched(), nil
 }
 
 // takeAddress takes a container's address on one network from whoever got it from Docker meanwhile, and says how to connect
@@ -121,6 +155,8 @@ func (c *container) takeAddress(ctx context.Context, l link, say func(string, ..
 		die("neighbour", "after")
 		return func() {
 			if err := off.end(context.WithoutCancel(ctx)); err != nil {
+				off.By = 0 // so that the watcher tries again
+				off.write()
 				say("%s is off its network. Run: docker network connect %s %s. %v", name, l.Network, name, err)
 			} else {
 				say("%s had got the address of %s from Docker, %s, and has another one now", name, c.Name, l.ip())
@@ -346,7 +382,7 @@ func (c *container) keepOut(ctx context.Context, say func(string, ...any)) (ther
 }
 
 // shutOut is for a container that runs on the files from before the move. Whoever writes to it loses that, so it is off its networks at
-// once. Then it is stopped. But docker compose may wait for it before it starts the rest of the stack, and it can see first that it runs.
+// once. Then it is stopped. But docker compose may wait for it before it starts the rest of the stack, so it gets two minutes for that.
 func (c *container) shutOut(ctx context.Context, i *inspected, why string, say func(string, ...any)) error {
 	var off []error
 	for network := range i.NetworkSettings.Networks {
@@ -356,9 +392,11 @@ func (c *container) shutOut(ctx context.Context, i *inspected, why string, say f
 	}
 	if len(off) == 0 && len(i.NetworkSettings.Networks) > 0 {
 		triedBefore.Delete(c.ID) // its address and its ports are free now
+		shutOutAt.Store(c.ID, time.Now())
 	}
-	if len(off) == 0 && service(i.Config.Labels) != "" && i.fresh(time.Now()) && Watched() {
-		say("%s: %s, with the files from before the move. Nobody reaches that one any more, and it is stopped soon", c.Name, why)
+	if until := i.State.StartedAt.Add(2 * time.Minute); len(off) == 0 && service(i.Config.Labels) != "" && time.Now().Before(until) && Watched() {
+		runsUntil.Store(until.Add(10 * time.Second).UnixNano())
+		say("%s: %s, with the files from before the move. Nobody reaches that one any more, and it is stopped once docker compose has started the rest", c.Name, why)
 		return nil
 	}
 	if err := engine(ctx, "POST", "/containers/"+i.ID+"/stop?t=2", nil, nil); err != nil {
@@ -366,23 +404,6 @@ func (c *container) shutOut(ctx context.Context, i *inspected, why string, say f
 	}
 	say("%s: %s, with the files from before the move. That one is stopped, because %s has moved", c.Name, why, c.Name)
 	return nil
-}
-
-// fresh says that docker compose may not have seen yet that a container runs, or is healthy if it says so itself.
-func (i *inspected) fresh(now time.Time) bool {
-	since, health := i.State.StartedAt, i.State.Health
-	if health.Status == "starting" {
-		return now.Sub(since) < 2*time.Minute
-	}
-	good := 0
-	for _, check := range slices.Backward(health.Log) {
-		if check.ExitCode != 0 {
-			break
-		}
-		since = check.End
-		good++
-	}
-	return good < 5 && now.Sub(since) < 5*time.Second // Docker keeps no more than five
 }
 
 // guardPlace lets a stand-in take the original's place in Docker. That takes others off the network for a moment, so it is not tried
@@ -401,6 +422,8 @@ func (c *container) guardPlace(ctx context.Context, say func(string, ...any)) er
 }
 
 var (
-	triedBefore sync.Map   // by container, when to try again
-	placing     sync.Mutex // on Docker's own bridge two stand-ins at once would take each other's address
+	triedBefore sync.Map     // by container, when to try again
+	shutOutAt   sync.Map     // by container, when another one was last found in its place
+	runsUntil   atomic.Int64 // when the last of those is to be stopped, so somebody has to be there then
+	placing     sync.Mutex   // on Docker's own bridge two stand-ins at once would take each other's address
 )

@@ -24,12 +24,11 @@ import (
 // fakeDocker takes the place of the Docker engine. It has one network and the old copy, which may run again.
 type fakeDocker struct {
 	sync.Mutex
-	runs    bool
-	off     bool              // its network
-	began   time.Time         // when it started
-	labels  map[string]string // those of docker compose
-	healthy string            // what its own check says
-	events  chan struct{}
+	runs   bool
+	off    bool              // its network
+	began  time.Time         // when it started
+	labels map[string]string // those of docker compose
+	events chan struct{}
 }
 
 func (d *fakeDocker) start() {
@@ -70,7 +69,7 @@ func newDocker(t *testing.T, runs bool) *fakeDocker {
 				networks = nil
 			}
 			json.NewEncoder(w).Encode(map[string]any{"Id": strings.Repeat("e", 64), "Name": "/tried", "Config": map[string]any{"Labels": d.labels}, "NetworkSettings": map[string]any{"Networks": networks},
-				"State": map[string]any{"Running": d.runs, "Pid": 4242, "StartedAt": d.began, "Health": map[string]any{"Status": d.healthy}}})
+				"State": map[string]any{"Running": d.runs, "Pid": 4242, "StartedAt": d.began}})
 		case path == "/containers/json":
 			w.Write([]byte("[]"))
 		default:
@@ -109,6 +108,7 @@ func hasMoved(t *testing.T, device string) (*journal, fakeVirtax, *fakeAgent) {
 		}
 		nft(ctx, c.noTables())
 		run.Out(ctx, "nft", "delete", "table", "bridge", c.table())
+		os.RemoveAll("/run/transplant/br-tried")
 	}
 	clear()
 	t.Cleanup(clear)
@@ -124,13 +124,23 @@ func hasMoved(t *testing.T, device string) (*journal, fakeVirtax, *fakeAgent) {
 	return j, v, a
 }
 
-// mayWait skips a test of a quiet gate where the kernel's settings cannot be changed, as in an ordinary container.
+// mayWait lets a gate be quiet: the kernel's settings for that are files of the test, because a container may not change the real ones.
 func mayWait(t *testing.T) {
-	f, err := os.OpenFile("/proc/sys/net/ipv4/neigh/br-tried/mcast_solicit", os.O_WRONLY, 0)
-	if err != nil {
-		t.Skip(err)
+	was := neighbours
+	neighbours = t.TempDir() + "/"
+	t.Cleanup(func() { neighbours = was })
+	if err := errors.Join(os.Mkdir(neighbours+"br-tried", 0o700), os.WriteFile(neighbours+"br-tried/mcast_solicit", []byte("3\n"), 0o600)); err != nil {
+		t.Fatal(err)
 	}
-	f.Close()
+}
+
+// somebodyWatches is transplant watch, as far as others can tell.
+func somebodyWatches(t *testing.T) {
+	watch, err := watching(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { watch.Close() })
 }
 
 // fillDisk lets no journal be written any more, until the function that it returns is called.
@@ -168,13 +178,9 @@ func TestOldCopyWhileThereIsNoWay(t *testing.T) {
 // docker compose starts the rest of a stack once the old copy is healthy. Until then it runs on, but nobody reaches it.
 func TestComposeWaitsForTheOldCopy(t *testing.T) {
 	j, _, _ := hasMoved(t, "virtax-try")
-	watch, err := watching(0) // somebody comes back to stop it
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer watch.Close()
+	somebodyWatches(t)
 	d := newDocker(t, true)
-	d.began, d.healthy = time.Now(), "starting"
+	d.began = time.Now().Add(-110 * time.Second)
 	d.labels = map[string]string{"com.docker.compose.project": "tried", "com.docker.compose.service": "db", "com.docker.compose.container-number": "1"}
 	look := func() {
 		t.Helper()
@@ -183,44 +189,26 @@ func TestComposeWaitsForTheOldCopy(t *testing.T) {
 	if look(); !d.off || !d.runs {
 		t.Errorf("it is off its network: %v. It runs: %v", d.off, d.runs)
 	}
-	d.healthy = "healthy"
-	if look(); !d.runs {
-		t.Error("it was stopped before docker compose can have seen it")
-	}
-	d.began = time.Now().Add(-6 * time.Second)
+	d.began = time.Now().Add(-121 * time.Second)
 	if look(); d.runs {
 		t.Error("it runs on")
 	}
 }
 
-func TestFresh(t *testing.T) {
-	now := time.Now()
-	for _, x := range []struct {
-		started int // seconds ago
-		status  string
-		checks  []int // when they ended, seconds ago. Those that failed are negative
-		fresh   bool
-	}{
-		{1, "", nil, true},
-		{6, "", nil, false},
-		{60, "starting", []int{-9, -4}, true},
-		{130, "starting", []int{-9, -4}, false},
-		{60, "healthy", []int{-9, -4, 3}, true},
-		{60, "healthy", []int{-9, 8, 3}, false},
-		{60, "healthy", []int{4, 3, 2, 1, 0}, false}, // it may have been so for long
-		{60, "unhealthy", []int{-9, -4, -1}, false},
-	} {
-		var i inspected
-		i.State.StartedAt, i.State.Health.Status = now.Add(-time.Duration(x.started)*time.Second), x.status
-		for _, ago := range x.checks {
-			i.State.Health.Log = append(i.State.Health.Log, struct {
-				End      time.Time
-				ExitCode int
-			}{now.Add(-time.Duration(max(ago, -ago)) * time.Second), max(-ago, 0)})
-		}
-		if i.fresh(now) != x.fresh {
-			t.Errorf("%+v", x)
-		}
+// Somebody works on the container, as transplant back does, perhaps for minutes. Nobody may reach the old copy meanwhile either.
+func TestOldCopyWhileSomebodyWorks(t *testing.T) {
+	j, _, _ := hasMoved(t, "virtax-try")
+	d := newDocker(t, true)
+	held, err := lock(j.Container.dir(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	if err := Recover(t.Context(), j.Container.dir(), t.Logf); err != nil {
+		t.Error(err)
+	}
+	if d.running() || !d.off {
+		t.Errorf("the old copy is off its network: %v. It runs: %v", d.off, d.running())
 	}
 }
 
@@ -415,11 +403,13 @@ func TestTidyAndAFinishedFork(t *testing.T) {
 	keepsJournalsIn(t)
 	v := newVirtax(t, map[string][]thing{
 		"machine": {{ID: "mch_a", Labels: map[string]string{"transplant-fork": "a"}}, {ID: "mch_b", Labels: map[string]string{"transplant-fork": "b"}}},
-		"point":   {{ID: "pnt_a", Labels: map[string]string{"transplant-fork": "a"}}},
-		"port":    {{ID: "prt_c", Labels: map[string]string{"transplant": "c"}}},
-		"disk":    {{ID: "dsk_c", Labels: map[string]string{"transplant": "c"}}},
+		"point": { // the second one was taken by somebody else of the first machine, and has got its label from virtax
+			{ID: "pnt_a", Labels: map[string]string{"transplant-passing": "a"}}, {ID: "pnt_theirs", Labels: map[string]string{"transplant-fork": "a"}},
+		},
+		"port": {{ID: "prt_c", Labels: map[string]string{"transplant": "c"}}},
+		"disk": {{ID: "dsk_c", Labels: map[string]string{"transplant": "c"}}},
 	})
-	if err := errors.Join(note("transplant-fork=a", "999999999 1"), making("transplant-fork=b"), note(onlyPorts+"transplant=c", "")); err != nil {
+	if err := errors.Join(note("transplant-fork=a", "999999999 1"), note(passing+"a", "999999999 1"), making("transplant-fork=b"), note(onlyPorts+"transplant=c", "")); err != nil {
 		t.Fatal(err)
 	}
 	// While what is left of a is removed, b is completed.
@@ -432,7 +422,7 @@ func TestTidyAndAFinishedFork(t *testing.T) {
 	if err := Tidy(t.Context(), t.Logf); err != nil {
 		t.Error(err)
 	}
-	if now := v.there(); len(now["machine"]) != 1 || now["machine"][0].ID != "mch_b" || len(now["point"]) != 0 || len(now["port"]) != 0 || len(now["disk"]) != 1 {
+	if now := v.there(); len(now["machine"]) != 1 || now["machine"][0].ID != "mch_b" || len(now["point"]) != 1 || now["point"][0].ID != "pnt_theirs" || len(now["port"]) != 0 || len(now["disk"]) != 1 {
 		t.Errorf("there is: %+v", now)
 	}
 	if left, _ := filepath.Glob(filepath.Join(journals, "left", "*")); len(left) != 0 {

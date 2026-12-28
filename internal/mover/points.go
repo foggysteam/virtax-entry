@@ -441,10 +441,16 @@ func whoHas(ctx context.Context, address string) string {
 	return ""
 }
 
+// passing is the label of a point that only forks start from. A point that somebody takes of a machine without naming labels gets those
+// of the machine, so points are removed by this label only, which no machine has.
+const passing = "transplant-passing="
+
 // remove ends everything that has a label, or only things of some kinds.
 func remove(ctx context.Context, label string, kinds ...string) error {
-	if len(kinds) == 0 {
-		kinds = []string{"port", "machine", "disk", "point"}
+	if strings.HasPrefix(label, passing) {
+		kinds = []string{"point"}
+	} else if len(kinds) == 0 {
+		kinds = []string{"port", "machine", "disk"}
 	}
 	var errs []error
 	for _, kind := range kinds {
@@ -577,7 +583,7 @@ func Copies(ctx context.Context, o Options, from string, count int) ([]Fork, err
 				}
 			}
 		}
-		label := "transplant-fork=" + newToken()[:16]
+		label := passing + newToken()[:16]
 		if err := making(label); err != nil {
 			return nil, err
 		}
@@ -636,7 +642,7 @@ func outOfDocker(ctx context.Context, o Options, count int) ([]Fork, error) {
 		return forks, nil
 	}
 	var p thing
-	label := "transplant-fork=" + newToken()[:16]
+	label := passing + newToken()[:16]
 	if err := making(label); err != nil {
 		return forks, err
 	}

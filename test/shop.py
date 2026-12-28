@@ -104,6 +104,16 @@ def addresses():
     return found
 
 
+def shut_out():
+    """The database with the old files does not run, or is on no network, and a stand-in has its place."""
+    for _ in range(100):
+        old = json.loads(sh("docker inspect shop-db-1"))[0]
+        if not (old["State"]["Running"] and old["NetworkSettings"]["Networks"]) and sh("docker ps -q --filter name=transplant-") and db_port() == "N":
+            return True
+        time.sleep(0.2)
+    return False
+
+
 def db_port():
     """The database's own published port, from outside: it answers the first question of its protocol."""
     return sh("ip netns exec outside python3 -c 'import socket; s = socket.create_connection((\"192.0.2.1\", 54321), 5); s.sendall(b\"\\0\\0\\0\\x08\\x04\\xd2\\x16\\x2f\"); print(s.recv(1).decode())'", check=False)
@@ -156,21 +166,14 @@ if a.part == "first":
     buys(3, "after docker compose up -d")
     # Somebody who does not know of the move lets docker compose make a new db: right in the old one's place, and then with
     # its network gone meanwhile too.
-    def stopped():
-        for _ in range(100):
-            if sh("docker inspect -f '{{.State.Running}}' shop-db-1") == "false" and sh("docker ps -q --filter name=transplant-"):
-                return True
-            time.sleep(0.2)
-        return False
-
     r = subprocess.run(f"{COMPOSE} up -d --force-recreate --no-deps db", shell=True, capture_output=True, text=True)
-    check(stopped(), f"docker compose makes a new db on the old files, and it is stopped: {(r.stdout + r.stderr).strip()[-150:]!r}")
+    check(shut_out(), f"docker compose makes a new db on the old files, and nobody reaches it: {(r.stdout + r.stderr).strip()[-150:]!r}")
     buys(3, "and after that", broken=4)
     sh("systemctl stop transplant; docker rm -f $(docker ps -aq --filter name=transplant-)")
     was = sh("docker network inspect -f '{{.Id}}' shop_default")
     asked = time.time()
-    r = subprocess.run(f"{COMPOSE} down; systemctl start transplant; {COMPOSE} up -d", shell=True, capture_output=True, text=True)
-    check(not r.returncode and stopped() and sh("docker network inspect -f '{{.Id}}' shop_default") != was, f"docker compose down and up: another network, and a new db that is stopped {r.stderr[-150:] if r.returncode else ''}")
+    r = subprocess.run(f"{COMPOSE} down; systemctl start transplant; {COMPOSE} up -d --wait", shell=True, capture_output=True, text=True)
+    check(not r.returncode and shut_out() and sh("docker network inspect -f '{{.Id}}' shop_default") != was, f"docker compose down and up --wait: another network, and a new db that nobody reaches {r.stderr[-150:] if r.returncode else ''}")
     began, ended = 0, 0
     for e in map(json.loads, sh(f"docker events --since {asked:.3f} --until {time.time():.3f} --format '{{{{json .}}}}'").splitlines()):
         who = e["Actor"]
@@ -205,7 +208,7 @@ if a.part == "last":
     said = sh("journalctl -u transplant -b -o cat | tail -1")
     check(state["Owner"] == "moved" and machine in ("running", "hibernated"), f"docker compose down, and then this host has started: db is {machine} in its machine, and the watcher says: {said}")
     r = subprocess.run(f"{COMPOSE} up -d", shell=True, capture_output=True, text=True)
-    print(f"      docker compose up -d says: {(r.stdout + r.stderr).strip()[-200:]!r}")
+    check(not r.returncode, f"docker compose up -d starts the stack: {(r.stdout + r.stderr).strip()[-200:]!r}")
 now = web(seconds=120)
 up = float(open("/proc/uptime").read().split()[0])
 check(now.get("orders") == kept["orders"] and now["last"] == kept["last"], f"{up:.0f} s after this host has started web answers again, with all {kept['orders']} orders: {now}")
@@ -227,12 +230,13 @@ if a.part == "second":
     # Somebody starts the old copy, as docker compose up does too. Its files are from before the move.
     for how in "docker start shop-db-1", f"{COMPOSE} up -d":
         subprocess.run(how, shell=True, capture_output=True)
-        for _ in range(100):
-            time.sleep(0.2)
+        check(shut_out(), "nobody reaches the old copy after: " + how.split(" -f ")[0])
+        buys(3, "and after that", broken=4)
+        for _ in range(140):  # docker compose may wait for it, so it gets two minutes
             if sh("docker inspect -f '{{.State.Running}}' shop-db-1") == "false":
                 break
-        check(sh("docker inspect -f '{{.State.Running}}' shop-db-1") == "false", "the old copy is stopped after: " + how.split(" -f ")[0])
-        buys(3, "and after that", broken=4)
+            time.sleep(1)
+        check(sh("docker inspect -f '{{.State.Running}}' shop-db-1") == "false", "and it is stopped later")
     # Who knows of the move says so in the compose file.
     r = subprocess.run(f"{COMPOSE} -f {here}/apps/shop/moved.yaml down && {COMPOSE} -f {here}/apps/shop/moved.yaml up -d", shell=True, capture_output=True, text=True)
     check(not r.returncode, f"with db marked as moved, docker compose takes the others down and up: {(r.stdout + r.stderr).strip()[-150:]!r}")

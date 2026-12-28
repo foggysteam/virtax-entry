@@ -167,6 +167,11 @@ func Recover(ctx context.Context, dir string, say func(string, ...any)) error {
 		return nil
 	}
 	if err != nil && j.Step == "done" { // no move, but a sleep or a way back
+		if j.Leaving != decided && j.Leaving != gone { // that may take minutes, and nobody may write to the old files meanwhile
+			if _, err := j.Container.keepOut(ctx, say); err != nil {
+				say("%s: %v", j.Container.Name, err)
+			}
+		}
 		if worked(dir) {
 			held, err = lock(dir, 2*time.Second)
 		}
@@ -268,6 +273,8 @@ func (j *journal) tend(ctx context.Context, say func(string, ...any)) error {
 			return fmt.Errorf("this host cannot lead to it, and tries again if transplant watch runs: %w", err)
 		}
 		gate = who
+	} else if gate == moved {
+		c.knock()
 	}
 	if renamed { // only now, because the disk may be full, and the names can be found again
 		if err := j.write(); err != nil {

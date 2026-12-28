@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"net"
 	"net/netip"
 	"os"
@@ -103,7 +104,7 @@ func (c *container) buildGate(ctx context.Context, x machine, who string) error 
 	// Tunnel packets are taken from this one machine. A fork of it holds the same tunnel, and its walls keep it quiet: see speak
 	// and copies. This is a third one where the machine has an address that a fork has not, and not one if it is its worker's.
 	outside := fmt.Sprintf("add table inet %[1]s\nadd chain inet %[1]s input { type filter hook input priority -300; }\n", c.table()) + astray
-	for i, l := range c.Links {
+	for i, l := range c.links() {
 		// What is inside has a checksum of its own. Between virtual machines on one computer that is still unfinished on the way, and
 		// then a virtax ingress node, which writes another address on the packet, would leave an outer checksum that is wrong.
 		fmt.Fprintf(&links, "link add %s mtu %d type vxlan id %d local %s remote %s dstport %d srcport %d %d %s nolearning noudpcsum\n",
@@ -111,7 +112,7 @@ func (c *container) buildGate(ctx context.Context, x machine, who string) error 
 		script += c.drop("new", l.Tunnel, i)
 		outside += fmt.Sprintf("add rule inet %s input udp dport %d @th,96,24 %d ip saddr != %s counter drop\n", c.table(), first, l.VNI, machine)
 	}
-	if len(c.Links) > 0 {
+	if links.Len() > 0 {
 		if _, err := run.In(ctx, links.String(), "ip", "-batch", "-"); err != nil {
 			return err
 		}
@@ -120,13 +121,24 @@ func (c *container) buildGate(ctx context.Context, x machine, who string) error 
 		return err
 	}
 	links.Reset()
-	for _, l := range c.Links {
+	for _, l := range c.links() {
 		fmt.Fprintf(&links, "link set %s master %s up\n", l.Tunnel, l.Bridge)
 		// A new port with a smaller size would shrink the whole bridge. Saying the size once more keeps it.
 		fmt.Fprintf(&links, "link set %s mtu %d\n", l.Bridge, l.BridgeMTU)
 	}
 	_, err = run.In(ctx, links.String(), "ip", "-batch", "-")
 	return err
+}
+
+// links are those whose network is there. docker compose down takes some away, and leaves others that it did not make.
+func (c *container) links() iter.Seq2[int, link] {
+	return func(yield func(int, link) bool) {
+		for i, l := range c.Links {
+			if _, err := net.InterfaceByName(l.Bridge); err == nil && !yield(i, l) {
+				return
+			}
+		}
+	}
 }
 
 // remembered is for how long this host knows who came.
@@ -140,7 +152,7 @@ func (c *container) remember(ctx context.Context) {
 	for _, set := range []string{"came", "called"} {
 		script += fmt.Sprintf("add set netdev %[1]s %[2]s { type ipv4_addr; flags dynamic,timeout; timeout %[3]ds; size 65535; }\nadd element netdev %[1]s %[2]s { 0.0.0.0 }\n", c.table(), set, int(remembered.Seconds()))
 	}
-	for i, l := range c.Links {
+	for i, l := range c.links() {
 		script += fmt.Sprintf(`add chain netdev %[1]s came_%[2]d { type filter hook egress device %[3]q priority -2; }
 flush chain netdev %[1]s came_%[2]d
 add rule netdev %[1]s came_%[2]d ip daddr %[4]s tcp flags & (syn | ack) == syn update @came { ip saddr }
@@ -236,12 +248,16 @@ add rule netdev %[1]s old_new_%[2]d tcp flags & (syn | ack) == syn drop
 // for it, and it sends them on by its routes. A kernel without nftables for bridges does without.
 func (c *container) takeUp(ctx context.Context, which string) {
 	script := fmt.Sprintf("add table bridge %[1]s\nadd chain bridge %[1]s neighbours { type filter hook prerouting priority -200; }\n", c.table())
-	for _, l := range c.Links {
+	for _, l := range c.links() {
 		bridge, err := net.InterfaceByName(l.Bridge)
 		if err != nil {
 			return
 		}
-		script += fmt.Sprintf("add rule bridge %s neighbours meta ibrname %q ip daddr %s %s meta pkttype set host ether daddr set %s\n", c.table(), l.Bridge, l.ip(), which, bridge.HardwareAddr)
+		for _, is := range []string{"ip daddr " + l.ip() + " " + which, "arp operation request arp daddr ip " + l.ip()} {
+			if which == "" || strings.HasPrefix(is, "ip") { // who asks for its hardware address has the answer from the watcher: see answerWho
+				script += fmt.Sprintf("add rule bridge %s neighbours meta ibrname %q %s meta pkttype set host ether daddr set %s\n", c.table(), l.Bridge, is, bridge.HardwareAddr)
+			}
+		}
 	}
 	nft(ctx, script)
 }
@@ -258,6 +274,9 @@ func (c *container) letNewIn(ctx context.Context) {
 		run.Out(ctx, "ip", "neigh", "del", l.waitingRoom(), "dev", l.Bridge)
 	}
 }
+
+// neighbours is where the kernel's settings for hardware addresses are.
+var neighbours = "/proc/sys/net/ipv4/neigh/"
 
 // patience says how long this host asks for hardware addresses on the container's bridges before it gives up what waits for
 // them: an hour, or as long as before. Other containers there may be waited for at the same time, so the last one sets it
@@ -276,8 +295,11 @@ func (c *container) patience(long bool) error {
 		return err
 	}
 	for _, l := range c.Links {
-		setting, dir := "/proc/sys/net/ipv4/neigh/"+l.Bridge+"/mcast_solicit", filepath.Join(noted, l.Bridge)
+		setting, dir := neighbours+l.Bridge+"/mcast_solicit", filepath.Join(noted, l.Bridge)
 		before, mine := filepath.Join(dir, "before"), filepath.Join(dir, c.short())
+		if _, err := os.Stat(setting); long && errors.Is(err, os.ErrNotExist) {
+			continue // that network is gone
+		}
 		if long {
 			if err := os.MkdirAll(dir, 0o700); err != nil {
 				return err
@@ -496,6 +518,7 @@ func (c *container) takeBack(ctx context.Context) error {
 // up do. The container keeps its address, so that has to belong to the network still. A new bridge may have the old one's name, but
 // the tunnel is not in it. again says that a tunnel is missing, and renamed that the journal does not know a bridge's name yet.
 func (c *container) newBridges(ctx context.Context) (again, renamed bool, err error) {
+	var errs []error
 	for i := range c.Links {
 		l := &c.Links[i]
 		there := func() bool {
@@ -515,14 +538,16 @@ func (c *container) newBridges(ctx context.Context) (again, renamed bool, err er
 				again = true
 				continue
 			}
-			return false, false, fmt.Errorf("its network %s: %w", l.Network, err)
+			errs = append(errs, fmt.Errorf("its network %s: %w", l.Network, err))
+			continue
 		}
 		at, _ := netip.ParseAddr(l.ip())
 		if !slices.ContainsFunc(network.IPAM.Config, func(p struct{ Subnet string }) bool {
 			subnet, err := netip.ParsePrefix(p.Subnet)
 			return err == nil && subnet.Contains(at)
 		}) {
-			return false, false, fmt.Errorf("its network %s was made again with other addresses, and its own is %s", l.Network, at)
+			errs = append(errs, fmt.Errorf("its network %s was made again with other addresses, and its own is %s", l.Network, at))
+			continue
 		}
 		was := l.Bridge
 		if l.Bridge = network.Options["com.docker.network.bridge.name"]; l.Bridge == "" {
@@ -531,7 +556,7 @@ func (c *container) newBridges(ctx context.Context) (again, renamed bool, err er
 		renamed = renamed || l.Bridge != was
 		again = again || !there()
 	}
-	return again, renamed, nil
+	return again, renamed, errors.Join(errs...)
 }
 
 // rebuild makes the gate and the tunnels of a finished move again, after something on this host wiped them. That can fail, or be cut
@@ -549,7 +574,9 @@ func (c *container) rebuild(ctx context.Context, x machine, who owner) error {
 		return err
 	}
 	script, links := fmt.Sprintf("add table netdev %s\n", c.table()), strings.Builder{}
-	for i, l := range c.Links {
+	there := 0
+	for i, l := range c.links() {
+		there++
 		if _, err := net.InterfaceByName(l.Veth); err == nil {
 			script += c.drop("old", l.Veth, i)
 		}
@@ -559,6 +586,9 @@ func (c *container) rebuild(ctx context.Context, x machine, who owner) error {
 		} else {
 			script += fmt.Sprintf("delete chain netdev %[1]s new_in_%[2]d\ndelete chain netdev %[1]s new_out_%[2]d\n", c.table(), i)
 		}
+	}
+	if there == 0 && len(c.Links) > 0 {
+		return errors.New("none of its networks is there")
 	}
 	if who == quiet {
 		script += c.knocks()
@@ -571,10 +601,14 @@ func (c *container) rebuild(ctx context.Context, x machine, who owner) error {
 		if err := c.lead(ctx); err != nil {
 			return err
 		}
-	} else if _, err := run.In(ctx, links.String(), "ip", "-batch", "-"); err != nil {
-		return err
-	} else if err := c.patience(true); err != nil {
-		return err
+	} else {
+		c.takeUp(ctx, "")
+		if _, err := run.In(ctx, links.String(), "ip", "-batch", "-"); err != nil {
+			return err
+		}
+		if err := c.patience(true); err != nil {
+			return err
+		}
 	}
 	c.remember(ctx)
 	return nft(ctx, fmt.Sprintf("delete chain netdev %[1]s %[2]s\nadd chain netdev %[1]s %[3]s\n", c.table(), unfinished, who))
@@ -588,7 +622,7 @@ func (c *container) noTables() string {
 // lead sends the container's traffic into the tunnels and lets go what waited. It may be repeated.
 func (c *container) lead(ctx context.Context) error {
 	var fdb, links strings.Builder
-	for _, l := range c.Links {
+	for _, l := range c.links() {
 		fmt.Fprintf(&fdb, "fdb replace %s dev %s master static\n", l.MAC, l.Tunnel)
 		// Clients outside learn from this that a packet of full size does not fit any more.
 		fmt.Fprintf(&links, "route replace %s/32 dev %s mtu lock %d", l.ip(), l.Bridge, innerMTU)
@@ -610,8 +644,9 @@ func (c *container) lead(ctx context.Context) error {
 	return c.patience(false)
 }
 
-// knock sends the first packet through the tunnels. virtax lets a machine only answer, so without it a container that speaks
-// first after the move, such as a client of somebody else, would not be heard. Its type is one that every kernel ignores.
+// knock sends a packet through the tunnels. virtax lets a machine only answer, so without it a container that speaks first after the
+// move, such as a client of somebody else, would not be heard. And a firewall on the way may let in only what answers something that
+// went out in the last minutes. So the watcher repeats it. Its type is one that every kernel ignores.
 func (c *container) knock() error {
 	const experimental = 0x88B5
 	fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
@@ -619,7 +654,7 @@ func (c *container) knock() error {
 		return err
 	}
 	defer unix.Close(fd)
-	for _, l := range c.Links {
+	for _, l := range c.links() {
 		tunnel, err := net.InterfaceByName(l.Tunnel)
 		if err != nil {
 			return err

@@ -107,7 +107,7 @@ func Watch(ctx context.Context, stay bool, say func(string, ...any)) error {
 				enough = time.After(0)
 			}
 		}
-		if slices.ContainsFunc(Journals(), needsWatch) {
+		if slices.ContainsFunc(Journals(), needsWatch) || time.Now().UnixNano() < runsUntil.Load() {
 			reasons++
 		}
 		if idle++; reasons > 0 {
@@ -274,6 +274,13 @@ func (w *watcher) night(ctx context.Context, j *journal) error {
 		return err
 	}
 	defer packets.Close()
+	listening, stop := context.WithCancel(ctx)
+	defer stop()
+	go func() {
+		if err := j.Container.answerWho(listening); err != nil {
+			w.say("%s: a neighbour that is new does not find it while it sleeps: %v", j.Container.Name, err)
+		}
+	}()
 	since := j.Asleep.Since
 	wake := func(why string) error {
 		return w.locked(func(j *journal) error {

@@ -36,13 +36,6 @@ type inspected struct {
 		Pid, ExitCode               int
 		Error                       string
 		StartedAt                   time.Time
-		Health                      struct {
-			Status string
-			Log    []struct {
-				End      time.Time
-				ExitCode int
-			}
-		}
 	}
 	Config struct {
 		Tty          bool
@@ -95,6 +88,12 @@ var (
 )
 
 func engine(ctx context.Context, method, path string, body, into any) error {
+	limit := 2 * time.Minute // it may hang, and who only asks can do without
+	if method == "GET" {
+		limit = 10 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
 	var send io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
