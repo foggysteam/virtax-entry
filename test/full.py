@@ -34,7 +34,10 @@ def filler(name, count):
 def settled():
     """Waits until nothing is written any more."""
     last, since = free(), time.monotonic()
+    end = since + 600
     while time.monotonic() - since < 15:
+        if time.monotonic() > end:
+            raise SystemExit("somebody has been writing for ten minutes")
         time.sleep(1)
         if abs((now := free()) - last) > 0.01:
             last, since = now, time.monotonic()
@@ -52,8 +55,12 @@ world = World()
 sh(f"{a.transplant} move ledger")
 point = json.loads(sh(f"{a.transplant} point ledger --json"))["name"]
 kept = json.loads(sh("vx cluster pool --json"))["reserve"] / 2**30
-near, near_disk = filler("full-near", int((settled() - kept - 0.5) * 1024))
-left = settled()
+near, near_disk = filler("full-near", 0)
+sh(f"vx machine exec {near} --no-terminal -- dd if=/dev/urandom of=/fill bs=1M count={int((free() - kept - 0.6) * 1024)} conv=fsync")
+for _ in range(60):  # the container goes on writing, so this pool never comes to rest
+    if (left := free()) < kept + 0.9:
+        break
+    time.sleep(1)
 print(f"the pool is short of room: {left:.1f} GiB are left, and virtax keeps {kept:.1f} of them for what is new", flush=True)
 world.say("mark")
 for command in ("point ledger", "sleep ledger --now", "fork ledger", f"back ledger {point}"):
