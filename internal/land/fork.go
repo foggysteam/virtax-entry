@@ -46,6 +46,7 @@ func (a *agent) lookAround() {
 			if err := a.nowFork(own); err != nil {
 				fmt.Fprintln(os.Stderr, "transplant:", err)
 			}
+			a.self.Store(&own)
 		}
 		return
 	}
@@ -55,6 +56,7 @@ func (a *agent) lookAround() {
 		} else {
 			a.openPorts() // the point may be one of a moment when they were shut, see mover.Back
 		}
+		a.self.Store(&own)
 	} else if by > 100*time.Millisecond && containerPID() > 0 {
 		if n, err := a.catchUp(by); err != nil {
 			fmt.Fprintln(os.Stderr, "transplant: connections may stand still for", by.Round(time.Second), "now:", err)
@@ -65,7 +67,8 @@ func (a *agent) lookAround() {
 }
 
 // sure sees to it that this machine knows who it is before it lets somebody in. A fork wakes up with the original's ports open, and
-// ends all connections that it has when it notices that it is one. That must not hit its own first clients.
+// ends all connections that it has when it notices that it is one. That must not hit its own first clients. Nor may they come in
+// before its network is made anew, so it says who it is only after that.
 func (a *agent) sure(to net.Addr) {
 	at, ok := to.(*net.TCPAddr)
 	if !ok {
@@ -122,7 +125,6 @@ func (a *agent) startFork(ctx context.Context, args wire.Which) error {
 
 func (a *agent) nowFork(own string) error {
 	a.state.Fork, a.state.Machine = true, own
-	a.self.Store(&own)
 	a.direct.end(false, false)
 	// It must not be able to speak to the original's agent, or to other forks.
 	if err := os.WriteFile(at("token"), []byte(rand.Text()+rand.Text()), 0o600); err != nil {

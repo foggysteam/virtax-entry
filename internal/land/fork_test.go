@@ -2,9 +2,11 @@ package land
 
 import (
 	"bufio"
+	"fmt"
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"strconv"
 	"testing"
 	"time"
@@ -66,4 +68,90 @@ func TestFirstClientOfAFork(t *testing.T) {
 		}
 		a.mu.Unlock()
 	}
+}
+
+// Clients come while a fork is getting a network of its own. Each of them has to wait for it, and none may be turned away. This
+// changes settings of the kernel, so it runs in a network of its own.
+func TestClientsWhileItBecomesAFork(t *testing.T) {
+	if os.Getuid() != 0 {
+		t.Skip("needs root")
+	}
+	const host, own, before = "forktest", "192.0.2.10", "192.0.2.9"
+	if os.Getenv("FORKTEST") == "" {
+		script := fmt.Sprintf("netns add %[1]s\nnetns add %[2]s\nlink add out netns %[1]s type veth peer name far netns %[2]s\nlink add old netns %[1]s type veth peer name eth0 netns %[2]s\n", host, netns)
+		defer run.Out(t.Context(), "ip", "netns", "del", host)
+		defer run.Out(t.Context(), "ip", "netns", "del", netns)
+		if _, err := run.In(t.Context(), script, "ip", "-batch", "-"); err != nil {
+			t.Fatal(err)
+		}
+		for where, what := range map[string]string{
+			host:  "addr add " + own + "/24 dev out\nlink set out up\nlink set lo up\n",
+			netns: "addr add 10.94.0.2/24 dev eth0\nlink set eth0 up\nlink set far up\nlink set lo up\n",
+		} {
+			if _, err := run.In(t.Context(), what, "ip", "-n", where, "-batch", "-"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cmd := exec.CommandContext(t.Context(), "ip", "netns", "exec", host, os.Args[0], "-test.run", "^"+t.Name()+"$")
+		cmd.Env = append(os.Environ(), "FORKTEST=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		return
+	}
+	defer func(was string) { base = was }(base)
+	base = t.TempDir()
+	var program net.Listener
+	if err := inside(func() (err error) { program, err = net.Listen("tcp4", ":0"); return err }); err != nil {
+		t.Fatal(err)
+	}
+	defer program.Close()
+	go everyone(program, func(c net.Conn) { go io.Copy(c, c) })
+	port := program.Addr().(*net.TCPAddr).Port
+
+	a := &agent{ports: map[int]net.Listener{}}
+	defer a.shutPorts()
+	turnedAway := 0
+	for round := range 40 {
+		a.mu.Lock()
+		a.state = &state{Released: true, Prepare: wire.Prepare{Machine: before, Ports: []int{port},
+			Nets: []wire.Net{{Name: "eth0", MAC: "02:00:00:00:00:02", Address: "10.94.0.2/24", Gateway: "10.94.0.1", GatewayMAC: "02:00:00:00:00:01", MTU: 1400}}}}
+		if err := a.openPorts(); err != nil {
+			t.Fatal(err)
+		}
+		a.mu.Unlock()
+		over := make(chan struct{})
+		go func() {
+			defer close(over)
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			a.lookAround()
+		}()
+		time.Sleep(time.Duration(round) * time.Millisecond / 2)
+		if err := asked(net.JoinHostPort(own, strconv.Itoa(port))); err != nil {
+			turnedAway++
+			t.Logf("%v after it began: %v", time.Duration(round)*time.Millisecond/2, err)
+		}
+		<-over
+		if !a.state.Fork || *a.self.Load() != own {
+			t.Fatal("it does not know that it is a fork")
+		}
+	}
+	if turnedAway > 0 {
+		t.Errorf("%d of 40 clients were turned away", turnedAway)
+	}
+}
+
+func asked(at string) error {
+	c, err := net.DialTimeout("tcp4", at, 10*time.Second)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(10 * time.Second))
+	if _, err := c.Write([]byte("anybody?\n")); err != nil {
+		return err
+	}
+	_, err = bufio.NewReader(c).ReadString('\n')
+	return err
 }
