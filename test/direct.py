@@ -3,7 +3,7 @@
 # knows what has to be in each block and in each page, and says what is not. Its disk is held back, so that dozens of requests are
 # under way at any moment. Runs as root on the old host.
 #   direct.py [--times N] [--transplant PATH] -- FLAGS FOR transplant move
-import argparse, ctypes, json, mmap, os, random, socket, struct, subprocess, sys, threading, time
+import argparse, ctypes, errno, json, mmap, os, random, socket, struct, subprocess, sys, threading, time
 
 PAGE, FRAMES, STAGE, DEPTH = 4096, 4096, 128, 64
 FILES = {"/data/large": 64 << 20, "/data/small": 8 << 20}  # transplant follows what is written to the first, and compares the second
@@ -14,9 +14,9 @@ def serve():
 
     def call(number, *args):
         r = libc.syscall(ctypes.c_long(number), *args)
-        if r < 0:
+        if r < 0 and ctypes.get_errno() != errno.EINTR:  # which every stop of a process does to one that waits
             raise OSError(ctypes.get_errno(), f"system call {number}")
-        return r
+        return max(r, 0)
 
     content = lambda block, version: struct.pack("<II", block, version) * (PAGE // 8)
     fds, blocks = [], []
@@ -155,7 +155,7 @@ def test():
             time.sleep(3)
             now = ask("check")
         except (OSError, ValueError) as e:
-            now = {"error": repr(e)}
+            now = {"error": repr(e), "said": sh("docker logs direct 2>&1", check=False)[-600:]}
         rehearsed = "--rehearse" in a.flags
         good = r.returncode == 0 and now.get("wrong") == 0 and now.get("under way") == 0 and now["done"] > before["done"] and (now["kernel"] == before["kernel"]) == rehearsed
         failed += not good
