@@ -44,7 +44,7 @@ clients  -->  an address of its own, once you want to be rid of the Docker host
 
 **What is hard about it:**
 
-- **Exactly one copy may answer, whatever fails.** One transaction in the old host's kernel is the commit, and a note on the machine's disk decides when a power cut takes that kernel away. In the [tests](MEASURED.md#killed-at-every-moment) it was killed or stopped 329 times, at each of its 12 steps, at random moments, and by cutting the power. Each time exactly one copy went on, the right one, and nothing was lost or done twice.
+- **Exactly one copy may answer, whatever fails.** One transaction in the old host's kernel is the commit, and a note on the machine's disk decides when a power cut takes that kernel away. In the [tests](MEASURED.md#killed-at-every-moment) it was killed or stopped 331 times, at each of its 12 steps, at random moments, and by cutting the power. Each time exactly one copy went on, the right one, and nothing was lost or done twice.
 - **No client may notice.** While nobody can answer, packets wait in the kernel instead of being lost, and new connections wait outside.
 - **The other side has another kernel**, and CRIU, which writes down processes and makes them again, was not made for that, nor for a database with 25 processes that share a gigabyte. It took [eighteen patches](criu/). Now 40 images from Docker Hub move as they are.
 - **A fork wakes up in the middle of the original's life**, with its connections and its secrets, and must never answer its clients. Two walls see to that before the fork itself knows that it is one, and one of them is virtax's own.

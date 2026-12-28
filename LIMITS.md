@@ -39,7 +39,7 @@ All that I know of. The ones that decide whether transplant is for you are in th
 - **With an address of its own the container does not sleep**, because virtax does not wake a machine for a public port.
 - **After `transplant leave` it is an ordinary virtax machine**, and transplant has no more to do with it. Sleep, points and forks are then virtax's own, which do not look after open connections. It and the containers of its stack that stayed on the old host do not find each other by name any more, and neither do two that both left. And take it out of the compose file: the next `up` would make a new database on the old files.
 - **What `leave` knows is what came by way of this host**, for a day at most. A client that comes once a week is not in it. And it looks at TCP only: a neighbour that asks the container something by UDP is not seen.
-- **If the old host is a virtax worker itself**, the machine may run on it. Before you switch it off, `vx node drain` it. If there is no other worker, put the container to sleep before you restart the server: then it goes on with its memory. If it was awake, that is a power cut for it, and it starts again from its files ([run](https://github.com/foggysteam/virtax-entry/actions/runs/52298013693)).
+- **If the old host is a virtax worker itself**, the machine may run on it. Before you switch it off, `vx node drain` it. If there is no other worker, put the container to sleep before you restart the server: then it goes on with its memory. If it was awake, that is a power cut for it, and it starts again from its files ([run](https://github.com/foggysteam/virtax-entry/actions/runs/52324790960)).
 
 ## Forks, sleep and going back
 
