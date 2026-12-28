@@ -16,6 +16,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"transplant/internal/run"
 	"transplant/internal/tcp"
 	"transplant/internal/wire"
 )
@@ -1062,27 +1063,64 @@ func (j *journal) goOnBack(ctx context.Context, say func(string, ...any)) error 
 	return err
 }
 
-// answers waits until every port of a fork takes a connection. Nobody stands still for that, so on a slow server a fork may take
-// its time, but not when its machine has ended.
+// answers waits until a fork can be used. That its ports take a connection does not say so: its kernel does that at once, and then the
+// client waits until the fork has found that it is one, and has a network of its own. That it has is the last thing that it saves.
+// Nobody else stands still for this, so on a slow server a fork may take its time, but not when its machine has ended.
 func (f *Fork) answers(ctx context.Context) error {
 	end, look := time.Now().Add(90*time.Second), time.Now().Add(5*time.Second)
-	for port, at := range f.Ports {
+	until := func(what string, try func() error) error {
 		for ; ; time.Sleep(20 * time.Millisecond) {
-			conn, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "tcp4", at)
+			err := try()
 			if err == nil {
-				conn.Close()
-				break
+				return nil
 			}
 			if time.Now().After(look) {
 				if (machine{ID: f.Machine}).down(ctx) {
-					return fmt.Errorf("its machine ended before its port %s answered", port)
+					return fmt.Errorf("its machine ended before %s", what)
 				}
 				look = time.Now().Add(5 * time.Second)
 			}
 			if ctx.Err() != nil || time.Now().After(end) {
-				return fmt.Errorf("its port %s does not answer at %s: %w", port, at, err)
+				return fmt.Errorf("it took too long until %s: %w", what, err)
 			}
 		}
 	}
-	return nil
+	err := until("it had a network of its own", func() error {
+		limited, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		raw, err := run.Out(limited, "vx", "machine", "fs", "read", f.Machine, "/var/lib/transplant/state.json")
+		if err != nil {
+			return err
+		}
+		var now struct {
+			Fork    bool
+			Machine string
+		}
+		if err := json.Unmarshal([]byte(raw), &now); err != nil {
+			return err
+		}
+		if !now.Fork || now.Machine != f.Address {
+			return errors.New("it still takes itself for the original")
+		}
+		return nil
+	})
+	for port, at := range f.Ports {
+		if err == nil {
+			err = until("its port "+port+" answered at "+at, func() error {
+				conn, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "tcp4", at)
+				if err == nil {
+					conn.Close()
+				}
+				return err
+			})
+		}
+	}
+	if err != nil { // its machine is removed now, and with it what it had to say
+		limited, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		if said, _ := run.Out(limited, "vx", "machine", "logs", f.Machine, "--tail", "5"); said != "" {
+			err = fmt.Errorf("%w. The last that its machine said: %s", err, said)
+		}
+	}
+	return err
 }

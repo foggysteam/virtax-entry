@@ -2,6 +2,7 @@ package mover
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -59,34 +60,48 @@ func TestAwake(t *testing.T) {
 	}
 }
 
-// A fork may be slow, but nobody waits for one whose machine has ended.
+// A machine's name is its phase. One that has stopped has no files to read any more.
+const aFork = `#!/bin/sh
+case "$1 $2" in
+"machine get") echo "{\"phase\": \"$4\"}";;
+"machine fs") [ "$4" = running ] && cat "$(dirname "$0")/state";;
+"machine logs") echo "its last words";;
+esac
+`
+
+// A fork may be slow, but it is not said to be there before it is of use, and nobody waits for one whose machine has ended.
 func TestForkAnswers(t *testing.T) {
 	dir := t.TempDir()
-	os.WriteFile(filepath.Join(dir, "vx"), []byte("#!/bin/sh\necho \"{\\\"phase\\\": \\\"$4\\\"}\"\n"), 0o755) // the machine's name is its phase
+	os.WriteFile(filepath.Join(dir, "vx"), []byte(aFork), 0o755)
+	says := func(state string) {
+		os.WriteFile(filepath.Join(dir, "new"), []byte(state), 0o644)
+		os.Rename(filepath.Join(dir, "new"), filepath.Join(dir, "state"))
+	}
+	says(`{"Fork": false, "Machine": "192.0.2.9"}`)
 	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
-	free, err := net.Listen("tcp4", "127.0.0.1:0")
+	program, err := net.Listen("tcp4", "127.0.0.1:0") // its kernel takes connections all the time
 	if err != nil {
 		t.Fatal(err)
 	}
-	at := free.Addr().String()
-	free.Close()
+	defer program.Close()
+	ports := map[string]string{"80": program.Addr().String()}
+
 	ended := make(chan error, 1)
 	go func() {
 		began := time.Now()
-		err := (&Fork{Machine: "stopped", Ports: map[string]string{"80": at}}).answers(t.Context())
-		if err != nil && strings.Contains(err.Error(), "its machine ended") && time.Since(began) < 6*time.Second {
-			err = nil
-		} else if err == nil {
-			err = errors.New("it answers, though its machine has ended")
+		err := (&Fork{Machine: "stopped", Address: "192.0.2.10", Ports: ports}).answers(t.Context())
+		if took := time.Since(began); err == nil || !strings.Contains(err.Error(), "its machine ended") || !strings.Contains(err.Error(), "its last words") || took > 6*time.Second {
+			ended <- fmt.Errorf("after %v: %w", took, errors.Join(errors.New("not told at once that it ended"), err))
 		}
-		ended <- err
-		late, err := net.Listen("tcp4", at)
-		if err == nil {
-			time.AfterFunc(10*time.Second, func() { late.Close() })
-		}
+		close(ended)
 	}()
-	if err := (&Fork{Machine: "running", Ports: map[string]string{"80": at}}).answers(t.Context()); err != nil {
+	began := time.Now()
+	time.AfterFunc(time.Second, func() { says(`{"Fork": true, "Machine": "192.0.2.9"}`) }) // a fork of a fork that has not noticed yet
+	time.AfterFunc(2*time.Second, func() { says(`{"Fork": true, "Machine": "192.0.2.10"}`) })
+	if err := (&Fork{Machine: "running", Address: "192.0.2.10", Ports: ports}).answers(t.Context()); err != nil {
 		t.Errorf("a slow one: %v", err)
+	} else if took := time.Since(began); took < 2*time.Second || took > 4*time.Second {
+		t.Errorf("a slow one was said to be there after %v, and it was after 2 s", took)
 	}
 	if err := <-ended; err != nil {
 		t.Errorf("one whose machine ended: %v", err)

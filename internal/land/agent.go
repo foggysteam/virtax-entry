@@ -41,18 +41,19 @@ type state struct {
 }
 
 type agent struct {
-	mu     sync.Mutex
-	state  *state
-	pages  map[int]chan error
-	ports  map[int]net.Listener
-	direct direct
-	self   atomic.Pointer[string] // the address that it takes for its own
-	anew   sync.RWMutex           // held while the container's network is made anew. Whoever comes straight here waits for that
-	names  []io.Closer
-	known  atomic.Pointer[map[string][]string] // the containers that it finds by name, and where
-	left   *state                              // of a copy whose machine ended before it was released
-	leapt  time.Duration
-	disks  disks
+	mu      sync.Mutex
+	state   *state
+	unsaved bool // the state here is not the one on the disk yet
+	pages   map[int]chan error
+	ports   map[int]net.Listener
+	direct  direct
+	self    atomic.Pointer[string] // the address that it takes for its own
+	anew    sync.RWMutex           // held while the container's network is made anew. Whoever comes straight here waits for that
+	names   []io.Closer
+	known   atomic.Pointer[map[string][]string] // the containers that it finds by name, and where
+	left    *state                              // of a copy whose machine ended before it was released
+	leapt   time.Duration
+	disks   disks
 	warmth
 }
 
@@ -99,6 +100,7 @@ func Agent() error {
 }
 
 func (a *agent) save() error {
+	a.unsaved = false
 	raw, err := json.Marshal(a.state)
 	if err != nil {
 		return err

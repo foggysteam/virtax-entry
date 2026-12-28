@@ -27,7 +27,7 @@ func (a *agent) startAgain(ctx context.Context) error {
 	}
 	if own != s.Machine {
 		// A machine made from a copy of the disk. Like a fork, it must keep away from the original's clients.
-		if err := a.nowFork(own); err != nil {
+		if err := errors.Join(a.nowFork(own), a.save()); err != nil {
 			return err
 		}
 	}

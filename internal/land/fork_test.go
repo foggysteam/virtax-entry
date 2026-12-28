@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"transplant/internal/run"
 	"transplant/internal/wire"
 )
@@ -67,6 +69,47 @@ func TestFirstClientOfAFork(t *testing.T) {
 			t.Error("it does not know that it is a fork")
 		}
 		a.mu.Unlock()
+	}
+
+	// Copies whose disk takes its time: where the state is written stands a pipe that nobody reads from yet. Their first clients come
+	// before they notice, meanwhile and after.
+	for round := range 20 {
+		a.mu.Lock()
+		a.state.Machine = "192.0.2.9"
+		a.openPorts()
+		a.mu.Unlock()
+		if err := unix.Mkfifo(at("state.json.new"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		saved := make(chan struct{})
+		go func() {
+			defer close(saved)
+			for { // as watch does
+				a.look()
+				a.mu.Lock()
+				done := a.state.Machine == own && !a.unsaved
+				a.mu.Unlock()
+				if done {
+					return
+				}
+			}
+		}()
+		time.Sleep(time.Duration(round) * 50 * time.Microsecond)
+		if err := asked(net.JoinHostPort(own, strconv.Itoa(port))); err != nil {
+			t.Errorf("round %d, while its disk is busy: %v", round, err)
+		}
+		select {
+		case <-saved:
+			t.Errorf("round %d: it did not wait for its disk", round)
+		default:
+		}
+		disk, err := os.Open(at("state.json.new"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-saved
+		disk.Close()
+		os.Remove(at("state.json.new"))
 	}
 }
 

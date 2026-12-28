@@ -27,9 +27,20 @@ import (
 // So this is not what keeps a fork quiet. It gives the fork a network of its own, so that it is of use.
 func (a *agent) watch() {
 	for range time.Tick(100 * time.Millisecond) {
-		a.mu.Lock()
-		a.lookAround()
-		a.mu.Unlock()
+		a.look()
+	}
+}
+
+// look saves what lookAround found. A busy disk may take its time for that, so no client waits for it. If the power goes before it is
+// done, the machine starts with an address that is not the one on its disk, and becomes a fork again.
+func (a *agent) look() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.lookAround()
+	if a.unsaved {
+		if err := a.save(); err != nil {
+			fmt.Fprintln(os.Stderr, "transplant:", err)
+		}
 	}
 }
 
@@ -53,6 +64,7 @@ func (a *agent) lookAround() {
 	if own != "" && own != s.Machine {
 		if err := a.becomeFork(context.Background(), own); err != nil {
 			fmt.Fprintln(os.Stderr, "transplant: this fork has no network:", err)
+			a.unsaved = false // whoever made it reads there that it is of use, see mover.Fork
 		} else {
 			a.openPorts() // the point may be one of a moment when they were shut, see mover.Back
 		}
@@ -81,9 +93,13 @@ func (a *agent) sure(to net.Addr) {
 	if self := a.self.Load(); self == nil || own == "" || own == *self {
 		return
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.lookAround()
+	for ; own != *a.self.Load(); time.Sleep(time.Millisecond) {
+		if a.mu.TryLock() { // whoever has it may be the one who makes the network, or may be waiting for the disk after that
+			defer a.mu.Unlock()
+			a.lookAround()
+			return
+		}
+	}
 }
 
 func ownAddress() string {
@@ -118,19 +134,20 @@ func (a *agent) startFork(ctx context.Context, args wire.Which) error {
 	if err := a.becomeFork(ctx, a.state.Machine); err != nil {
 		return err
 	}
+	if err := a.save(); err != nil {
+		return err
+	}
 	a.settled(a.state.Prepare)
 	a.openPorts()
 	return nil
 }
 
+// nowFork leaves it to others to save that.
 func (a *agent) nowFork(own string) error {
-	a.state.Fork, a.state.Machine = true, own
+	a.state.Fork, a.state.Machine, a.unsaved = true, own, true
 	a.direct.end(false, false)
 	// It must not be able to speak to the original's agent, or to other forks.
-	if err := os.WriteFile(at("token"), []byte(rand.Text()+rand.Text()), 0o600); err != nil {
-		return err
-	}
-	return a.save()
+	return os.WriteFile(at("token"), []byte(rand.Text()+rand.Text()), 0o600)
 }
 
 // forkNetwork begins again if one of its commands fails, as may happen in a machine that has just woken up on a busy host.
