@@ -543,7 +543,8 @@ func TestSameNumberTwice(t *testing.T) {
 		sent := pass()
 		same(t, src, one)
 		same(t, src, two)
-		if ok := s.known[0]["table"].followed; ok && sent.Read > 2*(batch+block) {
+		// The kernel tells of a write by the piece that it keeps in memory, which can be 2 MiB large.
+		if ok := s.known[0]["table"].followed; ok && sent.Read > 2*(4<<20) {
 			t.Errorf("it read %d bytes again", sent.Read)
 		}
 	}
