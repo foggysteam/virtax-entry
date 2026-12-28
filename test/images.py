@@ -39,7 +39,6 @@ IMAGES = {
     "consul": ("hashicorp/consul:latest", 8500, "/v1/status/leader", "", "agent -dev -client 0.0.0.0"),
     "etcd": ("quay.io/coreos/etcd:v3.6.7", 2379, "/health", "", "etcd --listen-client-urls http://0.0.0.0:2379 --advertise-client-urls http://127.0.0.1:2379"),
     "cockroach": ("cockroachdb/cockroach:latest", 8080, "/health", "", "start-single-node --insecure"),
-    "scylla": ("scylladb/scylla:latest", 9042, (b"\x04\0\0\0\x05\0\0\0\0", b"\x84\0"), "", "--smp 1 --memory 750M --overprovisioned 1 --developer-mode 1"),
     "envoy": ("envoyproxy/envoy:v1.36-latest", 10000, "/nothing"),
     "couchdb": ("couchdb:3", 5984, "/_up", "-e COUCHDB_USER=admin -e COUCHDB_PASSWORD=admin"),
     "neo4j": ("neo4j:community", 7474, "/"),
@@ -49,8 +48,11 @@ IMAGES = {
     "jupyter": ("quay.io/jupyter/minimal-notebook:latest", 8888, "/api"),
     "cassandra": ("cassandra:5", 9042, (b"\x04\0\0\0\x05\0\0\0\0", b"\x84\0"), "-e MAX_HEAP_SIZE=512M -e HEAP_NEWSIZE=128M"),
 }
-# This one waits for its connections in a way that cannot be carried over (IOCB_CMD_POLL). It has to be told so, and to go on.
-STAYS = {"redpanda": ("redpandadata/redpanda:latest", 9644, "/v1/status/ready", "", "redpanda start --mode dev-container --smp 1 --memory 750M")}
+# These wait for their connections in a way that cannot be carried over (IOCB_CMD_POLL). transplant has to say so, and they have to go on.
+STAYS = {
+    "redpanda": ("redpandadata/redpanda:latest", 9644, "/v1/status/ready", "", "redpanda start --mode dev-container --smp 1 --memory 750M"),
+    "scylla": ("scylladb/scylla:latest", 9042, (b"\x04\0\0\0\x05\0\0\0\0", b"\x84\0"), "", "--smp 1 --memory 750M --overprovisioned 1 --developer-mode 1"),
+}
 ASKER = """
 import http.client, json, socket, sys, time
 host, port, path, send, starts, hello = json.loads(sys.argv[1])

@@ -105,7 +105,7 @@ def test():
     p = argparse.ArgumentParser()
     p.add_argument("--times", type=int, default=2)
     p.add_argument("--only", default="")
-    p.add_argument("--rate", type=int, default=3000, help="reads and writes that its disk does in a second")
+    p.add_argument("--rate", type=int, default=3000, help="reads and writes that its disk does in a second, or 0 for as many as it can")
     p.add_argument("--transplant", default=os.path.join(here, "..", "out", "transplant"))
     p.add_argument("flags", nargs="*")
     a = p.parse_args()
@@ -116,7 +116,7 @@ def test():
         for n in range(a.times if a.only in ("", name) else 0):
             outside()
             sh(f"docker rm -fv {name}; docker volume rm {name}", check=False)
-            sh(f"docker run -d --name {name} -p 3306:3306 -v {name}:/var/lib/mysql -e {empty}=1 --device-read-iops {disk}:{a.rate} --device-write-iops {disk}:{a.rate} {image} --innodb-buffer-pool-size=64M --innodb-flush-method=O_DIRECT")
+            sh(f"docker run -d --name {name} -p 3306:3306 -v {name}:/var/lib/mysql -e {empty}=1 {f'--device-read-iops {disk}:{a.rate} --device-write-iops {disk}:{a.rate}' if a.rate else ''} {image} --innodb-buffer-pool-size=64M --innodb-flush-method=O_DIRECT")
             client = subprocess.Popen(["ip", "netns", "exec", "outside", "python3", "-u", os.path.abspath(__file__), "load"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 
             def say(word):
@@ -140,6 +140,8 @@ def test():
             print(f"{'ok   ' if good else 'FAIL '} {name} {last['is']}, move {n + 1}: {rings} rings for requests that it does not wait for, {direct} files open past the page cache; {before['paid']} payments before the move, {during['paid'] - before['paid']} during it, "
                   f"{last['paid'] - during['paid']} after it; stood still for {m.get('held_ms', 0):.0f} ms, stops before of {[round(x['frozen_ms']) for x in m.get('rounds', [])]} ms; the slowest payment or read took {during['longest']:.2f} s, before the move {before['longest']:.2f} s; "
                   f"it runs for {last['up']} s; {last['wrong'] or 'every payment is there, and every page is whole'} {r.stderr[-1500:] if not good else ''}", flush=True)
+            if m:
+                print("      ", json.dumps({s["name"]: round(s["ms"]) for s in m["steps"]}), json.dumps(m["copy"]), "memory in rounds", [x["pages"] * 4 // 1024 for x in m["rounds"]], "MiB; files sent", [n >> 20 for n in m["files_bytes"]], "and read", [n >> 20 for n in m["files_read"]], "MiB", flush=True)
             if m.get("machine") and "--rehearse" not in a.flags:
                 sh(f"{a.transplant} forget {name} --yes")
                 drop(m["machine"])

@@ -19,7 +19,7 @@ import (
 // the file, or into the program's memory. Nothing in /proc tells of them. But the kernel counts them in the file's inode, so that
 // it does not cut the file short meanwhile, and its tracing can read that number out when a file is shown to it.
 //
-// Through the same interface a program can wait for its connections (IOCB_CMD_POLL, as Redpanda does). The kernel has a list of what
+// Through the same interface a program can wait for its connections (IOCB_CMD_POLL, as ScyllaDB and Redpanda do). The kernel has a list of what
 // is waited for like that, and Disk knows whether it is empty.
 type Disk struct {
 	at   string // its directory in tracefs
