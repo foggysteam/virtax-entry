@@ -304,11 +304,11 @@ func (c *container) patience(long bool) error {
 	return nil
 }
 
-// forget makes this host forget the container's hardware address, so that what comes for it waits. Whoever waits already is told
-// at that moment that there is no way to the container. So first they are let go, and it is forgotten once: "ip neigh flush"
-// does it again and again until it finds nothing, and so turns away who came in between.
+// forget makes this host forget the container's hardware address, so that what comes for it waits. The entry stays, and only its
+// state goes back to what it was before the first question. If it were deleted, whoever waits on it at that moment would be told
+// that there is no way to the container.
 func (l link) forget() string {
-	return fmt.Sprintf("neigh replace %[1]s lladdr %[2]s dev %[3]s nud reachable\nneigh del %[1]s dev %[3]s\n", l.ip(), l.MAC, l.Bridge)
+	return fmt.Sprintf("neigh replace %s lladdr %s dev %s nud none\n", l.ip(), l.MAC, l.Bridge)
 }
 
 // closeGate silences the container. What arrives for it from now on waits in this host's queue for its hardware address,
