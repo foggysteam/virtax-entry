@@ -24,7 +24,7 @@ All that I know of. The ones that decide whether transplant is for you are in th
 - **MPTCP ends at the move.** Servers written in Go listen with it, and arrive with an ordinary TCP socket, which for ordinary clients is the same. While a client is connected that does speak MPTCP, the container cannot move, and the original goes on.
 - **Some small things change with the kernel.** A timer that has expired several times, and that nobody has read yet, says that it expired once. A program that asked for a signal when its parent ends does not get it any more, if it is the container's first: the parent that it meant was Docker's. And a filter for system calls that forbids what the restore itself needs, such as `setgroups`, stops the move, unless the program has given up new privileges (`no_new_privs`), as one that sets its own filter in a container has to. Then the original goes on.
 - **AppArmor stays behind.** virtax's guest kernel cannot enforce Docker's profile. The container's seccomp filter, capabilities and user come along.
-- **After a move, virtax takes back memory that the move needed.** On a server with 2 processors, clients may wait a few hundredths of a second more for that.
+- **After a move, virtax takes back memory that the move needed.** On a small server, clients may wait a few hundredths of a second more for that.
 
 ## The way through the old host
 
