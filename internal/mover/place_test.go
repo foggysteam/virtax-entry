@@ -135,8 +135,9 @@ func TestNewNeighbourOfASleeper(t *testing.T) {
 		}
 		if !restarted { // the network is made again under another name, and the journal says so
 			for _, bridge := range []string{"br-other", "br-tried"} {
-				j.Container.Links[0].Bridge = bridge
-				if err := j.write(); err != nil {
+				now, _ := readJournal(c.dir())
+				now.Container.Links[0].Bridge = bridge
+				if err := now.write(); err != nil {
 					t.Fatal(err)
 				}
 				if at := web.asks("198.19.0.2", everybody); (at == nil) != (bridge == "br-other") {
