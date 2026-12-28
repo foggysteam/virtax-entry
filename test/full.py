@@ -22,10 +22,10 @@ def free():
     return min(m["poolFree"] for m in json.loads(sh("vx node list --json"))["members"] if "poolFree" in m) / 2**30
 
 
-def filler(name, count):
+def filler(name, count, size="60G"):
     """A machine that writes so many MiB to its disk, or until it cannot."""
     disk = json.loads(sh(f"vx disk from-image docker.io/library/python:3.13-alpine --name {name} --json"))["id"]
-    sh(f"vx disk wait {disk}; vx disk grow {disk} 60G")
+    sh(f"vx disk wait {disk}" + (f"; vx disk grow {disk} {size}" if size else ""))
     machine = json.loads(sh(f"vx machine create {disk} --name {name} --json --wait -- sleep infinity"))["id"]
     sh(f"vx machine exec {machine} --no-terminal -- sh -c 'dd if=/dev/urandom of=/fill bs=1M count={count} >/dev/null 2>&1 &'")
     return machine, disk
@@ -55,10 +55,10 @@ world = World()
 sh(f"{a.transplant} move ledger")
 point = json.loads(sh(f"{a.transplant} point ledger --json"))["name"]
 kept = json.loads(sh("vx cluster pool --json"))["reserve"] / 2**30
-near, near_disk = filler("full-near", 0)
-sh(f"vx machine exec {near} --no-terminal -- dd if=/dev/urandom of=/fill bs=1M count={int((free() - kept - 0.6) * 1024)} conv=fsync")
+near, near_disk = filler("full-near", 0, size=None)  # a larger file system would write a gigabyte about itself, in its own time
+sh(f"vx machine exec {near} --no-terminal -- dd if=/dev/urandom of=/fill bs=1M count={int((free() - kept - 0.75) * 1024)} conv=fsync")
 for _ in range(60):  # the container goes on writing, so this pool never comes to rest
-    if (left := free()) < kept + 0.9:
+    if (left := free()) < kept + 0.95:
         break
     time.sleep(1)
 print(f"the pool is short of room: {left:.1f} GiB are left, and virtax keeps {kept:.1f} of them for what is new", flush=True)
@@ -70,7 +70,7 @@ for command in ("point ledger", "sleep ledger --now", "fork ledger", f"back ledg
     check(r.returncode == 1 and "too little room" in r.stderr and took < 5, f"transplant {command}: {r.stderr.strip()} ({took:.1f} s)")
 last = world.end()
 check(not last["wrong"] and last["longest_ms"] < 1500, f"it goes on: {last['answered']} requests, longest wait {last['longest_ms']} ms, {last['wrong'] or 'none lost'}")
-sh(f"vx machine stop {near} --force --wait; vx machine remove {near}; vx disk remove {near_disk}")
+sh(f"timeout 120 vx machine stop {near} --force --wait && vx machine remove {near} && vx disk remove {near_disk}")
 sh(f"docker rm -f ledger; {a.transplant} forget ledger --yes", check=False)
 sh("for m in $(vx machine list --json | jq -r '.machines[] | select(.name | startswith(\"ledger\")) | .id'); do vx machine stop $m --force --wait; vx machine remove $m --disks all; done")
 settled()
