@@ -50,6 +50,47 @@ func TestPatient(t *testing.T) {
 	}
 }
 
+// A machine with too much to do answers late. How long that may take depends on whether somebody waits.
+func TestReach(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	const token = "0123456789abcdef0123456789abcdef"
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				time.Sleep(silence + time.Second)
+				sealed, err := Accept(conn.(*net.TCPConn), token)
+				if err != nil {
+					return
+				}
+				defer sealed.Close()
+				var q Request
+				Read(sealed, &q)
+				Write(sealed, Reply{})
+			}()
+		}
+	}()
+	hurried, patient := make(chan error, 1), make(chan error, 1)
+	for reach, done := range map[time.Duration]chan error{0: hurried, 15 * time.Second: patient} {
+		go func() {
+			done <- Client{Address: l.Addr().String(), Token: token, Reach: reach}.Call(t.Context(), "status", nil, nil)
+		}()
+	}
+	if err := <-hurried; err == nil {
+		t.Error("it waited for longer than somebody may have to")
+	}
+	if err := <-patient; err != nil {
+		t.Error("it gave up:", err)
+	}
+}
+
 // The memory that crosses a network must not be readable there, and nobody without the token may take it or give it.
 func TestSealed(t *testing.T) {
 	const token, secret = "0123456789abcdef0123456789abcdef", "the program's memory"

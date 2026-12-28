@@ -3,6 +3,7 @@
 package wire
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"encoding/binary"
@@ -186,20 +187,23 @@ type Client struct {
 	Address string // host:port
 	Token   string
 	Patient bool // wait for as long as the machine takes no data, which it also does when its disk is slow
+
+	Reach time.Duration // for how long it may give no sign of life. Nothing: silence
 }
 
 // A machine that died answers nothing. This bounds how long the mover waits before it knows.
 const silence = 4 * time.Second
 
 func (c Client) dial(ctx context.Context) (*net.TCPConn, error) {
+	reach := cmp.Or(c.Reach, silence)
 	d := net.Dialer{
-		Timeout:         silence,
-		KeepAliveConfig: net.KeepAliveConfig{Enable: true, Idle: time.Second, Interval: time.Second, Count: 3},
+		Timeout:         reach,
+		KeepAliveConfig: net.KeepAliveConfig{Enable: true, Idle: time.Second, Interval: time.Second, Count: int(reach/time.Second) - 1},
 	}
 	if !c.Patient {
 		d.Control = func(_, _ string, raw syscall.RawConn) error {
 			return raw.Control(func(fd uintptr) {
-				unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_USER_TIMEOUT, int(silence.Milliseconds()))
+				unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_USER_TIMEOUT, int(reach.Milliseconds()))
 			})
 		}
 	}
@@ -212,7 +216,7 @@ func (c Client) dial(ctx context.Context) (*net.TCPConn, error) {
 		return nil, err
 	}
 	t := tls.Client(conn, config)
-	ctx, cancel := context.WithTimeout(ctx, silence)
+	ctx, cancel := context.WithTimeout(ctx, reach)
 	defer cancel()
 	if err := t.HandshakeContext(ctx); err != nil {
 		conn.Close()

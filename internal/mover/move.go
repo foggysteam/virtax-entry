@@ -328,6 +328,7 @@ func (m *move) run(ctx context.Context) error {
 		}
 	}
 	enough() // from here on there is a limit to all of it
+	m.agent.Reach = 0
 	if err = m.step("hold", func() error { return c.holdNew(limited) }); err != nil {
 		return err
 	}
@@ -449,6 +450,7 @@ func (m *move) reachMachine(ctx context.Context) error {
 			return fmt.Errorf("%w. The port lets in only %s. If virtax sees this host at another address, say which with --as", err, m.j.Machine.Host)
 		}
 		if err == nil || time.Now().After(end) || ctx.Err() != nil {
+			m.agent.Reach = 15 * time.Second // a machine that has much to do may be slow. Nobody waits for it before the pause
 			return err
 		}
 	}
