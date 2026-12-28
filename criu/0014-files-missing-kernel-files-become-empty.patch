@@ -43,7 +43,7 @@ index 3c74e64..27bfc6d 100644
 +	    (mi->fstype->code != FSTYPE__PROC && mi->fstype->code != FSTYPE__SYSFS && mi->fstype->code != FSTYPE__CGROUP2))
 +		return -1;
 +
-+	at = strlen(mi->ns_mountpoint) - 1; /* it begins with ./ */
++	at = strlen(mi->ns_mountpoint); /* that begins with a slash, and the path does not */
 +	if (mi->fstype->code == FSTYPE__PROC && strlen(rfi->path) > at && isdigit(rfi->path[at])) {
 +		snprintf(whose, sizeof(whose), "%s", rfi->path);
 +		*strrchr(whose, '/') = 0;

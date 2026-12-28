@@ -142,9 +142,13 @@ for name in args or IMAGES:
         log = sh(f"vx machine logs {m['machine']} --tail 50 2>&1", check=False)
         crashed = [x for x in log.splitlines() if "ended with code" in x or "the kernel says" in x]
         good = not seen["wrong"] and not crashed and answers(port, what)
+        # Files in /proc and /sys that it had open and that its new kernel does not have, see criu/0014 and criu/0018.
+        fds = sh(f"vx machine exec {m['machine']} --no-terminal -- sh -c 'ls -l /proc/[0-9]*/fd 2>/dev/null'", check=False)
+        empty, own = fds.count("/memfd:nothing"), len(re.findall(r"-> /proc/\d+/task/\d+/", fds))
         failed += [] if good else [name]
         print(f"{'PASS' if good else 'FAIL'}  {name}: held still for {m['held_ms']:.0f} ms, {m['processes']} processes, {m['rounds'][0]['pages'] * 4 // 1024} MiB of memory. "
-              f"{seen['asked']} answers on {seen['connections']} connections, longest wait {seen['longest_ms']} ms {seen['wrong'] or ''} {crashed or ''}", flush=True)
+              f"{seen['asked']} answers on {seen['connections']} connections, longest wait {seen['longest_ms']} ms {seen['wrong'] or ''} {crashed or ''}"
+              f"{f'{empty} open files of the old kernel are empty now, and {own} are about its own threads' if empty or own else ''}", flush=True)
         sh(f"{transplant} forget {name} --yes", check=False)
         drop(m["machine"])
     sh(f"docker rm -fv {name}; docker rmi -f {image}", check=False)
