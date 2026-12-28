@@ -469,17 +469,17 @@ func TestChangesThatOnlyBegin(t *testing.T) {
 	}
 }
 
-// What the kernel's lines mean: which blocks of a file have to be read again. The numbers are those of a block, 64 KiB.
+// What the kernel's lines mean: which blocks of a file have to be read again. The numbers are those of a block, 16 KiB.
 func TestNote(t *testing.T) {
 	for line, want := range map[string]string{
-		"py-1 [002] d..1. 971.017975: writeback_dirty_folio: bdi 253:0: ino=77 index=17":                                                         "1",
-		"py-1 [002] d..1. 971.017975: writeback_dirty_folio: bdi 253:0: ino=77 index=48":                                                         "3",
-		"py-1 [002] d..1. 971.017975: writeback_dirty_folio: bdi 253:0: ino=77 index=64":                                                         "4 5 6 7",
+		"py-1 [002] d..1. 971.017975: writeback_dirty_folio: bdi 253:0: ino=77 index=17":                                                         "4",
+		"py-1 [002] d..1. 971.017975: writeback_dirty_folio: bdi 253:0: ino=77 index=48":                                                         "12 13 14 15",
+		"py-1 [002] d..1. 971.017975: writeback_dirty_folio: bdi 253:0: ino=77 index=64":                                                         "16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31",
 		"py-1 [002] d..1. 971.017975: writeback_dirty_folio: bdi 253:0: ino=78 index=64":                                                         "",
-		"py-1 [001] ..... 971.0: iomap_dio_rw_begin: dev 253:1 ino 0x4d size 0x100000 offset 0x20000 length 0x2000 done_before 0x0 flags DIRECT": "2",
-		"py-1 [001] ..... 971.0: iomap_dio_complete: dev 253:1 ino 0x4d size 0x100000 offset 0x32000 flags DIRECT aio 0 error 0 ret 8192":        "3",
+		"py-1 [001] ..... 971.0: iomap_dio_rw_begin: dev 253:1 ino 0x4d size 0x100000 offset 0x20000 length 0x2000 done_before 0x0 flags DIRECT": "8",
+		"py-1 [001] ..... 971.0: iomap_dio_complete: dev 253:1 ino 0x4d size 0x100000 offset 0x32000 flags DIRECT aio 0 error 0 ret 8192":        "12",
 		"py-1 [001] ..... 971.0: iomap_dio_complete: dev 253:1 ino 0x4d size 0x100000 offset 0x32000 flags DIRECT aio 0 error -5 ret -5":         "all",
-		"py-1 [001] ..... 971.0: ext4_punch_hole: dev 253,1 ino 77 offset 65535 len 2 mode KEEP_SIZE|PUNCH_HOLE":                                 "0 1",
+		"py-1 [001] ..... 971.0: ext4_punch_hole: dev 253,1 ino 77 offset 65535 len 2 mode KEEP_SIZE|PUNCH_HOLE":                                 "3 4",
 		"py-1 [001] ..... 971.0: ext4_collapse_range: dev 253,1 ino 77 offset 1048576 len 1048576":                                               "all",
 		"py-1 [001] ..... 971.0: ext4_truncate_enter: dev 253,1 ino 77 blocks 98304":                                                             "all",
 		"a: writeback_dirty_folio: ino=1 [002] d..1. 971.0: writeback_dirty_folio: bdi 253:0: ino=77 index=1":                                    "0",

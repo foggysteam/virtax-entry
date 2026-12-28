@@ -36,6 +36,6 @@ type entry struct {
 }
 
 const (
-	block = 64 << 10
-	batch = 16 * block
+	block = 16 << 10 // a page of MySQL's, and two of Postgres'. What a database writes here and there should not take much more along
+	batch = 1 << 20
 )
