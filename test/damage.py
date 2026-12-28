@@ -1,5 +1,7 @@
 # Is anything in a program's memory different after a move, a live move between two workers, a point or a fork, or does it crash?
 # For a container that transplant moved, and side by side for a plain virtax machine that transplant never touched. Runs as root.
+# The plain one is there to compare with. What goes wrong with it, or with a copy of it, is told and counted, but is no fault of
+# transplant's: only what goes wrong with the moved one makes this test fail.
 #   damage.py memory [--seconds N]    a program that keeps checking all of its memory (test/memory)
 #   damage.py forks  [--seconds N]    the program of the other tests under load, and forks of it, one after the other
 import argparse, json, os, subprocess, sys, time
@@ -64,9 +66,9 @@ def see(who, machine, further=0):
     if further and (now is None or first is None or now < first + further):
         bad.append(f"it does not come further: {first}, {now}")
     if bad:
-        wrong.append(who)
+        (without if "plain" in who else wrong).append(who)
     if bad or a.what == "memory":
-        print(f"{'FAIL' if bad else 'ok  '} {who}, on {vx(f'machine get {machine}').get('on')}: {'; '.join(bad) or f'read {now - first} halves of its memory, all as it was written'}", flush=True)
+        print(f"{'ok  ' if not bad else 'without transplant:' if 'plain' in who else 'FAIL'} {who}, on {vx(f'machine get {machine}').get('on')}: {'; '.join(bad) or f'read {now - first} halves of its memory, all as it was written'}", flush=True)
     return not bad
 
 
@@ -83,7 +85,33 @@ def away(point, disk, machine):
     sh(f"vx machine stop {machine} --force --wait; vx machine remove {machine}; vx disk remove {disk}; vx point remove {point}", check=False)
 
 
-wrong, program, world = [], {}, None
+def begin():
+    """Another plain machine, with the same program."""
+    program.pop("the plain one", None)
+    disk = vx(f"disk from-image docker.io/library/{IMAGE} --name plain{len(without)}")["id"]
+    sh(f"vx disk wait {disk}")
+    plain = vx(f"machine create {disk} --name plain{len(without)} --cpus 2 --memory 1G --net eth0={net} --wait -- sleep infinity")["id"]
+    if a.what == "memory":
+        sh(f"vx machine fs write {plain} /memory --input {MEMORY} --mode 755")
+        inside(plain, f"echo /memory.log > /log; (/memory {a.mib} /memory.log; echo ended with $? > /ended) >/dev/null 2>&1 &")
+    else:
+        sh(f"vx machine fs write {plain} /ledger.py --input {here}/ledger.py; vx machine fs write {plain} /load.py --input /tmp/load.py")
+        inside(plain, "echo 1 > /proc/sys/kernel/print-fatal-signals; (python -u /ledger.py; echo ledger ended with $? >> /ended) >/ledger.log 2>&1 & (python -u /load.py; echo its load ended with $? >> /ended) >/load.log 2>&1 &")
+    time.sleep(3)
+    return plain if see("the plain one", plain, further) else gone(plain)
+
+
+def failed(who, why):
+    without.append(who)
+    print("without transplant:", who, str(why)[-600:], flush=True)
+
+
+def gone(machine):
+    print("\n".join(sh(f"vx machine logs {machine} --tail 15", check=False).splitlines()), flush=True)
+    sh(f"vx machine stop {machine} --force --wait; vx machine remove {machine}", check=False)
+
+
+wrong, without, program, world, net, further = [], [], {}, None, None, 6 if a.what == "memory" else 1
 if a.what == "memory":
     sh(f"docker rm -f memory; mkdir -p {os.path.dirname(MEMORY)}", check=False)
     sh(f"docker run --rm -e CGO_ENABLED=0 -v {here}/memory:/src:ro -v {os.path.dirname(MEMORY)}:/out -w /src golang:1-alpine go build -o /out/memory main.go")
@@ -95,35 +123,37 @@ else:
 print(sh(f"{a.transplant} move {name} 2>&1").splitlines()[-1], flush=True)
 moved = next(s for s in json.loads(sh(f"{a.transplant} status")) if s["Container"] == name)["MachineID"]
 net = vx("network list")["networks"][0]["id"]
-disk = vx(f"disk from-image docker.io/library/{IMAGE} --name plain")["id"]
-sh(f"vx disk wait {disk}")
-plain = vx(f"machine create {disk} --name plain --cpus 2 --memory 1G --net eth0={net} --wait -- sleep infinity")["id"]
 if a.what == "memory":
-    sh(f"vx machine fs write {plain} /memory --input {MEMORY} --mode 755")
-    inside(plain, f"echo /memory.log > /log; (/memory {a.mib} /memory.log; echo ended with $? > /ended) >/dev/null 2>&1 &")
     inside(moved, "find / -path /proc -prune -o -path /sys -prune -o -name memory.log -print 2>/dev/null | head -1 > /log")
 else:
     open("/tmp/load.py", "w").write(LOAD)
-    sh(f"vx machine fs write {plain} /ledger.py --input {here}/ledger.py; vx machine fs write {plain} /load.py --input /tmp/load.py")
-    inside(plain, "echo 1 > /proc/sys/kernel/print-fatal-signals; (python -u /ledger.py; echo ledger ended with $? >> /ended) >/ledger.log 2>&1 & (python -u /load.py; echo its load ended with $? >> /ended) >/load.log 2>&1 &")
     inside(moved, "echo 1 > /proc/sys/kernel/print-fatal-signals")
-time.sleep(3)
+plain = begin()
 workers = [n["name"] for n in vx("node list")["members"] if n.get("kind") == "worker"]
-further, rounds = 6 if a.what == "memory" else 1, 0
-see("the plain one", plain, further)
+rounds = 0
 see("the moved one", moved, further if a.what == "memory" else 0)
 while not wrong and time.time() - began < a.seconds:
     rounds += 1
+    plain = plain or begin()
     if a.what == "memory":
         for who, machine in ("the moved one", moved), ("the plain one", plain):
-            if len(workers) > 1:
-                sh(f"vx machine move {machine} --to {next(w for w in workers if w != vx(f'machine get {machine}')['on'])} --wait")
-                see(f"{who}, after a live move", machine, further)
-            made = copy(machine, f"copy{rounds}")
-            see(f"a copy of {who}", made[2], further)
-            away(*made)
-            program.pop(f"a copy of {who}", None)
-            see(f"{who}, after its copy", machine, further)
+            if not machine:
+                continue
+            try:
+                if len(workers) > 1:
+                    sh(f"vx machine move {machine} --to {next(w for w in workers if w != vx(f'machine get {machine}')['on'])} --wait")
+                    see(f"{who}, after a live move", machine, further)
+                made = copy(machine, f"copy{rounds}")
+                see(f"a copy of {who}", made[2], further)
+                away(*made)
+                program.pop(f"a copy of {who}", None)
+                fine = see(f"{who}, after its copy", machine, further)
+            except SystemExit as e:
+                if machine == moved:
+                    raise
+                fine = failed(who, e)
+            if machine == plain and not fine:
+                plain = gone(plain)
         continue
     r = subprocess.run([a.transplant, "fork", name, "--json"], capture_output=True, text=True)
     if r.returncode:
@@ -136,10 +166,16 @@ while not wrong and time.time() - began < a.seconds:
             print("FAIL a fork of the moved one does not answer:", said, flush=True)
         see(f"fork {rounds} of the moved one", fork["machine"])
         sh(f"{a.transplant} drop {name} {fork['name']}", check=False)
-    made = copy(plain, f"copy{rounds}")
-    see(f"fork {rounds} of the plain one", made[2], 1)
-    away(*made)
-    see("the plain one", plain, 1)
+    if plain:
+        try:
+            made = copy(plain, f"copy{rounds}")
+            see(f"fork {rounds} of the plain one", made[2], 1) or gone(made[2])
+            away(*made)
+            fine = see("the plain one", plain, 1)
+        except SystemExit as e:
+            fine = failed("the plain one", e)
+        if not fine:
+            plain = gone(plain)
     see("the moved one", moved)
     seen = world.say("look")
     if seen["wrong"]:
@@ -147,5 +183,5 @@ while not wrong and time.time() - began < a.seconds:
         print("FAIL the clients of the moved one:", seen, flush=True)
     if rounds % 5 == 0:
         print(f"ok   {rounds} forks of each, after {time.time() - began:.0f} s. {seen['answered']} requests to the moved one, the longest wait was {seen['longest_ms']} ms", flush=True)
-print(json.dumps({"rounds": rounds, "of each": "forks" if a.what == "forks" else "live moves, points and copies" if len(workers) > 1 else "points and copies", "wrong": wrong}))
+print(json.dumps({"rounds": rounds, "of each": "forks" if a.what == "forks" else "live moves, points and copies" if len(workers) > 1 else "points and copies", "wrong": wrong, "wrong without transplant": without}))
 sys.exit(1 if wrong else 0)
