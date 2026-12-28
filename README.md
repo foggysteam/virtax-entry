@@ -40,6 +40,15 @@ clients  -->  published port, bridge, address, as ever          +---------------
 clients  -->  an address of its own, once you want to be rid of the Docker host
 ```
 
+**Why into virtax.** A container in Docker can be started and stopped. In a virtax machine it is something that can be copied and put away, memory and all: forked from a point as often as you like, asleep within seconds and awake in a fraction of one, moved from server to server while it runs. What was missing is a way in for what is already running, and clients that stay connected through all of it. That is what transplant adds, without any change to virtax.
+
+**What is hard about it:**
+
+- **Exactly one copy may answer, whatever fails.** One transaction in the old host's kernel is the commit, and a note on the machine's disk decides when a power cut takes that kernel away. In the [tests](MEASURED.md#killed-at-every-moment) it was killed or stopped 329 times, at each of its 12 steps, at random moments, and by cutting the power. Each time exactly one copy went on, the right one, and nothing was lost or done twice.
+- **No client may notice.** While nobody can answer, packets wait in the kernel instead of being lost, and new connections wait outside.
+- **The other side has another kernel**, and CRIU, which writes down processes and makes them again, was not made for that, nor for a database with 25 processes that share a gigabyte. It took [eighteen patches](criu/). Now 40 images from Docker Hub move as they are.
+- **A fork wakes up in the middle of the original's life**, with its connections and its secrets, and must never answer its clients. Two walls see to that before the fork itself knows that it is one, and one of them is virtax's own.
+
 ## Try it
 
 **On GitHub, without a server.** Fork this repository, open *Actions* and allow workflows there, choose *demo*, and press *Run workflow*. It installs a one-server virtax on the runner, builds everything and runs the demo, in 5 to 7 minutes.
@@ -87,6 +96,14 @@ A move gives up, and the original goes on, if the program would stand still for 
 
 After a move it is an ordinary virtax machine, and `docker exec` and `docker logs` do not reach the program any more: `vx machine logs MACHINE` shows what it prints, and `vx machine exec MACHINE` opens a shell beside it. Its files are in the machine too, so whatever backs up the old volume backs up the past.
 
+`docker compose` does not know of the move. So before its next `down` or `up`, say in the compose file that this service has moved. Then compose leaves it alone, and the others go on finding it by its name:
+
+```yaml
+services:
+  db: {profiles: [moved]}
+  web: {depends_on: {db: {condition: service_healthy, required: false}}}   # if it waits for db
+```
+
 ### Without the old server
 
 An open connection cannot be told to go on at another address. So after a move all clients still come in through the old host, and none of them has to know of it. That is for the change-over, and need not stay so:
@@ -97,11 +114,11 @@ An open connection cannot be told to go on at another address. So after a move a
 
 ## What virtax makes of it
 
-A container in Docker can be started and stopped. In a virtax machine it is something that can be copied and put away, memory and all. What transplant adds is that its clients can stay connected meanwhile, because the old host still stands between them and the machine.
+What makes all of this possible with clients that stay connected is that the old host still stands between them and the machine.
 
 **A fork of something that is in use.** virtax starts a machine from a point as often as you like. Such a fork wakes up in the middle of the original's life, with its open connections, its end of the tunnel and its key, and must not answer the original's clients. Two walls see to that before the fork itself has noticed anything. In the machine, the tunnel sends only from the original's address, which a fork does not have. And outside of it, virtax lets no fork send into the old host's tunnel (an `--egress` rule that only forks get). Then the agent in the fork sees that its address is new, throws the key away and gives it a network of its own. A container that is still in Docker can be forked as well: that is a move without the last step.
 
-What it costs the original: its machine is held for a moment while virtax takes the point, and is slow until it has fetched again what it needs of its memory. On one server with 4 processors a client waited 0.65 seconds at most for a point, and 0.05 while forks started from it, in two runs ([1](https://github.com/foggysteam/virtax-entry/actions/runs/52243382446), [2](https://github.com/foggysteam/virtax-entry/actions/runs/52262063956)). In a cluster whose servers are themselves virtual machines in a virtual machine, where memory is far slower, it was 2.6 and 1.9 seconds at most in six runs (linked below). So transplant lets the forks start only once the original answers as before.
+What it costs the original: its machine is held for a moment while virtax takes the point, and is slow until it has fetched again what it needs of its memory. On one server with 4 processors a client waited 0.65 seconds at most for a point, and 0.05 while forks started from it, in two runs ([1](https://github.com/foggysteam/virtax-entry/actions/runs/52243382446), [2](https://github.com/foggysteam/virtax-entry/actions/runs/52262063956)). In a cluster whose servers are themselves virtual machines in a virtual machine, where memory is far slower, it was 2.6 and 1.9 seconds at most in six runs (linked below). So transplant lets the forks start only once the original answers as before, or after 5 seconds, and then it says that.
 
 **Asleep, with its connections open.** virtax puts a machine away within seconds and wakes it in a fraction of one, and it can do the waking by itself when a new connection comes for a name that it serves. But a database has clients who stay connected for days. While it sleeps, the old host receives what comes for it. It answers those who only ask whether the other side is still there, as Docker's proxy does every 15 seconds. The first packet that says anything more wakes the machine, and is delivered.
 
@@ -132,7 +149,7 @@ release                   ends                the copy                     is he
 
 **Files that are written while they are copied** go in passes, and in the last one only what changed. A file that is written through a mapping hides that, because only the first write changes its time stamp. So the mover finds such mappings and compares those files block by block. A database keeps its tables in files of 1 GiB, of which it writes a page here and there, so the kernel's own tracing tells which parts of a large file were written. And the copy gives way to the program: it keeps measuring how long a small write takes on that disk, and slows down when that is too long.
 
-**The place in Docker stays taken.** After the move the original is still there, paused, so Docker keeps its address and its ports for it. When Docker or the host restarts, or after `transplant free`, a stand-in takes the place: a container that does nothing, with the same address, names and ports. If somebody starts the old copy again, or lets `docker compose` make a new one, `transplant watch` stops it, because its files are from before the move.
+**The place in Docker stays taken.** After the move the original is still there, paused, so Docker keeps its address and its ports for it. When Docker or the host restarts, or after `transplant free`, a stand-in takes the place: a container that does nothing, with the same address, names and ports. If somebody starts the old copy again, or lets `docker compose` make a new one, its files are from before the move. So `transplant watch` takes it off its network at once and then stops it.
 
 **The machine is a stock one**, with virtax's own guest kernel and a normal disk. If it stops and starts again, its memory is gone, as with any computer. The agent in it then starts the container from its files, by Docker's restart policy.
 
@@ -140,7 +157,7 @@ The code: [`internal/mover`](internal/mover) is the old host's side, [`internal/
 
 ## Measured
 
-All of this ran on GitHub's standard runner, with virtax 0.1.24: 4 processors, which run Docker, virtax, the load and the machine all at once. There is a link to each run, which names its commit. Since the oldest of them, only the way in which a container gets a network of its own has changed, for forks and for `leave`, and the runs that test those are newer. (GitHub shows the log to whoever is signed in there.) To repeat one, fork this repository: *Actions*, *demo*, with the command as input. Tests that need more than one server say *cluster* or *outage* here, which is the second input: then the servers are virtual machines on the runner. That takes an Intel processor. If GitHub gives the run another one, it cancels itself at once, and has to be started again.
+All of it on GitHub's standard runner, with 4 processors for Docker, virtax, the load and the machine together. [MEASURED.md](MEASURED.md) has the rest, a link to each run, and how to repeat it.
 
 | Moved while in use | Stood still for | Longest wait of a client |
 | - | - | - |
@@ -153,42 +170,7 @@ All of this ran on GitHub's standard runner, with virtax 0.1.24: 4 processors, w
 | The demo's Postgres, with 300 payments a second | 0.49 s | 0.50 s |
 | Postgres with 1 GiB in its shared buffers, 20 clients | 0.95 s | 0.98 s |
 
-These are the slowest of three runs, each with a rehearsal and a move ([1](https://github.com/foggysteam/virtax-entry/actions/runs/52237129488), [2](https://github.com/foggysteam/virtax-entry/actions/runs/52235651681), [3](https://github.com/foggysteam/virtax-entry/actions/runs/52237129208), and the demo: [1](https://github.com/foggysteam/virtax-entry/actions/runs/52262701401), [2](https://github.com/foggysteam/virtax-entry/actions/runs/52264426001), [3](https://github.com/foggysteam/virtax-entry/actions/runs/52264986235)). The commands are `python3 -u test/real.py`, `test/crowd.py`, `test/large.py` and `demo/run.sh`. "Stood still" is the last pause, and its clock begins before Docker is even asked to pause, so a client can wait for less than that. The rounds before it stop the program as well, for a moment each, and clients are answered in between: four times for 0.06 to 0.07 seconds in the move at the top of this page. The pause grows with the memory, because in it every shared page is compared once more, and the marks of all others are read: from 0.29 to 1.03 seconds for 1 GiB in the table below. No request was lost in any of them, and no connection broke.
-
 **Between two real servers** the only numbers so far are from 27 December, with older code and without a log that you could open: two rented machines with 4 processors each. The demo's Postgres stood still for 0.69 seconds there, and one with 4 GiB in its shared buffers for 1.61.
-
-| Killed or stopped | Tries | Exactly one copy answers, the right one, and nothing was lost or done twice | Repeat it with |
-| - | - | - | - |
-| Mover killed before and after each of the 12 steps, with and without its guard | [48](https://github.com/foggysteam/virtax-entry/actions/runs/52221988204) | 48 | `python3 -u test/chaos.py --steps` |
-| Mover, guard, CRIU, agent or machine killed at a random moment | [45](https://github.com/foggysteam/virtax-entry/actions/runs/52221988204) and [90](https://github.com/foggysteam/virtax-entry/actions/runs/52242840425) | 135 | `python3 -u test/chaos.py --random 90` |
-| Ctrl-C, a closed terminal, a service manager's stop | [60](https://github.com/foggysteam/virtax-entry/actions/runs/52242913028) | 60 | `python3 -u test/chaos.py --only stop --random 60` |
-| `sleep`, `wake` and `back` killed at each step, and at random | [30](https://github.com/foggysteam/virtax-entry/actions/runs/52263413623) | 30 | `python3 -u test/nights.py` |
-| `leave` killed at each step, and at random | [33](https://github.com/foggysteam/virtax-entry/actions/runs/52264656126) | 33 | `python3 -u test/leave.py --kills 22` |
-| Power cut on the old server, at seven moments of a move ([three](https://github.com/foggysteam/virtax-entry/actions/runs/52222454840), [four](https://github.com/foggysteam/virtax-entry/actions/runs/52222459545)) | 7 | 7 | `python3 -u test/outage.py power`, with *outage* |
-
-In the first three rows a small counter moves that keeps everything in memory, because that shows best what was lost or done twice. It answered 1.9 million requests meanwhile, and the longest that a client waited was 0.85 seconds. Some kills came too late or hit nothing: 18 of the 135 at random, 1 of the 60 stops, and 10 of the 30 in the fourth row. The test of `leave` does not record that.
-
-**The pause against the memory of a program**, the middle of three moves each ([run](https://github.com/foggysteam/virtax-entry/actions/runs/52237849550), `test/pause.py`):
-
-| In memory | Stood still for | If all of it were copied in the pause |
-| - | - | - |
-| nothing | 0.29 s | 0.48 s |
-| 256 MiB | 0.44 s | 3.5 s |
-| 1 GiB | 1.03 s | 8.1 s |
-| 1 GiB, and it writes 40 MiB a second | 1.08 s | |
-
-**Other things that go wrong.** Nothing that a client had been told was lost in any of them.
-
-- A step of the move fails, and in half of the tries so does cleaning up after it: in six tries the original went on four times and the copy twice, and a client waited 0.37 seconds at most ([run](https://github.com/foggysteam/virtax-entry/actions/runs/52242913028), `test/unhappy.py`, also for the next two).
-- The network to the machine is cut for 17 seconds. Just before the copy, the original goes on, and a client waits 4.1 seconds. Just after the commit, the copy goes on, after 17.2 seconds.
-- The machine is killed after the commit, before the copy was heard: the original goes on, after 0.9 seconds.
-- The old server restarts, or only its Docker, or the watcher is killed ([run](https://github.com/foggysteam/virtax-entry/actions/runs/52263148987), `test/outage.py restart`): a client was answered again 1.1 seconds after Docker had restarted, and 39 seconds after the old server had started again, whether the container slept at that time or not. With the watcher killed while the container slept, the next request took 3.7 seconds.
-- A compose stack with a web server and its database moves, sleeps, and goes through two restarts of the old server ([run](https://github.com/foggysteam/virtax-entry/actions/runs/52221143205), `test/outage.py shop`).
-- virtax's storage pool is short of room, or full ([run](https://github.com/foggysteam/virtax-entry/actions/runs/52265650179), `test/full.py`): transplant refuses a point, a fork, a sleep and a way back within 0.7 seconds, and the program goes on. A move into a pool that is full gives up after 20 seconds, and the original goes on. Its clients waited 24 ms at most.
-
-More tests: forks, points, sleep and rollback as such (`test/payoff.py`), and a stack whose machine is stopped, started and killed after the move (`test/stack.py`, both in [this run](https://github.com/foggysteam/virtax-entry/actions/runs/52262063956)). And a container that leaves, with Docker stopped behind it ([run](https://github.com/foggysteam/virtax-entry/actions/runs/52262040081), `test/leave.py`).
-
-**Which programs?** [`test/images.py`](test/images.py) takes 40 images as they come from Docker Hub, in Go, Java, C, C++, Rust, Erlang, .NET, Node, PHP, Ruby and Python, and moves each while a client goes on asking on one connection (for MySQL and MariaDB, on a new one each time). All 40 moved, 39 of them at the first try in this round. influxdb failed once and moved in the next run ([Limits](LIMITS.md#the-move)). The runs: [1](https://github.com/foggysteam/virtax-entry/actions/runs/52224552678), [2](https://github.com/foggysteam/virtax-entry/actions/runs/52224923997), [3](https://github.com/foggysteam/virtax-entry/actions/runs/52235649488), [4](https://github.com/foggysteam/virtax-entry/actions/runs/52225207347), [5](https://github.com/foggysteam/virtax-entry/actions/runs/52225691035), [6](https://github.com/foggysteam/virtax-entry/actions/runs/52225890625). Eight of the CRIU patches exist because of programs that could not move at first: whatever is built with a current Go, .NET, ClickHouse, CouchDB and Envoy.
 
 ## Limits
 
