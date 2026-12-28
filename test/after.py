@@ -55,6 +55,10 @@ for options, why in [("--privileged", "privileged"), ("--device /dev/null", "dev
     sh(f"docker rm -f odd; docker run -d --name odd {options} python:3.13-alpine sleep 9999")
     r = run("move", "odd", *a.flags)
     check(r.returncode == 1 and why in r.stderr and sh("docker inspect -f '{{.State.Status}}' odd") == "running", f"refused with {options}: {r.stderr.strip()[-150:]}")
+ring = "import ctypes, time; c = ctypes.CDLL(None); print(c.syscall(425, 1, ctypes.create_string_buffer(120)), flush=True); time.sleep(9999)"
+sh("docker rm -f odd"); sh(f"docker run -d --name odd --security-opt seccomp=unconfined python:3.13-alpine python3 -c '{ring}'"); time.sleep(2)
+r = run("move", "odd", *a.flags)
+check(int(sh("docker logs odd")) > 2 and r.returncode == 1 and "io_uring" in r.stderr and sh("docker inspect -f '{{.State.Status}}' odd") == "running", f"refused with io_uring: {r.stderr.strip()[-150:]}")
 sh("docker rm -f odd; docker run -d --name odd --network container:ledger python:3.13-alpine sleep 9999")
 r = run("move", "ledger", *a.flags)
 check(r.returncode == 1 and "the container odd is in its network" in r.stderr, f"nobody is left behind without a network: {r.stderr.strip()[-150:]}")

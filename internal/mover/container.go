@@ -158,6 +158,9 @@ func examine(ctx context.Context, name string, copyShared bool) (*container, err
 		}
 		c.Stdio = append(c.Stdio, to)
 	}
+	if err := c.tied(); err != nil {
+		return nil, fmt.Errorf("%s cannot move: %w", name, err)
+	}
 	raw, _ := os.ReadFile(filepath.Join("/sys/fs/cgroup", c.Cgroup, "memory.stat"))
 	for _, line := range strings.Split(string(raw), "\n") {
 		if name, value, _ := strings.Cut(line, " "); name == "anon" || name == "shmem" {
@@ -496,6 +499,26 @@ func (c *container) processes() ([]int, error) {
 		return err
 	})
 	return pids, err
+}
+
+// tied looks for what a program can have open that CRIU does not know. It would only say so when all else is copied and the program
+// stands still. Docker's own seccomp profile forbids all three, so this needs a container that is less locked up than usual.
+func (c *container) tied() error {
+	pids, err := c.processes()
+	if err != nil {
+		return err
+	}
+	for _, pid := range pids {
+		at := fmt.Sprintf("/proc/%d/fd/", pid)
+		list, _ := os.ReadDir(at) // or it has ended meanwhile
+		for _, d := range list {
+			switch what, _ := os.Readlink(at + d.Name()); what {
+			case "anon_inode:[io_uring]", "anon_inode:[userfaultfd]", "anon_inode:[perf_event]":
+				return fmt.Errorf("process %d uses %s of this host's kernel, and what is in there cannot be carried over", pid, strings.Trim(what[len("anon_inode:"):], "[]"))
+			}
+		}
+	}
+	return nil
 }
 
 // strangers are processes in the container that did not come from its first process. A checkpoint cannot hold them.

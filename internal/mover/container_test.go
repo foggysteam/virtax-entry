@@ -1,9 +1,14 @@
 package mover
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"unsafe"
+
+	"golang.org/x/sys/unix"
 
 	"transplant/internal/wire"
 )
@@ -27,6 +32,36 @@ func TestOverlap(t *testing.T) {
 		if got := overlap(x.a, x.b); got != x.is {
 			t.Errorf("%s and %s: %v", x.a, x.b, got)
 		}
+	}
+}
+
+// What CRIU does not know is found before anything is copied, and what it knows is no reason to refuse.
+func TestTied(t *testing.T) {
+	raw, err := os.ReadFile("/proc/self/cgroup")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, group, _ := strings.Cut(strings.TrimSpace(string(raw)), "::")
+	c := &container{Cgroup: group}
+	known, err := unix.Eventfd(0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(known)
+	if err := c.tied(); err != nil && strings.Contains(err.Error(), fmt.Sprintf("process %d ", os.Getpid())) { // others are in this group too
+		t.Fatal(err)
+	}
+	var params [120]byte
+	fd, _, no := unix.Syscall(unix.SYS_IO_URING_SETUP, 1, uintptr(unsafe.Pointer(&params)), 0)
+	if no != 0 {
+		if os.Getenv("GITHUB_ACTIONS") != "" {
+			t.Fatal(no)
+		}
+		t.Skip("no io_uring here: ", no)
+	}
+	defer unix.Close(int(fd))
+	if err := c.tied(); err == nil || !strings.Contains(err.Error(), "io_uring") {
+		t.Errorf("a program with io_uring: %v", err)
 	}
 }
 
