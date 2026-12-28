@@ -317,6 +317,26 @@ func (j *journal) room(ctx context.Context) error {
 	return p.takes(x.Shape.Memory)
 }
 
+// calm waits until the container's machine answers at once again, for half a second on end, and says how long that took. After a
+// point it is slow for a moment, because it has to fetch its memory anew. Machines that start from the point in that moment take
+// the same processors, and then the clients wait for seconds.
+func (j *journal) calm(ctx context.Context) time.Duration {
+	limited, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	began := time.Now()
+	for since := began; time.Since(since) < 500*time.Millisecond && limited.Err() == nil; {
+		asked := time.Now()
+		if err := j.Machine.client().Call(limited, "status", struct{}{}, nil); err != nil || time.Since(asked) > 50*time.Millisecond {
+			since = time.Now()
+		}
+		select {
+		case <-limited.Done():
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	return time.Since(began)
+}
+
 // create makes a machine. If there is no room, it waits a little: the memory of one that was just removed comes back later.
 func create(ctx context.Context, args ...string) (string, error) {
 	for end := time.Now().Add(15 * time.Second); ; time.Sleep(500 * time.Millisecond) {
@@ -428,6 +448,9 @@ func Copies(ctx context.Context, o Options, from string, count int) ([]Fork, err
 		}
 		from = p.ID
 		defer vx(context.WithoutCancel(ctx), nil, "point", "remove", p.ID)
+		if j.Asleep == nil {
+			o.Say("%s answers as before, %.1f s after the point", j.Container.Name, j.calm(ctx).Seconds())
+		}
 	}
 	p, err := j.point(ctx, from)
 	if err != nil {
