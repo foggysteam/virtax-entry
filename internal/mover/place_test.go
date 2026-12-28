@@ -82,6 +82,11 @@ func (n *neighbour) connects(ip string, to net.HardwareAddr) {
 // A neighbour that has just started knows no hardware address. It has to find the container that sleeps, or it could not wake it.
 func TestNewNeighbourOfASleeper(t *testing.T) {
 	everybody := net.HardwareAddr{255, 255, 255, 255, 255, 255}
+	// Where Docker runs, it lets nothing pass but what it has a rule for, as for each bridge of its own.
+	rule := strings.Fields("FORWARD -i br-tried -o br-tried -j ACCEPT")
+	if _, err := run.Out(t.Context(), "iptables", append([]string{"-I"}, rule...)...); err == nil {
+		defer run.Out(context.Background(), "iptables", append([]string{"-D"}, rule...)...)
+	}
 	for _, restarted := range []bool{false, true} {
 		j, v, _ := hasMoved(t, "other-try")
 		mayWait(t)

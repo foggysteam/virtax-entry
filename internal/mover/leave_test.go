@@ -62,7 +62,7 @@ func TestLately(t *testing.T) {
 	if _, err := run.In(ctx, "addr add 10.95.0.2/24 dev eth0\nlink set eth0 up\nlink set lo up\n", "ip", "-n", other, "-batch", "-"); err != nil {
 		t.Fatal(err)
 	}
-	c := &container{ID: "fedcba9876543210", Links: []link{{Net: wire.Net{Address: "10.95.0.2/24"}, Tunnel: "lately"}}}
+	c := &container{ID: "fedcba9876543210", Links: []link{{Net: wire.Net{Address: "10.95.0.2/24"}, Bridge: "lately", Tunnel: "lately"}}}
 	if err := nft(ctx, fmt.Sprintf("add table netdev %s\n", c.table())); err != nil {
 		t.Skip(err)
 	}
