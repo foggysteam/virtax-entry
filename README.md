@@ -2,28 +2,28 @@
 
 Moves a running Docker container into a [virtax](https://virtax.dev) machine without restarting it. It is the same processes, with the same memory and the same open connections, but from then on in a microVM with a kernel of its own. There you can fork it, put it to sleep until somebody needs it, and take it back to an earlier moment, while its clients stay connected.
 
-It is for whoever has a Postgres, a Redis or another service with memory and long connections in plain Docker, wants it in virtax, and does not want to plan a night for that. Nothing has to be prepared: the container was started by `docker run` or `docker compose up`, the image knows nothing about it, and clients keep the address and port that they have. In the move below no payment took longer than 0.50 seconds.
+It is for whoever has a Postgres, a Redis or another service with memory and long connections in plain Docker, wants it in virtax, and does not want to plan a night for that. Nothing has to be prepared: the container was started by `docker run` or `docker compose up`, the image knows nothing about it, and clients keep the address and port that they have. In the move below no payment took longer than 0.58 seconds.
 
 ```
 $ transplant move transplant-demo-db-1
-   1.40s  machine transplant-demo-db-1-a77f9b at 10.64.0.2, kernel 6.18.66
-  22.74s  files: 466 MiB while it runs
-  23.59s  memory, round 1: 148 MiB, with a stop of 73 ms
+   1.55s  machine transplant-demo-db-1-4ebc49 at 10.127.234.227, kernel 6.18.66
+   7.93s  files: 461 MiB while it runs
+   9.15s  memory, round 1: 140 MiB, with a stop of 85 ms
           ...
-  24.25s  memory, round 4: 8.8 MiB, with a stop of 61 ms
-  25.29s  moved: 18 processes, held still for 492 ms
-ok    the same Postgres, never restarted, now on the kernel of machine mch_df56b09706e04d3ae778
-ok    psql is still in its open transaction: server process 100, transaction 1461
+   9.66s  memory, round 4: 8.0 MiB, with a stop of 73 ms
+  10.38s  moved: 18 processes, held still for 567 ms
+ok    the same Postgres, never restarted, now on the kernel of machine mch_48bb2f005223c788d981
+ok    psql is still in its open transaction: server process 101, transaction 1499
 ok    and commits it: "written before the move"
 ok    no connection broke, and no payment failed
-ok    the shop had 26103 payments confirmed, and the database has exactly as many: none lost, none made twice
+ok    the shop had 17857 payments confirmed, and the database has exactly as many: none lost, none made twice
 
 $ transplant sleep transplant-demo-db-1
-   6.27s  transplant-demo-db-1 sleeps, after 6.3 s, with 1 connection open. The first packet that says anything wakes it
-ok    psql asks something, which wakes it, and has its answer from server process 100 after 0.3 s
+   3.27s  transplant-demo-db-1 sleeps, after 3.3 s, with 1 connection open. The first packet that says anything wakes it
+ok    psql asks something, which wakes it, and has its answer from server process 101 after 0.4 s
 ```
 
-That is cut from [a run](https://github.com/foggysteam/virtax-entry/actions/runs/52262701401) of [the demo](demo/run.sh). A shop made 300 payments a second into this Postgres all the while.
+That is cut from [a run](https://github.com/foggysteam/virtax-entry/actions/runs/52363525887) of [the demo](demo/run.sh). A shop made 300 payments a second into this Postgres all the while.
 
 ```
               the Docker host                                   a virtax worker (the same server, or another one)
@@ -62,7 +62,7 @@ clients  -->  an address of its own, once you want to be rid of the Docker host
 The demo is a compose stack with Postgres, a shop (Postgres's own `pgbench`, 8 connections, each opened once), and an open `psql`:
 
 1. `psql` begins a transaction and leaves it open.
-2. The database is forked straight out of Docker, where it goes on. All tables are dropped in the fork, and the live one keeps its own. The slowest payment meanwhile took 0.68 seconds in the slowest of three runs.
+2. The database is forked straight out of Docker, where it goes on. All tables are dropped in the fork, and the live one keeps its own. The slowest payment meanwhile took 0.74 seconds in the slowest of three runs.
 3. The database moves into a machine while the shop goes on. `psql` is still in its transaction, and commits it.
 4. The shop closes. The payments that it had confirmed and those in the database are the same number.
 5. The database sleeps, with `psql` connected. The next question from `psql` wakes it.
@@ -147,7 +147,7 @@ release                   ends                the copy                     is he
 
 **Shared memory goes in rounds too, and arrives where it stays.** CRIU leaves the memory that processes share for the pause, and for a database that is most of it. The kernel cannot say which of its pages were written: the marks go away with the process that wrote, and Postgres ends processes all the time. So one of my [eighteen patches](criu/) to CRIU compares the content, by a tag of 256 bits for each page that it has sent, made with a random key. Another writes these pages, in the machine, into the very memory that the restored processes will share. A third lets all processors walk the page tables at once, because a database with 20 connections is 25 processes that map the same memory. (Nobody has offered them to CRIU yet.)
 
-**Files that are written while they are copied** go in passes, and in the last one only what changed. A file that is written through a mapping hides that, because only the first write changes its time stamp. So the mover finds such mappings and compares those files block by block. And MySQL and MariaDB hand their reads and writes to the disk without waiting for them. When the program is stopped, the disk still writes into its files, and into its memory, which no page table tells. So each stop waits until the kernel counts nothing under way in those files any more. A database keeps its tables in files of 1 GiB, of which it writes a page here and there, so the kernel's own tracing tells which parts of a large file were written. And the copy gives way to the program: it keeps measuring how long a small write takes on that disk, and slows down when that is too long.
+**Files that are written while they are copied** go in passes, and in the last one only what changed. A file that is written through a mapping hides that, because only the first write changes its time stamp. So the mover finds such mappings and compares those files block by block. And MySQL and MariaDB hand their reads and writes to the disk without waiting for them. When the program is stopped, the disk still writes into its files, and into its memory, which no page table tells. The kernel counts for each program what it still owes it, and its tracing can read that. So each stop waits until the count is zero. A database keeps its tables in files of 1 GiB, of which it writes a page here and there, so the kernel's own tracing tells which parts of a large file were written. And the copy gives way to the program: it keeps measuring how long a small write takes on that disk, and slows down when that is too long.
 
 **The place in Docker stays taken.** After the move the original is still there, paused, so Docker keeps its address and its ports for it. When Docker or the host restarts, or after `transplant free`, a stand-in takes the place: a container that does nothing, with the same address, names and ports. If somebody starts the old copy again, or lets `docker compose` make a new one, its files are from before the move. So `transplant watch` takes it off its network at once and then stops it.
 
@@ -161,14 +161,14 @@ All of it on GitHub's standard runner, with 4 processors for Docker, virtax, the
 
 | Moved while in use | Stood still for | Longest wait of a client |
 | - | - | - |
-| Postgres 18: transactions, and one that stays open | 0.65 s | 0.75 s |
-| Redis 8: pipelines, blocking pops, a subscriber | 0.34 s | 0.32 s |
-| A WebSocket chat on Node 24 | 0.30 s | 0.32 s |
-| A UDP service, asked 200 times a second | 0.34 s | 0.33 s |
-| 96 MiB of shared memory, written by processes that end at once | 0.37 s | 0.98 s, of which its own work is a part: it reads all 32,768 pages |
-| 2,000 open connections | 0.93 s | not measured |
-| The demo's Postgres, with 300 payments a second | 0.49 s | 0.50 s |
-| Postgres with 1 GiB in its shared buffers, 20 clients | 0.95 s | 0.98 s |
+| Postgres 18: transactions, and one that stays open | 0.50 s | 0.55 s |
+| Redis 8: pipelines, blocking pops, a subscriber | 0.28 s | 0.26 s |
+| A WebSocket chat on Node 24 | 0.37 s | 0.35 s |
+| A UDP service, asked 200 times a second | 0.30 s | 0.40 s |
+| 96 MiB of shared memory, written by processes that end at once | 0.40 s | 0.53 s, of which its own work is a part: it reads all 32,768 pages |
+| 2,000 open connections | 0.69 s | not measured |
+| The demo's Postgres, with 300 payments a second | 0.57 s | 0.58 s |
+| Postgres with 1 GiB in its shared buffers, 20 clients | 0.91 s | 0.92 s |
 
 **Between two real servers** the only numbers so far are from 27 December, with older code and without a log that you could open: two rented machines with 4 processors each. The demo's Postgres stood still for 0.69 seconds there, and one with 4 GiB in its shared buffers for 1.61.
 
