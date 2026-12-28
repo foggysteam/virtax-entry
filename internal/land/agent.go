@@ -66,13 +66,12 @@ func images(round int) string   { return at("images", strconv.Itoa(round)) }
 // Agent serves the mover until it is killed.
 func Agent() error {
 	a := &agent{pages: map[int]chan error{}, ports: map[int]net.Listener{}, disks: disks{}}
-	if raw, err := os.ReadFile(at("state.json")); err == nil {
-		var s state
+	if s, err := known(); err == nil {
 		runs := containerPID() > 0
-		if json.Unmarshal(raw, &s) == nil && !runs && !s.Released {
-			a.left = &s
+		if !runs && !s.Released {
+			a.left = s
 		} else if s.Name != "" {
-			a.state = &s
+			a.state = s
 			a.mu.Lock()
 			if runs {
 				err = a.answerNames()

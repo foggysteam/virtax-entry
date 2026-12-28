@@ -68,7 +68,7 @@ func (a *agent) prepare(ctx context.Context, p wire.Prepare) error {
 		return err
 	}
 	a.state = s
-	if err := a.answerNames(); err != nil {
+	if err := errors.Join(a.answerNames(), makePlace()); err != nil {
 		return err
 	}
 	return a.save()
@@ -350,7 +350,9 @@ func (a *agent) release(ctx context.Context, args wire.Which) error {
 	first := !a.state.Released // the mover asks again when it is not sure
 	if first {
 		a.state.Released = true
-		if err := a.save(); err != nil {
+		if err := noteReleased(a.state.Move); err == nil {
+			a.unsaved = true // the rest has time
+		} else if err := a.save(); err != nil {
 			a.state.Released = false
 			return err
 		}

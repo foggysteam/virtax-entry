@@ -2,7 +2,6 @@ package land
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -113,9 +112,8 @@ type policy struct {
 
 // again says whether a container that ended has to be started again, and after how long. The waiting times are Docker's.
 func (p *policy) again(code int, ran time.Duration) (time.Duration, bool) {
-	raw, err := os.ReadFile(at("state.json"))
-	var s state
-	if err != nil || json.Unmarshal(raw, &s) != nil || !s.Released {
+	s, err := known()
+	if err != nil || !s.Released {
 		return 0, false
 	}
 	if ran > 10*time.Second {
@@ -134,9 +132,7 @@ func (p *policy) again(code int, ran time.Duration) (time.Duration, bool) {
 
 // stopSignal is what the container wants to get when it is to stop. Not all end well on SIGTERM.
 func stopSignal(got unix.Signal) unix.Signal {
-	raw, err := os.ReadFile(at("state.json"))
-	var s state
-	if got == unix.SIGTERM && err == nil && json.Unmarshal(raw, &s) == nil && s.StopSignal > 0 {
+	if s, err := known(); got == unix.SIGTERM && err == nil && s.StopSignal > 0 {
 		return unix.Signal(s.StopSignal)
 	}
 	return got
