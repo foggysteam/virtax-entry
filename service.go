@@ -100,7 +100,7 @@ func service(dir string, stay bool) error {
 	}
 	text := fmt.Sprintf(`[Unit]
 Description=transplant: leads to containers that moved into virtax machines, and wakes those that sleep
-After=docker.service network-online.target
+After=docker.service virtax-worker.service network-online.target
 Wants=network-online.target
 
 [Service]

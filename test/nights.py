@@ -16,6 +16,16 @@ a.flags, rng, failed = [], random.Random(a.seed), 0
 print("seed", a.seed, flush=True)
 
 
+def point_there():
+    """Virtax's storage may be nearly full for a moment, after so many points: it gives back slowly what is not used any more."""
+    for _ in range(60):
+        said, code = transplant("point ledger there")
+        if not code:
+            return
+        time.sleep(1)
+    raise SystemExit(f"FAIL no point for a minute: {said}")
+
+
 def transplant(words, die="", after=None, how=signal.SIGKILL, env={}):
     p = subprocess.Popen([a.transplant, *words.split()], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=os.environ | {"TRANSPLANT_DIE": die} | env, start_new_session=True)
     if after is not None:
@@ -35,8 +45,28 @@ sh("systemctl stop transplant")  # it would end what is cut off sooner than this
 total = Asker(outside=True).ask()["total"]
 trials = [(command, f"{step}:{when}") for command, steps in {
     "sleep": ["hush:before", "hush:after", "hibernate:after"], "wake": ["wake:after", "speak:after"],
-    "back": ["still:before", "still:after", "removed:after", "made:after", "settled:after"]}.items() for step, when in [s.split(":") for s in steps]]
-trials += [(rng.choice(["sleep", "wake", "back", "back"]), None) for _ in range(a.random)]
+    "back": ["still:before", "still:after", "removed:after", "made:after", "settled:after", "said:after", "spoke:after"]}.items() for step, when in [s.split(":") for s in steps]]
+# At random: each of the three in turn, at a moment within the time that it took when it was last left alone.
+trials += [(["sleep", "wake", "back"][i % 3], None) for i in range(a.random)]
+takes, hits = {}, {"sleep": 0, "wake": 0, "back": 0}
+
+
+def alone(command, words):
+    began = time.monotonic()
+    out, code = transplant(words)
+    if code:
+        raise SystemExit(out)
+    takes[command] = time.monotonic() - began
+
+
+point_there()
+for _ in range(2):  # the first time it takes longer, because virtax writes down all of the memory
+    alone("sleep", "sleep ledger --now")
+    alone("wake", "wake ledger")
+    alone("back", "back ledger there")
+print("left alone they take", {k: round(v, 2) for k, v in takes.items()}, "s", flush=True)
+total = Asker(outside=True).ask()["total"]
+transplant("drop ledger " + " ".join(p["name"] for p in json.loads(transplant("points ledger --json")[0])))
 for number, (command, step) in enumerate(trials):
     quiet, asker = Asker(outside=True, probes=True), Asker(outside=True)
     if quiet.ask().get("total") != total + 1:
@@ -45,12 +75,17 @@ for number, (command, step) in enumerate(trials):
         break
     total += 1
     point = total
-    transplant("point ledger there")
+    point_there()
     total = asker.ask(rng.randint(1, 9))["total"]
     if command == "wake":
         transplant("sleep ledger --now")
-    began, after = time.monotonic(), None if step else rng.uniform(0, 3 if command == "sleep" else 1)
+    began, after = time.monotonic(), None if step else rng.uniform(0, takes[command])
     out, code = transplant({"back": "back ledger there", "sleep": "sleep ledger --now", "wake": "wake ledger"}[command], step or "", after)
+    ended = code != -signal.SIGKILL
+    if not step:
+        hits[command] += not ended
+        if ended:
+            takes[command] = min(takes[command], after)
     if rng.random() < 0.5:  # sometimes a client comes before anybody has cleaned up
         early = subprocess.Popen(["ip", "netns", "exec", "outside", "python3", f"{here}/ask.py", "192.0.2.1"], stdout=subprocess.PIPE, text=True)
     else:
@@ -90,9 +125,9 @@ for number, (command, step) in enumerate(trials):
     machines = [m["name"] for m in json.loads(sh("vx machine list --json"))["machines"] if m["name"].startswith("ledger")]
     if len(machines) != 1:
         seen.append(f"machines {machines}")
-    transplant("drop ledger " + " ".join(p["name"] for p in s["Points"]))
+    transplant("drop ledger " + " ".join(p["name"] for p in s.get("Points", [])))
     failed += bool(seen)
-    print(f"{'FAIL' if seen else 'ok  '} {number + 1:3} {command:5} killed {step or f'after {after:.2f} s'}{'' if code else ', but it had ended'}: {'at the point' if went else 'as it was'}, after {took:.1f} s. {'; '.join(seen)}", flush=True)
+    print(f"{'FAIL' if seen else 'ok  '} {number + 1:3} {command:5} killed {step or f'after {after:.2f} s'}{', but it had ended' if ended else ''}: {'at the point' if went else 'as it was'}, after {took:.1f} s. {'; '.join(seen)}", flush=True)
 
 
 def check(good, text):
@@ -105,7 +140,7 @@ def check(good, text):
 asker = Asker(outside=True)
 for how in signal.SIGINT, signal.SIGHUP, signal.SIGTERM:
     point = asker.ask()["total"]
-    transplant("point ledger there")
+    point_there()
     asker.ask(5)
     out, code = transplant("back ledger there", after=rng.uniform(0.05, 0.8), how=how)
     asker = Asker(outside=True)
@@ -213,5 +248,5 @@ with tempfile.TemporaryDirectory(prefix="odd 100%h $HOME ") as odd:
 machine = json.loads(transplant("status")[0])[0]["MachineID"]  # each way back made another one
 sh(f"systemctl disable --now transplant; rm -f /etc/systemd/system/transplant.service; systemctl daemon-reload; {a.transplant} forget ledger --yes")
 drop(machine)
-print(json.dumps({"trials": len(trials), "failed": failed}))
+print(json.dumps({"trials": len(trials), "killed at a step": len(trials) - a.random, "killed at random": hits, "failed": failed}))
 sys.exit(1 if failed else 0)

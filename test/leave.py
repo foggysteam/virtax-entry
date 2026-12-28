@@ -60,6 +60,7 @@ def kills():
     """However it is cut off, transplant recover makes it stay as it was, or leave. Whoever comes straight to it never notices."""
     trials = [(s, how) for how in ("", "restart") for s in ("leave:before", "leave:after", "decided:after", "gone:after")] + [("gone:after", "removal")] * 3 + [("", "")] * a.kills
     world = direct = machine = None
+    hits, takes = 0, 1.2  # how many of the kills at random hit, and how long it may take at most
     for number, (step, how) in enumerate(trials):
         if not world:
             world = World(workers=1)
@@ -69,14 +70,16 @@ def kills():
             machine, (at, _) = status()[0]["MachineID"], straight()
             direct, n, total = Asker(at), 0, Asker(outside=True).ask()["total"]
         old = Asker(outside=True)
-        first, after = old.ask(), rng.uniform(0, 1.2)
+        first, after, late = old.ask(), rng.uniform(0, takes), False
         if step:
             transplant("leave ledger --yes", step)
         else:
             p = subprocess.Popen([a.transplant, "leave", "ledger", "--yes"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             time.sleep(after)
             p.kill()
-            p.wait()
+            late = p.wait() == 0
+            hits += not late
+            takes = min(takes, after) if late else takes
         if how == "restart" and os.path.exists("/var/lib/transplant") and status():  # as if this host had started again: its kernel knows nothing any more
             sh("for f in /var/lib/transplant/*/journal.json; do sed -i 's/\"Boot\": \"[^\"]*\"/\"Boot\": \"another\"/' $f; done; docker kill ledger;"
                "nft list tables | grep transplant_ | while read t f n; do nft delete table $f $n; done; ip -o link | grep -o ' tp[0-9a-f]\\{9,\\}' | while read l; do ip link del $l; done", check=False)
@@ -115,12 +118,12 @@ def kills():
             world = None
         if seen:
             wrong.append(seen)
-        print(f"{'FAIL ' if seen else 'ok   '} {number + 1:2} killed {step or f'after {after:.2f} s'}{HOW[how]}: {'it stayed' if there else 'it left'}. {'; '.join(seen)}", flush=True)
+        print(f"{'FAIL ' if seen else 'ok   '} {number + 1:2} killed {step or f'after {after:.2f} s'}{', but it had ended' if late else ''}{HOW[how]}: {'it stayed' if there else 'it left'}. {'; '.join(seen)}", flush=True)
     if world:
         release()
         transplant("forget ledger --yes")
         drop(machine)
-    print(json.dumps({"seed": a.seed, "trials": len(trials), "failed": len(wrong)}))
+    print(json.dumps({"seed": a.seed, "trials": len(trials), "killed at a step": len(trials) - a.kills, "killed at random": hits, "failed": len(wrong)}))
 
 
 def whole():
@@ -184,7 +187,10 @@ def whole():
     check(transplant("open ledger 7001 --close") == 0 and list(status()[0]["Open"]) == ["7000"] and "error" in elsewhere(second) and "total" in elsewhere(), f"one address is taken away, and the other one stays: {transplant.said}")
     if close:
         check("reset" in close.hear().get("error", "") and not Asker(at.rpartition(":")[0] + ":7001").open, "and within virtax's network nobody comes to that port any more either")
-    transplant("drop ledger there before-back-1 before-back-2")
+        check(transplant("back ledger before-back-2") == 0 and not Asker(at.rpartition(":")[0] + ":7001").open, "nor when it goes back to a point of when that port was open")
+        new = Asker(at)
+        check(new.ask().get("secret") == now["secret"], "where the other one answers again")
+    transplant(f"drop ledger there before-back-1 before-back-2{' before-back-3' if close else ''}")
 
     for _ in range(50):
         if not status()[0]["Clients"]["Old"]:

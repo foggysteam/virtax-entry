@@ -17,7 +17,7 @@ import (
 	"transplant/internal/wire"
 )
 
-const journals = "/var/lib/transplant"
+var journals = "/var/lib/transplant"
 
 // journal is what somebody else needs to finish or undo a move whose mover is gone. It says what may have to be undone, not
 // who owns the connection: that is asked of the gate.
@@ -64,10 +64,11 @@ func started(pid int) string {
 }
 
 // owner says who has the connection. The gate knows. But a firewall that is loaded anew takes the gate away, and so does a
-// restart of this host. Then the journal has to say it, and between its last two entries only the copy itself can.
+// restart of this host. Then the journal has to say it, and between its last two entries only the copy itself can. Once a move is
+// done, the original never gets it back, whatever the gate looks like.
 func (j *journal) owner(ctx context.Context) (owner, error) {
 	who, err := j.Container.holds(ctx)
-	if err != nil || who != "" {
+	if err != nil || who != "" && (who.left() || j.Step != "done") {
 		return who, err
 	}
 	switch j.Step {

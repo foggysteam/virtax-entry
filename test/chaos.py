@@ -1,6 +1,6 @@
 # Kills a move again and again, at every step and at random moments, and checks after each that exactly one copy of the
 # container answers, that it is the right one, and that no request was lost or done twice. Runs as root on the old host.
-#   chaos.py [--steps] [--random N] [--seed S] [--transplant PATH] -- FLAGS FOR transplant move
+#   chaos.py [--steps] [--random N] [--late N] [--seed S] [--transplant PATH] -- FLAGS FOR transplant move
 import argparse, collections, json, os, random, re, signal, subprocess, sys, time
 
 from moves import World, drop, patient, sh
@@ -9,6 +9,7 @@ here = os.path.dirname(os.path.abspath(__file__))
 p = argparse.ArgumentParser()
 p.add_argument("--steps", action="store_true", help="die once before and once after every step, with and without the guard")
 p.add_argument("--random", type=int, default=0, help="this many kills at random moments")
+p.add_argument("--late", type=int, default=0, help="this many kills at random moments between the commit and the end, a few hundredths of a second that --random hardly ever hits")
 p.add_argument("--only", default="", help="of the ways to end a move at random, only those that begin so")
 p.add_argument("--seed", type=int, default=int(time.time()))
 p.add_argument("--workers", type=int, default=6)
@@ -16,8 +17,8 @@ p.add_argument("--transplant", default=os.path.join(here, "..", "out", "transpla
 p.add_argument("--seconds", type=int, default=0, help="stop after this long")
 p.add_argument("flags", nargs="*")
 a = p.parse_args()
-if not a.steps and not a.random:
-    p.error("say --steps, or --random and how many")
+if not a.steps and not a.random and not a.late:
+    p.error("say --steps, or --random or --late and how many")
 NAME, rng, began = "ledger", random.Random(a.seed), time.time()
 STEPS = ["machine", "prepare", "files", "memory", "sync", "hold", "pause", "close", "copy", "restore", "commit", "release"]
 
@@ -54,6 +55,33 @@ def dump(move, which):
             if words[0].endswith("criu") and words[1] == which:
                 return int(pid)
         time.sleep(0.001)
+
+
+def strike(move, how, when):
+    """The mover halts just before the commit. Once it goes on, something is killed WHEN seconds later. All that this needs is looked up
+    before, and the guard has to wait until it is known how far the move had come. Returns whether that hit, and where."""
+    while (worker := sh(f"pgrep -P {move.pid} transplant", check=False)) == "" or open(f"/proc/{worker}/stat").read().rsplit(")", 1)[1].split()[0] != "T":
+        if move.poll() is not None:
+            return False, "the move ended before its commit"
+        time.sleep(0.002)
+    worker = int(worker)
+    if how in ("the machine", "the agent"):  # vx needs a moment to get there, so here it is the mover that begins later
+        words = ["stop", "--force", machine()] if how == "the machine" else ["exec", machine(), "--no-terminal", "--", "sh", "-c", "pkill -9 -f '[t]ransplant agent'"]
+        killer = subprocess.Popen(["vx", "machine", *words], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(when * 8)
+        os.kill(worker, signal.SIGCONT)
+        return killer.wait() == 0, how
+    os.kill(move.pid, signal.SIGSTOP)
+    os.kill(worker, signal.SIGCONT)
+    time.sleep(when)
+    (os.killpg if how == "all of it" else os.kill)(worker, signal.SIGKILL)
+    while sh(f"pgrep -g {worker} -r D,I,R,S,T", check=False):  # an nft that had begun may end its work
+        time.sleep(0.001)
+    rules = sh("nft list ruleset")
+    where = "before the commit" if "chain nobody {" in rules else "before the release" if "chain new_arp_" in rules else "after the release"
+    hit = open(f"/proc/{worker}/stat").read().split()[-1] != "0"  # how it ended: its guard has not collected it yet
+    os.kill(move.pid, signal.SIGCONT if how == "worker" else signal.SIGKILL)
+    return hit, where
 
 
 def leftovers():
@@ -104,19 +132,23 @@ def lost(world):
     return leftovers() + ([f"it is not started again: {answer}"] if answer.startswith("nobody") or answer.split()[4] != os.uname().release else [])
 
 
-def trial(world, how, when, guard=True):
+def trial(world, how, when, guard=True, late=False):
     """One move that is killed. Returns who has the connection afterwards, and what is wrong."""
     env = dict(os.environ, PYTHONUNBUFFERED="1")
     if not guard:
         env["TRANSPLANT_WORKER"] = "1"
     if how == "step":
         env["TRANSPLANT_DIE"] = when
+    if late:
+        env["TRANSPLANT_HALT"] = "commit:before"
     log = open("/tmp/chaos.log", "w")
     world.say("mark")
     program = sh(f"docker inspect -f '{{{{.State.Pid}}}}' {NAME}")
     move = subprocess.Popen([a.transplant, "move", NAME, *a.flags], env=env, stdout=log, stderr=log)
-    trial.hit = True
-    if how in ("mid-dump", "mid-round"):
+    trial.hit, trial.where = True, ""
+    if late:
+        trial.hit, trial.where = strike(move, how, when)
+    elif how in ("mid-dump", "mid-round"):
         pid = dump(move, "dump" if how == "mid-dump" else "pre-dump")
         time.sleep(when)
         try:
@@ -192,6 +224,8 @@ def trial(world, how, when, guard=True):
             wrong.append(f"stopped, the move ended with {move.returncode}, and {owner} has the connection")
     elif move.returncode == 1 and how in ("worker", "mover and guard"):
         wrong.append("the move failed by itself")
+    if trial.where in ("before the commit", "before the release", "after the release") and (owner == "moved") != (trial.where != "before the commit"):
+        wrong.append(f"{owner} has the connection after a kill {trial.where}")
     time.sleep(0.6)
     before = world.say("look")
     time.sleep(0.4)
@@ -220,6 +254,21 @@ if a.steps:
 hows = ["worker", "mover and guard", "criu", "mid-dump", "mid-round", "all of it", "stop", "stop in a round", "stop in the last copy", "stop all of it", "the machine", "the agent"]
 hows = [h for h in hows if h.startswith(a.only)]
 world = World(workers=a.workers)
+if a.late:
+    # A move that nobody disturbs says how long the commit and what follows it take. Again the second one: see below.
+    for _ in range(2):
+        r = subprocess.run([a.transplant, "move", NAME, *a.flags, "--json"], capture_output=True, text=True)
+        if r.returncode:
+            raise SystemExit("the move failed: " + r.stderr)
+        sh(f"{a.transplant} forget {NAME} --yes")
+        done = json.loads(r.stdout)
+        drop(done["machine"])
+        world.clients.kill()
+        world = World(workers=a.workers)
+    rest = sum(s["ms"] for s in done["steps"] if s["name"] in ("commit", "release")) / 1000
+    print(f"the commit and the release take {rest * 1000:.0f} ms", flush=True)
+    ways = ["worker", "mover and guard", "all of it", "the machine", "the agent"]
+    plan += [(ways[i % len(ways)], rng.uniform(0, rest * 1.2), True, True) for i in range(a.late)]
 if a.random:
     # One move that nobody disturbs says how long a move and its last copy take, so that the kills fall all over them. The
     # second one: the first may also have to make the disk that all machines start from.
@@ -233,12 +282,14 @@ if a.random:
         how = hows[i % len(hows)]
         plan.append((how, rng.uniform(0, took["copy"] * 0.8 if how in ("mid-dump", "stop in the last copy") else 0.03 if how in ("mid-round", "stop in a round") else span * 1.02), True))
 rng.shuffle(plan)
-tally, hits, failed, lost_machines, died, waits, requests = collections.Counter(), collections.Counter(), 0, 0, 0, [], 0
-for i, (how, when, guard) in enumerate(plan):
-    owner, wrong = trial(world, how, when, guard)
+tally, hits, late_hits, failed, lost_machines, died, waits, requests = collections.Counter(), collections.Counter(), collections.Counter(), 0, 0, 0, [], 0
+for i, (how, when, guard, *late) in enumerate(plan):
+    owner, wrong = trial(world, how, when, guard, bool(late))
     tally[owner] += 1
     waits.append(getattr(trial, "held", 0))
-    label = when if how == "step" else f"{how} at {when:.3f} s"
+    label = when if how == "step" else f"{how} at the end, {trial.where}" if late else f"{how} at {when:.3f} s"
+    if late and trial.hit:
+        late_hits[f"{trial.where} -> {owner}"] += 1
     print(f"{'FAIL' if wrong else 'gone' if trial.gone else 'LOST' if trial.lost else 'ok  '} {i + 1:3} {label:28} {'' if guard else 'no guard':9} -> {owner}, longest wait {waits[-1]} ms, new connections {trial.new} ms{'' if trial.hit else ', the kill hit nothing'}{', sockets mended' if trial.mended else ''}", flush=True)
     hits["missed" if not trial.hit else "mended" if trial.mended else "hit"] += 1
     for w in wrong:
@@ -268,5 +319,5 @@ for i, (how, when, guard) in enumerate(plan):
     if over:
         print(f"{i + 1} of {len(plan)} in the time that it had")
         break
-print(json.dumps({"kills": sum(tally.values()), "failed": failed, "gone_with_their_machine": lost_machines, "died_with_a_killed_criu": died, "ended": dict(tally), "landed": dict(hits), "requests_answered": requests, "longest_wait_ms": max(waits, default=0), "seed": a.seed, "seconds": round(time.time() - began)}))
+print(json.dumps({"kills": sum(tally.values()), "failed": failed, "gone_with_their_machine": lost_machines, "died_with_a_killed_criu": died, "ended": dict(tally), "landed": dict(hits), "at_the_end": dict(late_hits), "requests_answered": requests, "longest_wait_ms": max(waits, default=0), "seed": a.seed, "seconds": round(time.time() - began)}))
 sys.exit(1 if failed else 0)

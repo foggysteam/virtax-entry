@@ -266,7 +266,7 @@ func (a *agent) release(ctx context.Context, args wire.Which) error {
 		if err := a.save(); err != nil {
 			return err
 		}
-		if err := a.startAgain(ctx); err != nil {
+		if err := a.begin(ctx); err != nil {
 			return err
 		}
 		a.openPorts()
@@ -274,6 +274,13 @@ func (a *agent) release(ctx context.Context, args wire.Which) error {
 	}
 	if a.state == nil || a.state.Move != args.Move {
 		return errors.New("nothing to release")
+	}
+	if a.down { // it was released before, and the container does not run
+		if err := a.begin(ctx); err != nil {
+			return err
+		}
+		a.openPorts()
+		return nil
 	}
 	first := !a.state.Released // the mover asks again when it is not sure
 	if first {

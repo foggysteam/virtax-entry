@@ -46,8 +46,8 @@ func (a *agent) look() {
 
 func (a *agent) lookAround() {
 	now := leap()
-	by := now - a.leapt
-	a.leapt = now
+	by, before, tried := now-a.leapt, a.leapt, a.late
+	a.leapt, a.late = now, 0
 	s, own := a.state, ownAddress()
 	if s == nil || !s.Released {
 		return
@@ -70,8 +70,16 @@ func (a *agent) lookAround() {
 		}
 		a.self.Store(&own)
 	} else if by > 100*time.Millisecond && containerPID() > 0 {
+		if tried > 0 && time.Now().Before(a.next) {
+			a.leapt, a.late = before, tried
+			return
+		}
 		if n, err := a.catchUp(by); err != nil {
+			// Its processes may be waiting for the disk, and cannot be stopped for that moment. So it is tried again, but not for ever.
 			fmt.Fprintln(os.Stderr, "transplant: connections may stand still for", by.Round(time.Second), "now:", err)
+			if tried < 6 {
+				a.leapt, a.late, a.next = before, tried+1, time.Now().Add(time.Duration(tried+1)*time.Second)
+			}
 		} else {
 			fmt.Fprintf(os.Stderr, "transplant: this machine was away for %v. The timestamps of %d connections are ahead by as much\n", by.Round(time.Millisecond), n)
 		}

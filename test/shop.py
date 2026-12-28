@@ -180,6 +180,23 @@ if a.part == "first":
     restart()
 
 kept = json.load(open(KEPT))
+if a.part == "last":
+    machine, state = "", {}
+    for _ in range(120):
+        try:
+            state = transplant("status")[0]
+            machine = json.loads(sh(f"vx machine get {state['MachineID']} --json"))["phase"]
+            if state["Owner"] == "moved":
+                break
+        except (Exception, SystemExit) as e:
+            machine = str(e)
+        time.sleep(1)
+    time.sleep(12)  # the watcher looks every 5 seconds, and each time it finds no network
+    machine, state = json.loads(sh(f"vx machine get {state['MachineID']} --json"))["phase"], transplant("status")[0]
+    said = sh("journalctl -u transplant -b -o cat | tail -1")
+    check(state["Owner"] == "moved" and machine in ("running", "hibernated"), f"docker compose down, and then this host has started: db is {machine} in its machine, and the watcher says: {said}")
+    r = subprocess.run(f"{COMPOSE} up -d", shell=True, capture_output=True, text=True)
+    print(f"      docker compose up -d says: {(r.stdout + r.stderr).strip()[-200:]!r}")
 now = web(seconds=120)
 up = float(open("/proc/uptime").read().split()[0])
 check(now.get("orders") == kept["orders"] and now["last"] == kept["last"], f"{up:.0f} s after this host has started web answers again, with all {kept['orders']} orders: {now}")
@@ -210,6 +227,8 @@ if a.part == "second":
     now = web()
     kept |= {"orders": now["orders"], "last": now["last"]}
     transplant("sleep shop-db-1")
+    # When this host starts again, nothing is there that the way to db could be made on. That must not look like a move that never was.
+    sh(f"systemctl stop transplant; docker rm -f $(docker ps -aq --filter name=transplant-); {COMPOSE} down")
     restart()
 
 r = subprocess.run(f"{COMPOSE} up -d --force-recreate --no-deps db", shell=True, capture_output=True, text=True)

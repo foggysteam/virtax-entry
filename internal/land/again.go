@@ -14,6 +14,37 @@ import (
 	"transplant/internal/run"
 )
 
+// begin is startAgain, again and again until it goes through. What stood in the way may pass, such as a disk that is still busy.
+func (a *agent) begin(ctx context.Context) error {
+	ctx = context.WithoutCancel(ctx) // whoever asked for it may be gone before it goes through
+	err := a.startAgain(ctx)
+	if err != nil && !a.down {
+		go func() {
+			for wait := time.Second; ; wait = min(2*wait, time.Minute) {
+				time.Sleep(wait)
+				a.mu.Lock()
+				if a.down {
+					if err := a.startAgain(ctx); err != nil {
+						fmt.Fprintln(os.Stderr, "transplant: the container does not start yet:", err)
+					} else {
+						a.down = false
+						if a.state.Released {
+							a.openPorts()
+						}
+					}
+				}
+				down := a.down
+				a.mu.Unlock()
+				if !down {
+					return
+				}
+			}
+		}()
+	}
+	a.down = err != nil
+	return err
+}
+
 // startAgain starts the container from its files, as docker start would: after it ended and its restart policy wants it
 // back, and when the machine was stopped, or its power went, and it starts again.
 func (a *agent) startAgain(ctx context.Context) error {

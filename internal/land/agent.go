@@ -52,7 +52,10 @@ type agent struct {
 	names   []io.Closer
 	known   atomic.Pointer[map[string][]string] // the containers that it finds by name, and where
 	left    *state                              // of a copy whose machine ended before it was released
-	leapt   time.Duration
+	down    bool                                // the container could not be started again, and somebody goes on trying
+	leapt   time.Duration                       // up to which leap of the clock its connections are right
+	late    int                                 // how often they could not be put right
+	next    time.Time                           // and when that is tried again
 	disks   disks
 	warmth
 }
@@ -70,10 +73,11 @@ func Agent() error {
 			a.left = &s
 		} else if s.Name != "" {
 			a.state = &s
+			a.mu.Lock()
 			if runs {
 				err = a.answerNames()
 			} else {
-				err = a.startAgain(context.Background())
+				err = a.begin(context.Background())
 			}
 			if err != nil {
 				fmt.Fprintln(os.Stderr, "transplant:", err)
@@ -82,6 +86,7 @@ func Agent() error {
 				a.openPorts()
 				go a.warmth.giveBack()
 			}
+			a.mu.Unlock()
 		}
 	}
 	listener, err := net.Listen("tcp4", fmt.Sprintf(":%d", wire.Port))
@@ -193,7 +198,7 @@ func (a *agent) do(conn *net.TCPConn, q wire.Request) (any, error) {
 	ready := func() error { return wire.Write(conn, wire.Reply{}) }
 	a.mu.Lock()
 	s := a.state
-	orders := []string{"status", "release", "idle", "connections", "settle", "names", "clients", "open", "close", "shut", "leave"}
+	orders := []string{"status", "release", "idle", "connections", "settle", "names", "clients", "open", "close", "only", "shut", "leave"}
 	if s != nil && s.Left {
 		orders = []string{"status", "leave"}
 	}
@@ -289,7 +294,7 @@ func (a *agent) do(conn *net.TCPConn, q wire.Request) (any, error) {
 			return nil, err
 		}
 		return nil, a.rename(args)
-	case "idle", "connections", "settle", "clients", "open", "close", "shut", "leave":
+	case "idle", "connections", "settle", "clients", "open", "close", "only", "shut", "leave":
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		if q.Op == "leave" { // also when the program has just ended, and is to start again
@@ -305,13 +310,18 @@ func (a *agent) do(conn *net.TCPConn, q wire.Request) (any, error) {
 			return a.connections()
 		case "clients":
 			return a.clients()
-		case "open", "close":
+		case "open", "close", "only":
 			args, err := decode[[]int](q.Args)
 			if err != nil {
 				return nil, err
 			}
 			if q.Op == "close" {
 				return nil, a.closeAgain(args)
+			}
+			if q.Op == "only" { // those that somebody opened since, or before a point, and closed again
+				if err := a.closeAgain(slices.DeleteFunc(slices.Clone(a.state.Also), func(p int) bool { return slices.Contains(args, p) })); err != nil {
+					return nil, err
+				}
 			}
 			return nil, a.openAlso(args)
 		case "shut":
@@ -322,9 +332,9 @@ func (a *agent) do(conn *net.TCPConn, q wire.Request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		// Whoever came straight here is told that it is over. What was said to them since the point is not known any more.
-		a.direct.end(true, false)
-		a.openPorts()
+		// Whoever came straight here is told that it is over. What was said to them since the point is not known any more. The others wait
+		// until it is sure that this machine goes on: see mover.letIn.
+		a.shutPorts()
 		return a.settle(args)
 	}
 	return nil, fmt.Errorf("unknown request %q", q.Op)

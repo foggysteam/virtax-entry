@@ -248,9 +248,9 @@ func (j *journal) tend(ctx context.Context, say func(string, ...any)) error {
 		}
 		gate = ""
 	}
-	if gate == "" {
+	if !gate.left() {
 		say("%s: it has moved, but this host's way to it was wiped. It is made again", c.Name)
-		if err := c.rebuild(ctx, j.Machine.Tunnel); err != nil {
+		if err := c.rebuild(ctx, j.Machine); err != nil {
 			return err
 		}
 	}
@@ -311,7 +311,14 @@ func (j *journal) afterRestart(ctx context.Context, who owner, say func(string, 
 	}
 	if who.left() {
 		say("%s: this host has restarted since it moved. The copy in machine %s (%s) goes on, and this host leads to it again", c.Name, j.Machine.Name, j.Machine.Address)
-		if err := c.rebuild(ctx, j.Machine.Tunnel); err != nil {
+		again, err := c.newBridges(ctx)
+		if err == nil && again {
+			err = j.write()
+		}
+		if err == nil {
+			err = c.rebuild(ctx, j.Machine)
+		}
+		if err != nil {
 			return fmt.Errorf("this host cannot lead to it, and tries again if transplant watch runs: %w", err)
 		}
 		j.Step, j.Boot = "done", bootID()
@@ -321,7 +328,9 @@ func (j *journal) afterRestart(ctx context.Context, who owner, say func(string, 
 		return j.tend(ctx, say)
 	}
 	say("%s: this host restarted during the move. Its restart policy is set back", c.Name)
-	if _, err := inspect(ctx, c.ID); err == nil && !c.OneTime {
+	if _, err := inspect(ctx, c.ID); err != nil && !errors.Is(err, errNotThere) {
+		return err // Docker is not up yet
+	} else if err == nil && !c.OneTime {
 		if err := setRestart(ctx, c.ID, c.Restart); err != nil {
 			return err
 		}

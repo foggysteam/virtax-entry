@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -376,10 +377,11 @@ func (j *journal) room(ctx context.Context, wait time.Duration) (*os.File, error
 	return alone, nil
 }
 
-// calm waits until the container's machine answers at once again, for half a second on end, and says how long that took. After a
+// calm waits until the container's machine answers at once again, for half a second on end, and says how long that took and whether
+// it does. After 5 seconds it waits no more. After a
 // point it is slow for a moment, because it has to fetch its memory anew. Machines that start from the point in that moment take
 // the same processors, and then the clients wait for seconds. An answer took usual before.
-func (j *journal) calm(ctx context.Context, usual time.Duration) time.Duration {
+func (j *journal) calm(ctx context.Context, usual time.Duration) (took time.Duration, calm bool) {
 	limited, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	began := time.Now()
@@ -392,7 +394,7 @@ func (j *journal) calm(ctx context.Context, usual time.Duration) time.Duration {
 		case <-time.After(20 * time.Millisecond):
 		}
 	}
-	return time.Since(began)
+	return time.Since(began), limited.Err() == nil
 }
 
 // answer says how long the machine's agent takes to say something.
@@ -452,13 +454,26 @@ func stop(ctx context.Context, id string) error {
 func abandon(ctx context.Context, label string) error {
 	err := remove(context.WithoutCancel(ctx), label)
 	if err == nil {
+		made(label)
 		return nil
 	}
-	dir := filepath.Join(journals, "left")
-	if err := errors.Join(os.MkdirAll(dir, 0o700), os.WriteFile(filepath.Join(dir, label), nil, 0o600)); err != nil {
+	if err := note(label, ""); err != nil {
 		return err
 	}
 	return fmt.Errorf("something is left over in virtax, and transplant recover removes it once that is possible: %w", err)
+}
+
+// making notes that this process is about to make something in virtax that nobody can find by a name before it is complete. If it is
+// killed, Tidy removes what has that label. made ends that.
+func making(label string) error {
+	return note(label, fmt.Sprintf("%d %s", os.Getpid(), started(os.Getpid())))
+}
+
+func made(label string) { os.Remove(filepath.Join(journals, "left", label)) }
+
+func note(label, maker string) error {
+	dir := filepath.Join(journals, "left")
+	return errors.Join(os.MkdirAll(dir, 0o700), writeSafely(filepath.Join(dir, label), []byte(maker)))
 }
 
 // Tidy ends what somebody else could not end, or was killed before.
@@ -466,6 +481,11 @@ func Tidy(ctx context.Context, say func(string, ...any)) error {
 	errs := []error{online(ctx, say)}
 	notes, _ := filepath.Glob(filepath.Join(journals, "left", "*"))
 	for _, note := range notes {
+		raw, _ := os.ReadFile(note)
+		pid, since, _ := strings.Cut(string(raw), " ")
+		if n, _ := strconv.Atoi(pid); n > 0 && started(n) == since || strings.HasSuffix(note, ".new") {
+			continue // somebody is about to make it
+		}
 		if err := remove(ctx, filepath.Base(note)); err != nil {
 			errs = append(errs, err)
 			continue
@@ -529,7 +549,11 @@ func Copies(ctx context.Context, o Options, from string, count int) ([]Fork, err
 		from = p.ID
 		defer p.remove(ctx)
 		if j.Asleep == nil {
-			o.Say("%s answers as before, %.1f s after the point", j.Container.Name, j.calm(ctx, usual).Seconds())
+			if took, calm := j.calm(ctx, usual); calm {
+				o.Say("%s answers as before, %.1f s after the point", j.Container.Name, took.Seconds())
+			} else {
+				o.Say("%s is still slower than before, %.1f s after the point. It gets the forks beside it all the same", j.Container.Name, took.Seconds())
+			}
 		}
 	}
 	p, err := j.point(ctx, from)
@@ -602,14 +626,19 @@ func copies(ctx context.Context, c *container, by machine, p *thing, names []str
 		results[i] = make(chan result, 1)
 		go func() {
 			began, mark := time.Now(), newToken()[:16]
-			x, err := carryOn(ctx, p, name, "", egress, of(c.ID), "transplant-fork="+mark)
+			var x *machine
 			var f *Fork
+			err := making("transplant-fork=" + mark)
+			if err == nil {
+				x, err = carryOn(ctx, p, name, "", egress, of(c.ID), "transplant-fork="+mark)
+			}
 			if err == nil {
 				f, err = open(ctx, c, by, x, mark)
 			}
 			if err != nil {
 				err = errors.Join(fmt.Errorf("%s: %w", name, err), abandon(ctx, "transplant-fork="+mark))
 			} else {
+				made("transplant-fork=" + mark)
 				f.MS = ms(time.Since(began))
 			}
 			results[i] <- result{f, err}
@@ -793,7 +822,12 @@ type back struct {
 	Safe  string           // a point of the moment before, with all that anybody was told until then
 	Now   []tcp.Connection // how far its connections had come by then, if the machine could say
 	Not   string           `json:",omitempty"` // why it could not go there, and went on from Safe
+
+	Settled bool `json:",omitempty"` // it is where it goes on from now on. What is left to do is to let it speak
 }
+
+// from is the label of a machine that a way back made. It says which point it is from.
+const from = "transplant-from"
 
 // Back takes a container that has moved back to a point, behind the address that its clients know. All that happened since is
 // taken back in the container, but not at the other end of its connections. So one on which something was said since then
@@ -891,32 +925,47 @@ var errNotBack = errors.New("the machine could not carry on from that point. It 
 // goBack does what a way back needs once the gate is closed. It may be repeated after it was cut off anywhere.
 func (j *journal) goBack(ctx context.Context, say func(string, ...any)) (int, error) {
 	x, b := &j.Machine, j.Back
+	if b.Settled { // and clients may have talked with it since
+		return 0, j.speakBack(ctx, say)
+	}
 	ours, err := list(ctx, "machine", x.label())
 	if err != nil {
 		return 0, err
 	}
-	next := "" // it was made by one who was cut off then
+	next, to := "", []string{b.Point, b.Safe}
 	for _, m := range ours {
-		if m.ID != b.Left {
+		switch {
+		case m.ID != b.Left && m.Labels[from] == b.Safe: // made by one who was cut off when it was on its way to the second already
+			next, to = m.ID, to[1:]
+		case m.ID != b.Left && b.Not == "" && next == "":
 			next = m.ID
-		} else if err := scrap(ctx, m.ID); err != nil {
-			return 0, err
+		default: // the one that it goes on without, or one that could not carry on from the point
+			if err := scrap(ctx, m.ID); err != nil {
+				return 0, err
+			}
 		}
 	}
 	die("removed", "after")
-	to := []string{b.Point, b.Safe}
-	if next != "" && b.Not != "" { // it was on its way to the second already
-		to = to[1:]
-	} else if b.Not != "" {
-		b.Not = ""
-		if err := j.write(); err != nil {
+	if next == "" {
+		if err := remove(ctx, x.label(), "disk"); err != nil { // a copy that was never used
 			return 0, err
+		}
+		if b.Not != "" {
+			b.Not = ""
+			if err := j.write(); err != nil {
+				return 0, err
+			}
 		}
 	}
 	var on []tcp.Connection
 	for _, id := range to {
 		if on, err = j.goTo(ctx, id, next); err == nil {
 			break
+		}
+		// The next one is for when it cannot go on from there. That virtax does not answer now is no reason, nor that this ends. And
+		// what it leaves behind would be taken for a machine that goes on.
+		if left, lerr := list(ctx, "machine", x.label()); lerr != nil || len(left) > 0 {
+			return 0, errors.Join(err, lerr)
 		}
 		next = ""
 		if id == b.Point {
@@ -945,17 +994,32 @@ func (j *journal) goBack(ctx context.Context, say func(string, ...any)) (int, er
 			return 0, err
 		}
 	}
-	if err := j.Container.speakAgain(ctx); err != nil {
-		return 0, err
-	}
-	j.Back, j.Asleep, j.Shut = nil, nil, false // the machine is a new one, and lets everybody in
+	b.Settled = true
 	if err := j.write(); err != nil {
 		return 0, err
 	}
-	if b.Not != "" {
-		return len(on), fmt.Errorf("%w: %s", errNotBack, b.Not)
+	die("said", "after")
+	return len(on), j.speakBack(ctx, say)
+}
+
+// speakBack ends a way back: the container is heard again, first by way of this host, and then by whoever comes straight to it.
+func (j *journal) speakBack(ctx context.Context, say func(string, ...any)) error {
+	if err := j.Container.speakAgain(ctx); err != nil {
+		return err
 	}
-	return len(on), nil
+	die("spoke", "after")
+	b := j.Back
+	j.Back, j.Asleep, j.Shut = nil, nil, true
+	if err := j.write(); err != nil {
+		return err
+	}
+	if err := j.letIn(ctx); err != nil {
+		say("%v", err)
+	}
+	if b.Not != "" {
+		return fmt.Errorf("%w: %s", errNotBack, b.Not)
+	}
+	return nil
 }
 
 // goTo lets the container carry on from a point, in the machine next if that was made already. If it does not come up,
@@ -969,7 +1033,7 @@ func (j *journal) goTo(ctx context.Context, point, next string) (on []tcp.Connec
 		if err := vx(ctx, &p, "point", "get", point); err != nil {
 			return nil, err
 		}
-		made, err := carryOn(ctx, &p, x.Name, x.Address, j.Back.Let, x.label(), of(j.Container.ID))
+		made, err := carryOn(ctx, &p, x.Name, x.Address, j.Back.Let, x.label(), of(j.Container.ID), from+"="+point)
 		if err != nil {
 			return nil, err
 		}
@@ -1005,12 +1069,8 @@ func (j *journal) goTo(ctx context.Context, point, next string) (on []tcp.Connec
 			return nil, err
 		}
 	}
-	doors, err := j.Container.doors(ctx) // the same for the container's own addresses, now that it is sure where it goes on
+	doors, err := j.Container.doors(ctx) // the same for the container's own addresses. The machine still lets nobody in there: see letIn
 	if err != nil {
-		return nil, err
-	}
-	// The machine does not know those that were opened after the point, and at a point before a way back it let nobody in.
-	if err := x.client().Call(ctx, "open", slices.AppendSeq([]int{}, maps.Keys(doors)), nil); err != nil {
 		return nil, err
 	}
 	for port, p := range doors {
@@ -1038,12 +1098,17 @@ func (j *journal) stay(ctx context.Context) error {
 	return errors.Join(j.write(), j.letIn(ctx))
 }
 
-// letIn makes the machine answer again to those who come straight there, if it was told not to. The watcher tries again.
+// letIn makes the machine answer again to those who come straight there, if it was told not to: at the ports that have an address
+// now, whatever it knew of that at the point that it is from. The watcher tries again.
 func (j *journal) letIn(ctx context.Context) error {
 	if !j.Shut {
 		return nil
 	}
-	if err := j.Machine.client().Call(ctx, "open", []int{}, nil); err != nil {
+	doors, err := j.Container.doors(ctx)
+	if err == nil {
+		err = j.Machine.client().Call(ctx, "only", slices.AppendSeq([]int{}, maps.Keys(doors)), nil)
+	}
+	if err != nil {
 		return fmt.Errorf("those who come straight to the machine of %s are not let in yet. Run: transplant recover: %w", j.Container.Name, err)
 	}
 	j.Shut = false

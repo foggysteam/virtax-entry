@@ -163,17 +163,17 @@ func Shut(ctx context.Context, name string, ports []int, say func(string, ...any
 	if len(ports) == 0 {
 		ports = slices.Sorted(maps.Keys(doors))
 	}
-	for _, port := range ports {
-		if doors[port].ID == "" {
-			return fmt.Errorf("port %d of %s has no address of its own", port, name)
-		}
-	}
 	if len(ports) > 0 && j.Asleep == nil {
 		if err := j.Machine.client().Call(ctx, "close", ports, nil); err != nil { // as long as they can be told
 			return err
 		}
 	}
+	var none []error
 	for _, port := range ports {
+		if doors[port].ID == "" { // the machine was told all the same: an open that was cut off may have left it answering in virtax's network
+			none = append(none, fmt.Errorf("port %d of %s has no address of its own", port, name))
+			continue
+		}
 		if err := vx(ctx, nil, "port", "release", doors[port].ID); err != nil {
 			return err
 		}
@@ -183,7 +183,7 @@ func Shut(ctx context.Context, name string, ports []int, say func(string, ...any
 	if len(doors) == 0 {
 		say("%s has no address of its own. Its clients reach it by way of this host", name)
 	}
-	return nil
+	return errors.Join(none...)
 }
 
 // leaving says how far a container has come that is about to leave this host.

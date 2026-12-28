@@ -196,6 +196,11 @@ func Move(ctx context.Context, o Options) (*Result, error) {
 		return &m.r, fmt.Errorf("the container has moved, but: %w. Run: transplant recover", err)
 	}
 	back := time.Now()
+	if err == nil && o.Fork { // from here on no journal knows of it, until it is complete
+		if err = errors.Join(making(x.label()), making("transplant-fork="+x.Mark)); err != nil {
+			err = errors.Join(err, abandon(ctx, x.label()))
+		}
+	}
 	if uerr := m.j.undo(context.WithoutCancel(ctx), o.Say); uerr != nil {
 		return nil, errors.Join(err, fmt.Errorf("undo: %w. Run: transplant recover", uerr))
 	}
@@ -205,7 +210,10 @@ func Move(ctx context.Context, o Options) (*Result, error) {
 		if m.r.Fork, err = open(ctx, c, x, &x, x.Mark); err != nil {
 			return nil, errors.Join(err, abandon(ctx, x.label()), abandon(ctx, "transplant-fork="+x.Mark))
 		}
-		return &m.r, remove(ctx, x.label(), "port") // those were for the move
+		err = remove(ctx, x.label(), "port") // those were for the move
+		made(x.label())
+		made("transplant-fork=" + x.Mark)
+		return &m.r, err
 	}
 	o.Say("the original runs on, %.0f ms after it was given up", ms(time.Since(back)))
 	return &m.r, err
@@ -252,7 +260,7 @@ func (m *move) run(ctx context.Context) error {
 		if err := m.agent.Call(ctx, "prepare", p, nil); err != nil {
 			return err
 		}
-		return c.buildGate(ctx, m.j.Machine.Tunnel)
+		return c.buildGate(ctx, m.j.Machine, string(original))
 	})
 	if err != nil {
 		return err
