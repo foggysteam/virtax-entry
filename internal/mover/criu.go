@@ -18,6 +18,8 @@ import (
 	"transplant/internal/wire"
 )
 
+var errUnasked = errors.New("CRIU did not say when it had stopped the container. Has somebody else paused it?")
+
 func (c *container) scratch() string         { return "/run/transplant/" + c.short() }
 func (c *container) images(round int) string { return filepath.Join(c.scratch(), strconv.Itoa(round)) }
 
@@ -95,10 +97,11 @@ func (m *move) dump(ctx context.Context, round int, last bool) (ckpt.Dumped, err
 			defer ours.Close() // which tells CRIU to give up, if it still waits
 			word := make([]byte, 1)
 			if _, err := ours.Read(word); err != nil {
-				stopped <- nil // it ended before, and says itself why
+				stopped <- errUnasked
 				return
 			}
-			err := m.landed(ctx)
+			die("memory", "stopped")
+			err := m.landed(ctx, min(m.HeldAtMost, 8*time.Second)) // after 10 CRIU gives up, and lets them go on
 			if err == nil {
 				m.files.Landed = time.Now()
 				_, err = ours.Write(word)
@@ -122,7 +125,7 @@ func (m *move) dump(ctx context.Context, round int, last bool) (ckpt.Dumped, err
 	if err == nil {
 		err = cmd.Wait()
 		unix.Kill(-cmd.Process.Pid, unix.SIGKILL)
-		if why := <-stopped; why != nil {
+		if why := <-stopped; why != nil && (err == nil || why != errUnasked) { // or it ended before that, and says itself why
 			return ckpt.Dumped{}, why
 		}
 	}

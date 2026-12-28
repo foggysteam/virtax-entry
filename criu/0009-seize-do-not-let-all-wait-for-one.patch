@@ -83,13 +83,13 @@ diff --git a/criu/seize.c b/criu/seize.c
  			nanosleep(&req, NULL);
  		}
  
-@@ -661,6 +707,9 @@
- 		}
- 
+@@ -663,6 +709,9 @@
  		pr_debug("freezing processes: %lu attempts done\n", i);
-+
-+		if (tell_stopped())
-+			goto err;
  	}
  
++	if (state == FROZEN && tell_stopped())
++		goto err;
++
  	/*
+ 	 * Pay attention on @i variable -- it's continuation.
+ 	 */

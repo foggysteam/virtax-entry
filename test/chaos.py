@@ -251,6 +251,7 @@ def trial(world, how, when, guard=True, late=False):
 trial.count, plan = 0, []
 if a.steps:
     plan += [("step", f"{s}:{w}", g) for s in STEPS for w in ("before", "after") for g in (True, False)]
+    plan += [("step", "memory:stopped", g) for g in (True, False)]  # when CRIU has stopped the container, and asks whether the disk is done
 hows = ["worker", "mover and guard", "criu", "mid-dump", "mid-round", "all of it", "stop", "stop in a round", "stop in the last copy", "stop all of it", "the machine", "the agent"]
 hows = [h for h in hows if h.startswith(a.only)]
 world = World(workers=a.workers)

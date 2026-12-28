@@ -9,37 +9,45 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 
 	"golang.org/x/sys/unix"
 )
 
-// Disk knows whether reads and writes that go past the page cache are still under way in a file. A program can hand them to the
-// kernel and not wait for them (Linux native AIO, as MySQL uses it). They go on when the program is stopped: the disk writes into
-// the file, or into the program's memory. Nothing in /proc tells of them. But the kernel counts them in the file's inode, so that
-// it does not cut the file short meanwhile, and its tracing can read that number out when a file is shown to it.
+// Disk knows whether the kernel still has something to do for a program that has stopped. A program can hand reads and writes to the
+// kernel and not wait for them (Linux native AIO, as MySQL uses it for files that it opens past the page cache). They go on when the
+// program is stopped: the disk writes into the file, or into the program's memory. Nothing in /proc tells of them. But the kernel has
+// a counter for each ring, in which it notes for the program what is done. A request holds that counter from its beginning until all
+// is over: the file is written, the program's memory too, and the note is made. The kernel's tracing can read it.
 //
 // Through the same interface a program can wait for its connections (IOCB_CMD_POLL, as ScyllaDB and Redpanda do). The kernel has a list of what
 // is waited for like that, and Disk knows whether it is empty.
 type Disk struct {
-	at   string // its directory in tracefs
-	pipe *os.File
-	base uint64
-	ring string // the event that shows a ring
-	list uint64 // where its list is
+	at, name string // its directory in tracefs, and what the names of its events end with
+	pipe     *os.File
+	null     *os.File
+	next     uint64              // the number of the next question
+	list     uint64              // where a ring has its list
+	cpus     []uint64            // where each processor has its own part of the kernel's memory
+	counters map[uint64][]uint64 // the questions that read a counter
+}
+
+// Ring is what the kernel has about the requests of a program. Two processes that share their memory share it as well.
+type Ring struct {
+	Counter uint64 // or 0, if nothing can be under way there any more
+	Waits   bool   // for connections
 }
 
 const (
 	probes = "/sys/kernel/tracing/kprobe_events"
 	group  = "transplant"
-	most   = 256 // files to ask for at once. The answers have to fit into the kernel's buffer
 	show   = 0x74706c74
+	parts  = 60 // of an answer. The kernel takes 128, but the line that asks for them must not be longer than 4096
 )
 
-// disks is what everything has in its name that a Disk makes in the kernel.
-func disks(name string) (disk, ring, at string) {
-	return "disk_" + name, "ring_" + name, filepath.Join(tracing, name+"_disk")
-}
+func diskAt(name string) string { return filepath.Join(tracing, name+"_disk") }
 
 // AskDisk begins. The name is what Unfollow needs to end it if this program cannot.
 func AskDisk(name string) (*Disk, error) {
@@ -47,51 +55,85 @@ func AskDisk(name string) (*Disk, error) {
 	if err != nil {
 		return nil, err
 	}
-	of, err := whereIn(raw, "file.f_inode", "inode.i_dio_count", "path.dentry", "dentry.d_inode", "inode.i_mapping", "address_space.i_private_data|private_data", "kioctx.active_reqs")
+	of, err := whereIn(raw, "path.dentry", "dentry.d_inode", "inode.i_mapping", "address_space.i_private_data|private_data", "kioctx.active_reqs", "kioctx.reqs", "percpu_ref.percpu_count_ptr")
 	if err != nil {
 		return nil, err
 	}
-	disk, ring, at := disks(name)
-	forgetDisk(name)
-	// Each ioctl passes here with its file. The one below is known to no file system, so it does nothing else.
-	err = toProbes(fmt.Sprintf("p:%s/%s security_file_ioctl busy=+%d(+%d($arg1)):s32 which=$arg3:u64 what=$arg2:u32", group, disk, of[1], of[0]))
-	if err == nil {
-		// Each question for a file's times and size passes here. The file of a ring leads to all that the kernel has about it.
-		context := fmt.Sprintf("+%d(+%d(+%d(+%d($arg1))))", of[5], of[4], of[3], of[2])
-		err = toProbes(fmt.Sprintf("p:%s/%s security_inode_getattr first=+%d(%s):u64 ring=%s:u64", group, ring, of[6], context, context))
-	}
-	if err == nil {
-		err = os.Mkdir(at, 0o700)
-	}
-	d := &Disk{at: at, base: rand.Uint64() &^ 0xffff >> 1, ring: filepath.Join(at, "events", group, ring), list: uint64(of[6])}
-	for _, set := range [][2]string{{"buffer_size_kb", "128"}, {"events/" + group + "/" + disk + "/filter", fmt.Sprintf("what == %d", show)}, {"events/" + group + "/" + disk + "/enable", "1"}} {
-		if err == nil {
-			err = os.WriteFile(filepath.Join(at, set[0]), []byte(set[1]), 0)
-		}
-	}
-	if err == nil {
-		var fd int
-		if fd, err = unix.Open(filepath.Join(at, "trace_pipe"), unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0); err == nil {
-			d.pipe = os.NewFile(uintptr(fd), "trace_pipe")
-		}
-	}
+	possible, err := os.ReadFile("/sys/devices/system/cpu/possible")
 	if err != nil {
-		forgetDisk(name)
+		return nil, err
+	}
+	cpus, err := numbers(strings.TrimSpace(string(possible)))
+	if err != nil {
+		return nil, err
+	}
+	forgetDisk(name)
+	d := &Disk{at: diskAt(name), name: name, next: rand.Uint64() &^ 0xffff >> 1, list: uint64(of[4]), counters: map[uint64][]uint64{}}
+	if err := d.open(of, cpus); err != nil {
+		d.Close()
 		return nil, err
 	}
 	return d, nil
 }
 
+func (d *Disk) open(of []int, cpus []int) error {
+	// Each question for a file's times and size passes here. The file of a ring leads to all that the kernel has about it.
+	context := fmt.Sprintf("+%d(+%d(+%d(+%d($arg1))))", of[3], of[2], of[1], of[0])
+	if err := toProbes(fmt.Sprintf("p:%s/ring_%s security_inode_getattr first=+%d(%s):u64 ring=%s:u64 counter=+%d(%s):u64", group, d.name, of[4], context, context, of[5]+of[6], context)); err != nil {
+		return err
+	}
+	if err := os.Mkdir(d.at, 0o700); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(d.at, "buffer_size_kb"), []byte("128"), 0); err != nil {
+		return err
+	}
+	fd, err := unix.Open(filepath.Join(d.at, "trace_pipe"), unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	d.pipe = os.NewFile(uintptr(fd), "trace_pipe")
+	if d.null, err = os.Open(os.DevNull); err != nil {
+		return err
+	}
+	var where []string
+	for _, cpu := range cpus {
+		where = append(where, fmt.Sprintf("@__per_cpu_offset+%d", 8*cpu))
+	}
+	questions, err := d.question(where)
+	if err == nil {
+		d.cpus, err = d.ask(questions)
+	}
+	return err
+}
+
 func (d *Disk) Close() {
-	d.pipe.Close()
-	forgetDisk(strings.TrimSuffix(filepath.Base(d.at), "_disk"))
+	if d.pipe != nil {
+		d.pipe.Close()
+	}
+	if d.null != nil {
+		d.null.Close()
+	}
+	forgetDisk(d.name)
 }
 
 func forgetDisk(name string) {
-	disk, ring, at := disks(name)
-	os.Remove(at) // which ends the events in it
-	toProbes("-:" + group + "/" + disk)
-	toProbes("-:" + group + "/" + ring)
+	os.Remove(diskAt(name)) // which ends the events in it
+	raw, _ := os.ReadFile(probes)
+	for _, event := range eventsOf(string(raw), name) {
+		toProbes("-:" + event)
+	}
+}
+
+// eventsOf finds in the list of what the kernel's tracing listens to what a Disk of this name has added.
+func eventsOf(list, name string) (events []string) {
+	for line := range strings.Lines(list) {
+		event, _, _ := strings.Cut(strings.TrimSpace(line), " ")
+		if _, event, ok := strings.Cut(event, ":"); ok && strings.HasPrefix(event, group+"/") && strings.HasSuffix(event, "_"+name) {
+			events = append(events, event)
+		}
+	}
+	return events
 }
 
 // toProbes adds a line to what the kernel's tracing listens to. To write that file anew would take everybody's away.
@@ -104,42 +146,55 @@ func toProbes(line string) error {
 	return errors.Join(err, f.Close())
 }
 
-// Busy says how many reads and writes are under way in these files, together.
-func (d *Disk) Busy(files []int) (int, error) {
-	busy := 0
-	for len(files) > 0 {
-		n := min(most, len(files))
-		one, err := d.busy(files[:n])
-		if err != nil {
-			return 0, err
+// question prepares to read some places in the kernel's memory. The numbers that it gives are what ask needs.
+func (d *Disk) question(places []string) (questions []uint64, err error) {
+	for some := range slices.Chunk(places, parts) {
+		q := d.next
+		d.next++
+		// Each ioctl passes here, with its number and its argument.
+		event := fmt.Sprintf("at_%x_%s", q&0xffff, d.name)
+		line := fmt.Sprintf("p:%s/%s security_file_ioctl what=$arg2:u32 which=$arg3:u64", group, event)
+		for i, place := range some {
+			line += fmt.Sprintf(" v%d=%s:u64", i, place)
 		}
-		busy, files = busy+one, files[n:]
+		if err := toProbes(line); err != nil {
+			return nil, err
+		}
+		at := filepath.Join(d.at, "events", group, event)
+		if err := os.WriteFile(at+"/filter", fmt.Appendf(nil, "what == %d && which == %d", show, q), 0); err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(at+"/enable", []byte("1"), 0); err != nil {
+			return nil, err
+		}
+		questions = append(questions, q)
 	}
-	return busy, nil
+	return questions, nil
 }
 
-func (d *Disk) busy(files []int) (busy int, err error) {
-	d.base += most
-	for i, fd := range files {
-		if _, _, e := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), show, uintptr(d.base)+uintptr(i)); e != unix.ENOTTY && e != unix.EINVAL && e != 0 {
-			return 0, fmt.Errorf("file %d: %w", i, e)
+// ask gives what is in those places now.
+func (d *Disk) ask(questions []uint64) (values []uint64, err error) {
+	for _, q := range questions {
+		// No file knows this ioctl, so it does nothing but to pass where the kernel's tracing listens.
+		if _, _, e := unix.Syscall(unix.SYS_IOCTL, d.null.Fd(), show, uintptr(q)); e != unix.ENOTTY && e != unix.EINVAL && e != 0 {
+			return nil, e
 		}
 	}
-	told := map[uint64]bool{}
-	err = d.lines(func(line string) {
-		which, is, ok := shown(line)
-		if ok && which >= d.base && which < d.base+uint64(len(files)) && !told[which] {
-			told[which] = true
-			busy += is
+	told := map[uint64][]uint64{}
+	if err := d.lines(func(line string) {
+		if q, values, ok := shown(line); ok {
+			told[q] = values
 		}
-	})
-	if err != nil {
-		return 0, err
+	}); err != nil {
+		return nil, err
 	}
-	if len(told) != len(files) {
-		return 0, fmt.Errorf("of %d files the kernel told about %d only", len(files), len(told))
+	for _, q := range questions {
+		if len(told[q]) == 0 {
+			return nil, errors.New("the kernel's tracing did not answer")
+		}
+		values = append(values, told[q]...)
 	}
-	return busy, nil
+	return values, nil
 }
 
 // lines gives what the kernel has told since the last time.
@@ -159,51 +214,121 @@ func (d *Disk) lines(each func(string)) error {
 	}
 }
 
-// Waits says whether something is waited for through a ring that a process has at this address. It takes no time, so a program that
-// runs, and does wait like that, can be met when it does not for a moment.
-func (d *Disk) Waits(pid int, at string) (yes bool, err error) {
+// Ring finds the ring that a process has at this address. It takes no time, so a program that runs, and does wait for its connections
+// like that, can be met when it does not for a moment.
+func (d *Disk) Ring(pid int, at string) (r Ring, err error) {
 	// The ring is a file that has no name, and cannot be opened, but it can be looked at.
 	fd, err := unix.Open(fmt.Sprintf("/proc/%d/map_files/%s", pid, at), unix.O_PATH|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return false, err
+		return r, err
 	}
 	defer unix.Close(fd)
 	runtime.LockOSThread() // so that the kernel tells of this question only
 	defer runtime.UnlockOSThread()
-	if err = os.WriteFile(d.ring+"/filter", fmt.Appendf(nil, "common_pid == %d", unix.Gettid()), 0); err == nil {
-		err = os.WriteFile(d.ring+"/enable", []byte("1"), 0)
+	event := filepath.Join(d.at, "events", group, "ring_"+d.name)
+	if err = os.WriteFile(event+"/filter", fmt.Appendf(nil, "common_pid == %d", unix.Gettid()), 0); err == nil {
+		err = os.WriteFile(event+"/enable", []byte("1"), 0)
 	}
 	if err != nil {
-		return false, err
+		return r, err
 	}
 	var st unix.Stat_t
-	err = errors.Join(unix.Fstat(fd, &st), os.WriteFile(d.ring+"/enable", []byte("0"), 0))
+	err = errors.Join(unix.Fstat(fd, &st), os.WriteFile(event+"/enable", []byte("0"), 0))
 	told := false
-	return yes, errors.Join(err, d.lines(func(line string) {
-		var first, ring uint64
+	err = errors.Join(err, d.lines(func(line string) {
+		var first, ring, counter uint64
 		if i := strings.LastIndex(line, " first="); i >= 0 {
-			if _, err := fmt.Sscanf(line[i:], " first=%d ring=%d", &first, &ring); err == nil && ring != 0 {
-				told, yes = true, first != ring+d.list // an empty list leads to itself
+			if _, err := fmt.Sscanf(line[i:], " first=%d ring=%d counter=%d", &first, &ring, &counter); err == nil {
+				told = true
+				// The program that made the ring may be gone, and one that it had forked still shows its pages. And a counter whose
+				// lowest bits are set is about to go: who gives a ring up waits until all is done, and cannot be stopped before.
+				if ring != 0 && counter&3 == 0 {
+					r = Ring{Counter: counter, Waits: first != ring+d.list} // an empty list leads to itself
+				}
 			}
 		}
-	}), func() error {
-		if !told {
-			return errors.New("the kernel told nothing about a ring")
+	}))
+	if err == nil && !told {
+		err = errors.New("the kernel told nothing about a ring")
+	}
+	if err != nil || r.Counter == 0 || d.counters[r.Counter] != nil {
+		return r, err
+	}
+	// Each processor counts for itself, and what one has begun another may end. Only the sum says something.
+	var where []string
+	for _, cpu := range d.cpus {
+		where = append(where, fmt.Sprintf("@0x%x", cpu+r.Counter))
+	}
+	d.counters[r.Counter], err = d.question(where)
+	return r, err
+}
+
+// Busy says how many requests of these rings are not over. If their programs stand still there can only be fewer of them later on. So
+// it does not matter that the processors are not asked at the same moment, and if there are none, there will be none.
+func (d *Disk) Busy(rings []Ring) (busy int, err error) {
+	seen := map[uint64]bool{0: true}
+	for _, r := range rings {
+		if seen[r.Counter] {
+			continue
 		}
-		return nil
-	}())
+		seen[r.Counter] = true
+		values, err := d.ask(d.counters[r.Counter])
+		if err != nil {
+			return 0, err
+		}
+		sum := uint64(0)
+		for _, v := range values {
+			sum += v
+		}
+		n := int64(sum) - 1 // the ring itself holds it once
+		if len(values) != len(d.cpus) || n < 0 {
+			return 0, fmt.Errorf("the kernel's counter for a ring is not understood: %d", values)
+		}
+		busy += int(n)
+	}
+	return busy, nil
 }
 
 // shown understands a line such as
 //
-//	transplant-3344  [002] .....  971.017975: disk_transplant_0123: (security_file_ioctl+0x0/0x90) busy=3 which=77 what=1953524852
-func shown(line string) (which uint64, busy int, ok bool) {
-	i := strings.LastIndex(line, " busy=")
+//	transplant-3344  [002] .....  971.017975: at_1f_transplant_0123: (security_file_ioctl+0x0/0x90) what=1953524852 which=77 v0=1 v1=0
+func shown(line string) (question uint64, values []uint64, ok bool) {
+	i := strings.LastIndex(line, " which=")
 	if i < 0 {
-		return 0, 0, false
+		return 0, nil, false
 	}
-	n, err := fmt.Sscanf(line[i:], " busy=%d which=%d", &busy, &which)
-	return which, busy, err == nil && n == 2
+	for n, part := range strings.Fields(line[i:]) {
+		name, value, _ := strings.Cut(part, "=")
+		v, err := strconv.ParseUint(value, 10, 64)
+		if err != nil || n > 0 && name != fmt.Sprint("v", n-1) {
+			return 0, nil, false
+		}
+		if n == 0 {
+			question = v
+		} else {
+			values = append(values, v)
+		}
+	}
+	return question, values, len(values) > 0
+}
+
+// numbers understands a list such as 0-3,8.
+func numbers(list string) (all []int, err error) {
+	for part := range strings.SplitSeq(list, ",") {
+		first, last, more := strings.Cut(part, "-")
+		if !more {
+			last = first
+		}
+		from, err := strconv.Atoi(first)
+		to, err2 := strconv.Atoi(last)
+		if err := errors.Join(err, err2); err != nil || to < from || to > 1<<16 {
+			return nil, fmt.Errorf("not a list of numbers: %q", list)
+		}
+		for n := from; n <= to; n++ {
+			all = append(all, n)
+		}
+	}
+	return all, nil
 }
 
 // whereIn finds out where in the kernel's structures some of their parts are, from its own description of its types. A part is

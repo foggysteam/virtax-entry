@@ -39,8 +39,17 @@ def serve():
     events, pause, checked = ctypes.create_string_buffer(32 * DEPTH), struct.pack("<qq", 0, 50_000_000), {}
     stop, still = threading.Event(), threading.Event()
 
-    def submit():
+    def ask_for(op, fd, buffer=0, size=0, offset=0, flags=0):
         nonlocal count
+        count += 1
+        iocb = ctypes.create_string_buffer(struct.pack("<QIIHhIQQqQII", count, 0, flags, op, 0, fd, buffer, size, offset, 0, 0, 0))
+        call(209, ring, ctypes.c_long(1), ctypes.byref(ctypes.pointer(iocb)))
+
+    def submit():
+        if random.random() < 0.05:  # all that was written is to be on the disk (IOCB_CMD_FSYNC, IOCB_CMD_FDSYNC)
+            ask_for(random.choice((2, 3)), random.choice(fds))
+            under_way[count] = (None, None, None, time.monotonic())
+            return
         block = random.randrange(len(blocks))
         if block in busy:
             return
@@ -53,10 +62,13 @@ def serve():
             if holds.get(at, 0) is None:
                 return
             holds[at] = None
-        count += 1
         fd, offset = blocks[block]
-        iocb = ctypes.create_string_buffer(struct.pack("<QIIHhIQQqQII", count, 0, 0, 1 if write else 0, 0, fd, start + at * PAGE, PAGE, offset, 0, 0, 0))
-        call(209, ring, ctypes.c_long(1), ctypes.byref(ctypes.pointer(iocb)))
+        closed = random.random() < 0.1  # the file is closed again at once, and the request goes on
+        if closed:
+            fd = os.open(f"/proc/self/fd/{fd}", os.O_RDWR | os.O_DIRECT)
+        ask_for(1 if write else 0, fd, start + at * PAGE, PAGE, offset, 2 if write and random.random() < 0.1 else 0)  # RWF_DSYNC
+        if closed:
+            os.close(fd)
         busy.add(block)
         under_way[count] = (write, block, at, time.monotonic())
 
@@ -65,8 +77,12 @@ def serve():
         for i in range(call(208, ring, ctypes.c_long(1), ctypes.c_long(DEPTH), events, pause)):
             which, _, result, _ = struct.unpack_from("<QQqq", events, i * 32)
             write, block, at, _ = under_way.pop(which)
-            busy.remove(block)
             done += 1
+            if block is None:
+                if result != 0:
+                    wrong.append(f"request {which}, to have all on the disk, ended with {result}")
+                continue
+            busy.remove(block)
             if result != PAGE:
                 wrong.append(f"request {which} for block {block} ended with {result}")
             if write:
@@ -145,6 +161,7 @@ def test():
     p.add_argument("--transplant", default=os.path.join(here, "..", "out", "transplant"))
     p.add_argument("flags", nargs="*")
     a = p.parse_args()
+    left = lambda: sh("grep transplant /sys/kernel/tracing/kprobe_events; ls -d /sys/kernel/tracing/instances/transplant_*", check=False)
     disk = sh("lsblk -nso NAME,TYPE $(findmnt -no SOURCE -T /var/lib/docker) -r | awk '$2 == \"disk\" {print \"/dev/\" $1; exit}'")
     failed = 0
     for n in range(a.times):
@@ -175,6 +192,8 @@ def test():
             same = [was[x].split(" ", 1)[-1] == limits[x].split(" ", 1)[-1] for x in ("io.max", "cpu.max", "memory.max")]
             good = all(same) and 0 < fast < 2.6 * a.rate  # as many reads and as many writes, and the clock is not exact
             now["limits"] = f"{was} before, {limits} now, and {fast:.0f} requests a second"
+        if left():
+            good, now["left in the kernel"] = False, left()
         failed += not good
         m = json.loads(r.stdout) if r.returncode == 0 else {}
         print(f"{'ok   ' if good else 'FAIL '} move {n + 1}: {before['under way']} requests under way before it, the oldest for {before['the oldest since']} s; stood still for {m.get('held_ms', 0):.0f} ms, stops before of "

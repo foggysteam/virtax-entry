@@ -173,20 +173,22 @@ func Move(ctx context.Context, o Options) (*Result, error) {
 	}
 	if os.Getenv("TRANSPLANT_FOLLOW") == "no" { // to measure what it is good for
 	} else if seen, err := mirror.Follow(c.table()); err == nil {
-		defer seen.Close()
 		m.files.Seen = seen
 	}
-	defer func() {
-		if m.disk != nil {
-			m.disk.Close()
-		}
-	}()
 	m.r = Result{Container: c.Name, Rehearsal: o.Rehearse, container: c}
 	if !Watched() {
 		o.Say("nobody looks after moves here. If this server loses its power while %s stands still, it takes a transplant recover to start it again. With transplant watch --install that happens by itself", c.Name)
 	}
 	if err = os.RemoveAll(c.scratch()); err == nil {
 		err = m.run(ctx)
+	}
+	// Nothing has to be heard from the kernel any more. What follows can take a while, and if this program is killed in it, nobody may
+	// find anything that is left to clean up.
+	if m.files.Seen != nil {
+		m.files.Seen.Close()
+	}
+	if m.disk != nil {
+		m.disk.Close()
 	}
 	if err == nil && !o.Rehearse && !o.Fork {
 		return &m.r, nil
@@ -201,7 +203,7 @@ func Move(ctx context.Context, o Options) (*Result, error) {
 		return nil, errors.Join(err, herr)
 	}
 	if who == moved && errors.Is(err, errNeverSpoke) {
-		if herr := m.j.takeBack(context.WithoutCancel(ctx)); herr != nil {
+		if herr := c.takeBack(context.WithoutCancel(ctx)); herr != nil {
 			return nil, errors.Join(err, herr)
 		}
 		who = nobody
@@ -654,7 +656,7 @@ func (m *move) pause(ctx context.Context) (since time.Time, err error) {
 		err = errUnaccepted
 	}
 	if err == nil {
-		err = m.landed(ctx)
+		err = m.landed(ctx, m.HeldAtMost)
 	}
 	return since, err
 }
