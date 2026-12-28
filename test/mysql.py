@@ -34,10 +34,10 @@ def load():
     ask(c, "create database shop")
     ask(c, "create table shop.big (id int primary key, n int not null, pad varchar(1000) not null, sum bigint not null) engine=innodb")
     ask(c, "create table shop.ledger (client int, seq int, primary key (client, seq)) engine=innodb")
-    ask(c, "insert into shop.big values (1, 0, repeat(md5(rand()), 30), crc32(pad))")
+    ask(c, "insert into shop.big values (1, 0, repeat(sha2(rand(), 256), 15), crc32(pad))")
     have = 1
     while have < ROWS:
-        ask(c, "insert into shop.big select id + %s, 0, repeat(md5(rand()), 30), 0 from shop.big where id <= %s", have, ROWS - have)
+        ask(c, "insert into shop.big select id + %s, 0, repeat(sha2(rand(), 256), 15), 0 from shop.big where id <= %s", have, ROWS - have)
         have = min(2 * have, ROWS)
     ask(c, "update shop.big set sum = crc32(pad)")
     stop, wrong, paid, read, longest = threading.Event(), [], [0] * WRITERS, [0, 0], [0.0]
@@ -60,7 +60,7 @@ def load():
     def pays(c, who):
         c.begin()
         for _ in range(4):  # each client has rows of its own, or they would wait for each other
-            ask(c, "update shop.big set n = n + 1, pad = repeat(md5(rand()), 30), sum = crc32(pad) where id = %s", random.randrange(ROWS // WRITERS) * WRITERS + who + 1)
+            ask(c, "update shop.big set n = n + 1, pad = repeat(sha2(rand(), 256), 15), sum = crc32(pad) where id = %s", random.randrange(ROWS // WRITERS) * WRITERS + who + 1)
         ask(c, "insert into shop.ledger values (%s, %s)", who, paid[who] + 1)
         c.commit()
         paid[who] += 1

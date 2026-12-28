@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -17,10 +18,15 @@ import (
 // kernel and not wait for them (Linux native AIO, as MySQL uses it). They go on when the program is stopped: the disk writes into
 // the file, or into the program's memory. Nothing in /proc tells of them. But the kernel counts them in the file's inode, so that
 // it does not cut the file short meanwhile, and its tracing can read that number out when a file is shown to it.
+//
+// Through the same interface a program can wait for its connections (IOCB_CMD_POLL, as Redpanda does). The kernel has a list of what
+// is waited for like that, and Disk knows whether it is empty.
 type Disk struct {
 	at   string // its directory in tracefs
 	pipe *os.File
 	base uint64
+	ring string // the event that shows a ring
+	list uint64 // where its list is
 }
 
 const (
@@ -31,8 +37,8 @@ const (
 )
 
 // disks is what everything has in its name that a Disk makes in the kernel.
-func disks(name string) (probe, at string) {
-	return "disk_" + name, filepath.Join(tracing, name+"_disk")
+func disks(name string) (disk, ring, at string) {
+	return "disk_" + name, "ring_" + name, filepath.Join(tracing, name+"_disk")
 }
 
 // AskDisk begins. The name is what Unfollow needs to end it if this program cannot.
@@ -41,19 +47,24 @@ func AskDisk(name string) (*Disk, error) {
 	if err != nil {
 		return nil, err
 	}
-	inode, count, err := whereCounted(raw)
+	of, err := whereIn(raw, "file.f_inode", "inode.i_dio_count", "path.dentry", "dentry.d_inode", "inode.i_mapping", "address_space.i_private_data|private_data", "kioctx.active_reqs")
 	if err != nil {
 		return nil, err
 	}
-	probe, at := disks(name)
+	disk, ring, at := disks(name)
 	forgetDisk(name)
 	// Each ioctl passes here with its file. The one below is known to no file system, so it does nothing else.
-	err = toProbes(fmt.Sprintf("p:%s/%s security_file_ioctl busy=+%d(+%d($arg1)):s32 which=$arg3:u64 what=$arg2:u32", group, probe, count, inode))
+	err = toProbes(fmt.Sprintf("p:%s/%s security_file_ioctl busy=+%d(+%d($arg1)):s32 which=$arg3:u64 what=$arg2:u32", group, disk, of[1], of[0]))
+	if err == nil {
+		// Each question for a file's times and size passes here. The file of a ring leads to all that the kernel has about it.
+		context := fmt.Sprintf("+%d(+%d(+%d(+%d($arg1))))", of[5], of[4], of[3], of[2])
+		err = toProbes(fmt.Sprintf("p:%s/%s security_inode_getattr first=+%d(%s):u64 ring=%s:u64", group, ring, of[6], context, context))
+	}
 	if err == nil {
 		err = os.Mkdir(at, 0o700)
 	}
-	d := &Disk{at: at, base: rand.Uint64() &^ 0xffff >> 1}
-	for _, set := range [][2]string{{"buffer_size_kb", "128"}, {"events/" + group + "/" + probe + "/filter", fmt.Sprintf("what == %d", show)}, {"events/" + group + "/" + probe + "/enable", "1"}} {
+	d := &Disk{at: at, base: rand.Uint64() &^ 0xffff >> 1, ring: filepath.Join(at, "events", group, ring), list: uint64(of[6])}
+	for _, set := range [][2]string{{"buffer_size_kb", "128"}, {"events/" + group + "/" + disk + "/filter", fmt.Sprintf("what == %d", show)}, {"events/" + group + "/" + disk + "/enable", "1"}} {
 		if err == nil {
 			err = os.WriteFile(filepath.Join(at, set[0]), []byte(set[1]), 0)
 		}
@@ -77,9 +88,10 @@ func (d *Disk) Close() {
 }
 
 func forgetDisk(name string) {
-	probe, at := disks(name)
+	disk, ring, at := disks(name)
 	os.Remove(at) // which ends the events in it
-	toProbes("-:" + group + "/" + probe)
+	toProbes("-:" + group + "/" + disk)
+	toProbes("-:" + group + "/" + ring)
 }
 
 // toProbes adds a line to what the kernel's tracing listens to. To write that file anew would take everybody's away.
@@ -113,28 +125,73 @@ func (d *Disk) busy(files []int) (busy int, err error) {
 			return 0, fmt.Errorf("file %d: %w", i, e)
 		}
 	}
-	told, buf := map[uint64]bool{}, make([]byte, 64<<10)
-	for {
-		n, err := unix.Read(int(d.pipe.Fd()), buf)
-		if err == unix.EINTR {
-			continue
-		} else if err == unix.EAGAIN || err == nil && n == 0 {
-			break
-		} else if err != nil {
-			return 0, err
+	told := map[uint64]bool{}
+	err = d.lines(func(line string) {
+		which, is, ok := shown(line)
+		if ok && which >= d.base && which < d.base+uint64(len(files)) && !told[which] {
+			told[which] = true
+			busy += is
 		}
-		for line := range strings.Lines(string(buf[:n])) {
-			which, is, ok := shown(line)
-			if ok && which >= d.base && which < d.base+uint64(len(files)) && !told[which] {
-				told[which] = true
-				busy += is
-			}
-		}
+	})
+	if err != nil {
+		return 0, err
 	}
 	if len(told) != len(files) {
 		return 0, fmt.Errorf("of %d files the kernel told about %d only", len(files), len(told))
 	}
 	return busy, nil
+}
+
+// lines gives what the kernel has told since the last time.
+func (d *Disk) lines(each func(string)) error {
+	for buf := make([]byte, 64<<10); ; {
+		n, err := unix.Read(int(d.pipe.Fd()), buf)
+		if err == unix.EINTR {
+			continue
+		} else if err == unix.EAGAIN || err == nil && n == 0 {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		for line := range strings.Lines(string(buf[:n])) {
+			each(line)
+		}
+	}
+}
+
+// Waits says whether something is waited for through a ring that a process has at this address. It takes no time, so a program that
+// runs, and does wait like that, can be met when it does not for a moment.
+func (d *Disk) Waits(pid int, at string) (yes bool, err error) {
+	// The ring is a file that has no name, and cannot be opened, but it can be looked at.
+	fd, err := unix.Open(fmt.Sprintf("/proc/%d/map_files/%s", pid, at), unix.O_PATH|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return false, err
+	}
+	defer unix.Close(fd)
+	runtime.LockOSThread() // so that the kernel tells of this question only
+	defer runtime.UnlockOSThread()
+	if err = os.WriteFile(d.ring+"/filter", fmt.Appendf(nil, "common_pid == %d", unix.Gettid()), 0); err == nil {
+		err = os.WriteFile(d.ring+"/enable", []byte("1"), 0)
+	}
+	if err != nil {
+		return false, err
+	}
+	var st unix.Stat_t
+	err = errors.Join(unix.Fstat(fd, &st), os.WriteFile(d.ring+"/enable", []byte("0"), 0))
+	told := false
+	return yes, errors.Join(err, d.lines(func(line string) {
+		var first, ring uint64
+		if i := strings.LastIndex(line, " first="); i >= 0 {
+			if _, err := fmt.Sscanf(line[i:], " first=%d ring=%d", &first, &ring); err == nil && ring != 0 {
+				told, yes = true, first != ring+d.list // an empty list leads to itself
+			}
+		}
+	}), func() error {
+		if !told {
+			return errors.New("the kernel told nothing about a ring")
+		}
+		return nil
+	}())
 }
 
 // shown understands a line such as
@@ -149,24 +206,29 @@ func shown(line string) (which uint64, busy int, ok bool) {
 	return which, busy, err == nil && n == 2
 }
 
-// whereCounted finds two places in the kernel's own description of its types: that of the inode in an open file, and that of the
-// count in the inode.
-func whereCounted(raw []byte) (inode, count int, err error) {
+// whereIn finds out where in the kernel's structures some of their parts are, from its own description of its types. A part is
+// asked for as struct.part, or struct.part|part if its name has changed.
+func whereIn(raw []byte, parts ...string) ([]int, error) {
 	bad := errors.New("this kernel's description of its types is not understood")
 	to := binary.LittleEndian
 	if len(raw) < 24 || to.Uint16(raw) != 0xeb9f {
-		return 0, 0, bad
+		return nil, bad
 	}
 	head, typesAt, typesLen, textAt, textLen := int(to.Uint32(raw[4:])), int(to.Uint32(raw[8:])), int(to.Uint32(raw[12:])), int(to.Uint32(raw[16:])), int(to.Uint32(raw[20:]))
 	if head+typesAt+typesLen > len(raw) || head+textAt+textLen > len(raw) {
-		return 0, 0, bad
+		return nil, bad
 	}
 	types, text := raw[head+typesAt:head+typesAt+typesLen], raw[head+textAt:head+textAt+textLen]
-	is := func(at uint32, name string) bool {
-		return bytes.HasPrefix(text[min(int(at), len(text)):], []byte(name+"\x00"))
+	named := func(at uint32) []byte {
+		name, _, _ := bytes.Cut(text[min(int(at), len(text)):], []byte{0})
+		return name
 	}
-	inode, count = -1, -1
-	for len(types) >= 12 {
+	type group struct {
+		members []byte
+		fields  bool // some of them are only bits
+	}
+	groups, structs := map[uint32]group{}, map[string]uint32{}
+	for id := uint32(1); len(types) >= 12; id++ {
 		name, info := to.Uint32(types), to.Uint32(types[4:])
 		n, kind := int(info&0xffff), info>>24&31
 		types = types[12:]
@@ -182,26 +244,47 @@ func whereCounted(raw []byte) (inode, count int, err error) {
 			more = 8 * n
 		}
 		if more > len(types) {
-			return 0, 0, bad
+			return nil, bad
 		}
-		if kind == 4 {
-			for m := types[:more]; len(m) > 0; m = m[12:] {
-				bits := to.Uint32(m[8:])
-				if info>>31 != 0 {
-					bits &= 0xffffff // above that is the width of a bit field
-				}
-				if inode < 0 && is(name, "file") && is(to.Uint32(m), "f_inode") {
-					inode = int(bits / 8)
-				}
-				if count < 0 && is(name, "inode") && is(to.Uint32(m), "i_dio_count") {
-					count = int(bits / 8)
-				}
+		if kind == 4 || kind == 5 {
+			groups[id] = group{types[:more], info>>31 != 0}
+			if text := string(named(name)); kind == 4 && text != "" && structs[text] == 0 {
+				structs[text] = id
 			}
 		}
 		types = types[more:]
 	}
-	if inode < 0 || count < 0 {
-		return 0, 0, fmt.Errorf("%w: f_inode %d, i_dio_count %d", bad, inode, count)
+	var find func(id uint32, part string, depth int) (int, bool)
+	find = func(id uint32, part string, depth int) (int, bool) {
+		g := groups[id]
+		for m := g.members; len(m) > 0 && depth < 8; m = m[12:] {
+			at := int(to.Uint32(m[8:]))
+			if g.fields {
+				at &= 0xffffff // above that is the width of a bit field
+			}
+			if name := named(to.Uint32(m)); string(name) == part {
+				return at / 8, true
+			} else if len(name) == 0 { // its parts count as those of the struct around it
+				if inside, ok := find(to.Uint32(m[4:]), part, depth+1); ok {
+					return at/8 + inside, true
+				}
+			}
+		}
+		return 0, false
 	}
-	return inode, count, nil
+	var found []int
+	for _, p := range parts {
+		in, names, _ := strings.Cut(p, ".")
+		at, ok := 0, false
+		for name := range strings.SplitSeq(names, "|") {
+			if !ok {
+				at, ok = find(structs[in], name, 0)
+			}
+		}
+		if !ok {
+			return nil, fmt.Errorf("%w: it has no %s", bad, p)
+		}
+		found = append(found, at)
+	}
+	return found, nil
 }

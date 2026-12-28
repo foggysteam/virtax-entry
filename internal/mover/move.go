@@ -244,6 +244,9 @@ func Move(ctx context.Context, o Options) (*Result, error) {
 
 func (m *move) run(ctx context.Context) error {
 	c, say := m.c, m.Say
+	if _, err := m.rings(); err != nil {
+		return err
+	}
 	var host wire.Host
 	err := m.step("machine", func() error {
 		if err := m.reachMachine(ctx); err != nil {

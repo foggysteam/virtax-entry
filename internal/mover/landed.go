@@ -24,10 +24,7 @@ import (
 // memory, and no page table hears of it, so the page would never be sent again. And the kernel notes that they are done in the
 // memory that it shares with the program. A copy would wait for ever for what was not noted yet.
 func (m *move) landed(ctx context.Context) error {
-	if n, err := os.ReadFile("/proc/sys/fs/aio-nr"); err == nil && string(bytes.TrimSpace(n)) == "0" {
-		return nil // nobody on this host does that
-	}
-	rings, err := m.c.rings()
+	rings, err := m.rings()
 	if err != nil || len(rings) == 0 {
 		return err
 	}
@@ -48,11 +45,6 @@ func (m *move) landed(ctx context.Context) error {
 		files, synced = append(files, some...), synced || sync
 		if err != nil {
 			return err
-		}
-	}
-	if len(files) > 0 && m.disk == nil {
-		if m.disk, err = mirror.AskDisk(m.c.table()); err != nil {
-			return fmt.Errorf("it reads and writes past the page cache without waiting for it, and this kernel does not tell when that is done: %w", err)
 		}
 	}
 	for rest := 100 * time.Microsecond; len(files) > 0; rest = min(2*rest, 2*time.Millisecond) {
@@ -94,10 +86,39 @@ func (m *move) landed(ctx context.Context) error {
 	return nil
 }
 
+// rings finds out by what the container asks the kernel for something without waiting for it. What it asks its disks for has an end,
+// and landed waits for that. But a program can wait for its connections in the same way, for ever. A copy would think that it still
+// waits, and hear of nobody. Such a container cannot move.
+func (m *move) rings() ([]ring, error) {
+	if n, err := os.ReadFile("/proc/sys/fs/aio-nr"); err == nil && string(bytes.TrimSpace(n)) == "0" {
+		return nil, nil // nobody on this host does that
+	}
+	rings, err := m.c.rings()
+	if err != nil || len(rings) == 0 {
+		return nil, err
+	}
+	if m.disk == nil {
+		if m.disk, err = mirror.AskDisk(m.c.table()); err != nil {
+			return nil, fmt.Errorf("it uses its disks or connections without waiting for them (Linux native AIO), and this kernel does not tell when they are done: %w", err)
+		}
+	}
+	for _, r := range rings {
+		if waits, err := m.disk.Waits(r.pid, r.at); errors.Is(err, fs.ErrNotExist) {
+			continue // it runs, and has just given that up
+		} else if err != nil {
+			return nil, fmt.Errorf("process %d uses its disks or connections without waiting for them (Linux native AIO), and what it waits for could not be found out: %w", r.pid, err)
+		} else if waits {
+			return nil, fmt.Errorf("%s cannot move: process %d waits for its connections by Linux native AIO (IOCB_CMD_POLL), and the machine's kernel would not know of that", m.c.Name, r.pid)
+		}
+	}
+	return rings, nil
+}
+
 // ring is where the kernel notes for a process which of its requests are done.
 type ring struct {
-	pid int
-	at  uint64
+	pid  int
+	at   string // from where to where in its memory, as /proc writes it
+	from int64
 }
 
 func (r ring) tail() (uint32, error) {
@@ -107,7 +128,7 @@ func (r ring) tail() (uint32, error) {
 	}
 	defer f.Close()
 	head := make([]byte, 16) // id, size, head, tail
-	if _, err := f.ReadAt(head, int64(r.at)); err != nil {
+	if _, err := f.ReadAt(head, r.from); err != nil {
 		return 0, err
 	}
 	return binary.LittleEndian.Uint32(head[12:]), nil
@@ -130,12 +151,13 @@ func (c *container) rings() ([]ring, error) {
 			if !bytes.Contains(line, []byte(" /[aio]")) {
 				continue
 			}
-			from, _, _ := bytes.Cut(line, []byte("-"))
-			at, err := strconv.ParseUint(string(from), 16, 64)
+			at, _, _ := strings.Cut(string(line), " ")
+			from, _, _ := strings.Cut(at, "-")
+			n, err := strconv.ParseInt(from, 16, 64)
 			if err != nil {
 				return nil, err
 			}
-			found = append(found, ring{pid, at})
+			found = append(found, ring{pid, at, n})
 		}
 	}
 	return found, nil

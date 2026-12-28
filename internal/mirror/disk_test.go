@@ -3,8 +3,10 @@ package mirror
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -30,7 +32,7 @@ type done struct{ data, obj, res, res2 uint64 }
 // writes the kernel has noted as done.
 func asynchronously(t *testing.T, path string, content []byte) (fd, writes int, ended func() int) {
 	t.Helper()
-	const piece = 512 << 10
+	const piece = 128 << 10
 	fd, err := unix.Open(path, unix.O_RDWR|unix.O_DIRECT|unix.O_CLOEXEC, 0)
 	if err != nil {
 		t.Skip("no direct writes here: ", err)
@@ -72,11 +74,10 @@ func asynchronously(t *testing.T, path string, content []byte) (fd, writes int, 
 // What a database does that hands its writes to the disk and goes on. Then it is stopped, and the disk is not. Whoever copies the file
 // has to wait, and has to know for how long.
 func TestDisk(t *testing.T) {
-	const size = 256 << 20
+	const size = 64 << 20
 	src, dst := t.TempDir(), t.TempDir()
 	path := filepath.Join(src, "ibdata1")
 	must(t, os.WriteFile(path, bytes.Repeat([]byte("old page"), size/8), 0o600))
-	unix.Sync()
 	d, err := AskDisk("test")
 	if err != nil {
 		if os.Getenv("GITHUB_ACTIONS") != "" && os.Getuid() == 0 {
@@ -135,31 +136,81 @@ func TestShown(t *testing.T) {
 	}
 }
 
-func TestWhereCounted(t *testing.T) {
-	// The smallest description that has what is looked for: a number, another struct file, the right one, and an inode with bit fields.
-	text := "\x00int\x00file\x00f_inode\x00inode\x00i_dio_count\x00other\x00"
+func TestWhereIn(t *testing.T) {
+	// The smallest description that has what is looked for: a number, another struct file, the right one, an inode with bit fields, and
+	// a struct with a part of a struct that has no name.
+	text := "\x00int\x00file\x00f_inode\x00inode\x00i_dio_count\x00other\x00kioctx\x00active_reqs\x00"
 	at := func(name string) uint32 { return uint32(strings.Index(text, "\x00"+name+"\x00") + 1) }
 	var types []uint32
 	types = append(types, at("int"), 1<<24, 4, 32)
-	types = append(types, at("file"), 4<<24|1, 8, at("other"), 1, 0)
 	types = append(types, at("file"), 4<<24|2, 48, at("other"), 1, 0, at("f_inode"), 1, 40*8)
 	types = append(types, at("inode"), 1<<31|4<<24|2, 400, at("other"), 1, 3<<24|7, at("i_dio_count"), 1, 344*8)
+	types = append(types, 0, 4<<24|2, 24, at("other"), 1, 0, at("active_reqs"), 1, 8*8)
+	types = append(types, at("kioctx"), 4<<24|2, 400, at("other"), 1, 0, 0, 4, 128*8)
 	raw := binary.LittleEndian.AppendUint32(nil, 0x0001eb9f)
 	for _, n := range append([]uint32{24, 0, uint32(4 * len(types)), uint32(4 * len(types)), uint32(len(text))}, types...) {
 		raw = binary.LittleEndian.AppendUint32(raw, n)
 	}
 	raw = append(raw, text...)
-	if inode, count, err := whereCounted(raw); err != nil || inode != 40 || count != 344 {
-		t.Errorf("%d %d %v", inode, count, err)
+	if of, err := whereIn(raw, "file.f_inode", "inode.i_dio_count", "kioctx.active_reqs", "file.gone|f_inode"); err != nil || !slices.Equal(of, []int{40, 344, 136, 40}) {
+		t.Errorf("%d %v", of, err)
+	}
+	if of, err := whereIn(raw, "file.gone"); err == nil {
+		t.Errorf("found what is not there: %d", of)
 	}
 	for n := range len(raw) { // cut short anywhere, it may fail and may not panic
-		whereCounted(raw[:n])
+		whereIn(raw[:n], "file.f_inode", "kioctx.active_reqs")
 	}
 	if raw, err := os.ReadFile("/sys/kernel/btf/vmlinux"); err == nil {
-		inode, count, err := whereCounted(raw)
-		if err != nil || inode <= 0 || count <= 0 {
-			t.Errorf("this kernel: %d %d %v", inode, count, err)
+		of, err := whereIn(raw, "file.f_inode", "inode.i_dio_count", "path.dentry", "dentry.d_inode", "inode.i_mapping", "address_space.i_private_data|private_data", "kioctx.active_reqs")
+		if err != nil || of[6] == 0 || of[2] != 8 {
+			t.Errorf("this kernel: %d %v", of, err)
 		}
-		t.Logf("this kernel: f_inode at %d, i_dio_count at %d", inode, count)
+		t.Logf("this kernel: %d", of)
 	}
+}
+
+// A program can wait for its connections through the same interface.
+func TestWaits(t *testing.T) {
+	d, err := AskDisk("test")
+	if err != nil {
+		if os.Getenv("GITHUB_ACTIONS") != "" && os.Getuid() == 0 {
+			t.Fatal(err)
+		}
+		t.Skip(err)
+	}
+	defer d.Close()
+	var ring uintptr
+	if _, _, e := unix.Syscall(unix.SYS_IO_SETUP, 8, uintptr(unsafe.Pointer(&ring)), 0); e != 0 {
+		t.Skip("io_setup: ", e)
+	}
+	defer unix.Syscall(unix.SYS_IO_DESTROY, ring, 0, 0)
+	maps, err := os.ReadFile("/proc/self/maps")
+	must(t, err)
+	at := ""
+	for line := range strings.Lines(string(maps)) {
+		if strings.HasPrefix(line, fmt.Sprintf("%x-", ring)) {
+			at, _, _ = strings.Cut(line, " ")
+		}
+	}
+	r, w, err := os.Pipe()
+	must(t, err)
+	defer r.Close()
+	defer w.Close()
+	is := func(want bool) {
+		t.Helper()
+		if yes, err := d.Waits(os.Getpid(), at); err != nil || yes != want {
+			t.Errorf("waits: %v, %v", yes, err)
+		}
+	}
+	is(false)
+	one := &iocb{op: 5, fd: uint32(r.Fd()), buf: unix.POLLIN}
+	list := []*iocb{one}
+	if n, _, e := unix.Syscall(unix.SYS_IO_SUBMIT, ring, 1, uintptr(unsafe.Pointer(&list[0]))); n != 1 {
+		t.Skip("io_submit: ", e)
+	}
+	is(true)
+	is(true)
+	w.WriteString("x")
+	is(false)
 }

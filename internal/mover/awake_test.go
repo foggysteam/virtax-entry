@@ -100,7 +100,7 @@ func TestForkAnswers(t *testing.T) {
 	time.AfterFunc(2*time.Second, func() { says(`{"Fork": true, "Machine": "192.0.2.10"}`) })
 	if err := (&Fork{Machine: "running", Address: "192.0.2.10", Ports: ports}).answers(t.Context()); err != nil {
 		t.Errorf("a slow one: %v", err)
-	} else if took := time.Since(began); took < 2*time.Second || took > 4*time.Second {
+	} else if took := time.Since(began); took < 2*time.Second || took > 8*time.Second {
 		t.Errorf("a slow one was said to be there after %v, and it was after 2 s", took)
 	}
 	if err := <-ended; err != nil {

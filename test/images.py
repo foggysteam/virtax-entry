@@ -39,9 +39,7 @@ IMAGES = {
     "consul": ("hashicorp/consul:latest", 8500, "/v1/status/leader", "", "agent -dev -client 0.0.0.0"),
     "etcd": ("quay.io/coreos/etcd:v3.6.7", 2379, "/health", "", "etcd --listen-client-urls http://0.0.0.0:2379 --advertise-client-urls http://127.0.0.1:2379"),
     "cockroach": ("cockroachdb/cockroach:latest", 8080, "/health", "", "start-single-node --insecure"),
-    # These two wait for their connections and for their disks through one and the same thing (Linux native AIO).
     "scylla": ("scylladb/scylla:latest", 9042, (b"\x04\0\0\0\x05\0\0\0\0", b"\x84\0"), "", "--smp 1 --memory 750M --overprovisioned 1 --developer-mode 1"),
-    "redpanda": ("redpandadata/redpanda:latest", 9644, "/v1/status/ready", "", "redpanda start --mode dev-container --smp 1 --memory 750M"),
     "envoy": ("envoyproxy/envoy:v1.36-latest", 10000, "/nothing"),
     "couchdb": ("couchdb:3", 5984, "/_up", "-e COUCHDB_USER=admin -e COUCHDB_PASSWORD=admin"),
     "neo4j": ("neo4j:community", 7474, "/"),
@@ -51,6 +49,8 @@ IMAGES = {
     "jupyter": ("quay.io/jupyter/minimal-notebook:latest", 8888, "/api"),
     "cassandra": ("cassandra:5", 9042, (b"\x04\0\0\0\x05\0\0\0\0", b"\x84\0"), "-e MAX_HEAP_SIZE=512M -e HEAP_NEWSIZE=128M"),
 }
+# This one waits for its connections in a way that cannot be carried over (IOCB_CMD_POLL). It has to be told so, and to go on.
+STAYS = {"redpanda": ("redpandadata/redpanda:latest", 9644, "/v1/status/ready", "", "redpanda start --mode dev-container --smp 1 --memory 750M")}
 ASKER = """
 import http.client, json, socket, sys, time
 host, port, path, send, starts, hello = json.loads(sys.argv[1])
@@ -95,7 +95,7 @@ if args[:1] == ["--transplant"]:
     transplant, args = args[1], args[2:]
 
 
-def answers(port, what):
+def answers(port, what, hello=b""):  # somebody new. That the kernel takes the connection says nothing about the program
     if isinstance(what, str):
         c = http.client.HTTPConnection("192.0.2.1", port, timeout=5)
         try:
@@ -103,14 +103,15 @@ def answers(port, what):
             return c.getresponse().status < 500
         except (OSError, http.client.HTTPException):
             return False
-    code = f"import socket; s = socket.create_connection(('192.0.2.1', {port}), 3); s.settimeout(3); " + ("" if what else "assert len(s.recv(100)) > 20")
+    code = f"import socket, time; s = socket.create_connection(('192.0.2.1', {port}), 3); s.settimeout(3); " + (f"s.sendall({hello or what[0]!r}); assert s.recv(65536)" if what else "assert len(s.recv(100)) > 20")
     return subprocess.run(["python3", "-c", code], capture_output=True).returncode == 0
 
 
 failed = []
 outside()
 for name in args or IMAGES:
-    image, port, what, options, command, hello = IMAGES[name] + ("", "", b"")[len(IMAGES[name]) - 3:]
+    about = (IMAGES | STAYS)[name]
+    image, port, what, options, command, hello = about + ("", "", b"")[len(about) - 3:]
     sh(f"docker rm -fv {name}", check=False)
     for wait in 20, 60, 0:
         if not (pulled := subprocess.run(f"docker pull -q {image}", shell=True, capture_output=True, text=True)).returncode:
@@ -123,7 +124,7 @@ for name in args or IMAGES:
     sh(f"docker run -d --name {name} --restart unless-stopped -p {port}:{port} {options} {image} {command}")
     began, good = time.monotonic(), 0
     while good < 3 and time.monotonic() - began < 120:
-        good = good + 1 if answers(port, what) else 0
+        good = good + 1 if answers(port, what, hello) else 0
         time.sleep(1)
     if good < 3:
         print(f"----  {name}: does not answer in Docker: {sh(f'docker logs --tail 3 {name} 2>&1', check=False)[-300:]}", flush=True)
@@ -137,14 +138,16 @@ for name in args or IMAGES:
     r = subprocess.run([transplant, "move", name, "--json"], capture_output=True, text=True)
     time.sleep(5)
     seen = json.loads(ask.communicate("\n")[0])
-    if r.returncode:
-        print(f"FAIL  {name}: it did not move. {seen}\n      " + "\n      ".join(x[:400] for x in r.stderr.strip().splitlines()[-9:]), flush=True)
+    if r.returncode and name in STAYS and "cannot move" in r.stderr and not seen["wrong"] and answers(port, what, hello):
+        print(f"PASS  {name}: it stays, and goes on. {seen}\n      {r.stderr.strip().splitlines()[-1]}", flush=True)
+    elif r.returncode or name in STAYS:
+        print(f"FAIL  {name}: it did not move, or should not have. {seen}\n      " + "\n      ".join(x[:400] for x in r.stderr.strip().splitlines()[-9:]), flush=True)
         failed.append(name)
     else:
         m = json.loads(r.stdout)
         log = sh(f"vx machine logs {m['machine']} --tail 50 2>&1", check=False)
         crashed = [x for x in log.splitlines() if "ended with code" in x or "the kernel says" in x]
-        good = not seen["wrong"] and not crashed and answers(port, what)
+        good = not seen["wrong"] and not crashed and answers(port, what, hello)
         # Files in /proc and /sys that it had open and that its new kernel does not have, see criu/0014 and criu/0018.
         fds = sh(f"vx machine exec {m['machine']} --no-terminal -- sh -c 'ls -l /proc/[0-9]*/fd 2>/dev/null'", check=False)
         empty, own = fds.count("/memfd:nothing"), len(re.findall(r"-> /proc/\d+/task/\d+/", fds))
