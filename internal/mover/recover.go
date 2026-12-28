@@ -261,7 +261,7 @@ func (j *journal) tend(ctx context.Context, say func(string, ...any)) error {
 	if again || !gate.left() {
 		say("%s: it has moved, but this host's way to it was wiped. It is made again", c.Name)
 		who := moved
-		if j.Back != nil {
+		if j.Back != nil || j.Asleep != nil {
 			who = quiet
 		}
 		if err := c.rebuild(ctx, j.Machine, who); err != nil {

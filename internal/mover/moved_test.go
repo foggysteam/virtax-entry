@@ -139,9 +139,12 @@ func (c *container) gate(t *testing.T) owner {
 	return who
 }
 
-// This host has restarted, virtax is not there yet, and somebody starts the old copy. Nobody may write to its old files.
-func TestOldCopyWhileVirtaxIsAway(t *testing.T) {
-	j, _, _ := hasMoved(t, "other-try") // no device of virtax's
+// This host has restarted, there is no way to the machine yet, and somebody starts the old copy. Nobody may write to its old files.
+func TestOldCopyWhileThereIsNoWay(t *testing.T) {
+	j, _, _ := hasMoved(t, "virtax-try")
+	if _, err := run.Out(t.Context(), "ip", "link", "del", "br-tried"); err != nil {
+		t.Fatal(err)
+	}
 	d := newDocker(t, true)
 	if err := Recover(t.Context(), j.Container.dir(), t.Logf); err == nil {
 		t.Error("this test shows nothing: there is a way to the machine")
@@ -213,6 +216,30 @@ func TestRestartOnTheWayBack(t *testing.T) {
 	now, err := readJournal(c.dir())
 	if who := c.gate(t); err != nil || who != moved || now.Back != nil || len(v.ids("machine")) != 1 {
 		t.Errorf("the gate says %q, machines %v, journal %+v, %v", who, v.ids("machine"), now, err)
+	}
+}
+
+// It slept when this host restarted, and virtax has a way to a machine only while that runs. Nobody watches here, so it is woken.
+func TestAsleepOverARestart(t *testing.T) {
+	j, v, _ := hasMoved(t, "other-try")
+	mayWait(t)
+	newDocker(t, false)
+	c := &j.Container
+	j.Asleep = &asleep{Since: time.Now()}
+	v.keep(map[string][]thing{"machine": {{ID: "mch_1", Phase: "hibernated", Labels: map[string]string{"transplant": "themark"}}}})
+	if err := j.write(); err != nil {
+		t.Fatal(err)
+	}
+	v.breaks("machine wake") // virtax is not there yet
+	if err := Recover(t.Context(), c.dir(), t.Logf); err == nil || c.gate(t) != quiet {
+		t.Errorf("the gate says %q, %v", c.gate(t), err)
+	}
+	if c.waitedFor(t.Context()) {
+		t.Error("nobody came, and it would be woken for somebody")
+	}
+	v.breaks()
+	if err := Recover(t.Context(), c.dir(), t.Logf); err != nil || c.gate(t) != moved || !strings.Contains(v.asked(), "machine wake mch_1") {
+		t.Errorf("the gate says %q, %v", c.gate(t), err)
 	}
 }
 

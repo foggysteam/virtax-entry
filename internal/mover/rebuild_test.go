@@ -1,10 +1,13 @@
 package mover
 
 import (
+	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"strings"
 	"testing"
+	"time"
 
 	"transplant/internal/run"
 	"transplant/internal/wire"
@@ -98,15 +101,49 @@ func TestMovedForGood(t *testing.T) {
 	}
 }
 
-// After a restart virtax may take longer than Docker, and this host's default route is no way to the machine.
+// After a restart virtax may take longer than Docker, and this host's default route is no way to the machine. Nor has virtax one while the
+// machine sleeps. The tunnel is made all the same, and lets nothing out that would go astray.
 func TestNoWayYet(t *testing.T) {
 	if _, err := exec.LookPath("nft"); err != nil || os.Getuid() != 0 {
 		t.Skip("needs nft and root")
 	}
-	c := &container{ID: strings.Repeat("d", 64)}
-	defer nft(t.Context(), c.noTables())
-	err := c.buildGate(t.Context(), machine{Name: "tried-2", Address: "127.0.0.9", Tunnel: "127.0.0.9:4789"}, unfinished)
-	if err == nil || !strings.Contains(err.Error(), "no way to machine tried-2") {
-		t.Error("a tunnel to nowhere is made:", err)
+	j, _, _ := hasMoved(t, "other-try") // no device of virtax's
+	ctx, c, dropped := t.Context(), &j.Container, func() bool {
+		out, err := run.Out(t.Context(), "nft", "list", "chain", "inet", j.Container.table(), "astray")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return !strings.Contains(out, "counter packets 0 ")
+	}
+	j.Machine.Host = "198.18.0.1"
+	if err := c.buildGate(ctx, j.Machine, string(moved)); err != nil {
+		t.Fatal(err)
+	}
+	send := func() {
+		if _, err := run.In(ctx, "fdb replace "+c.Links[0].MAC+" dev tptried master static\n", "bridge", "-batch", "-"); err != nil {
+			t.Fatal(err)
+		}
+		script := "delete chain netdev " + c.table() + " new_in_0\ndelete chain netdev " + c.table() + " new_out_0\n"
+		if err := errors.Join(nft(ctx, script), c.knock()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send()
+	if !dropped() {
+		t.Error("a packet for the machine left by another device than virtax's")
+	}
+	// Now virtax has a way, and nothing is made anew.
+	if _, err := run.In(ctx, "link add virtax-try type dummy\nlink set virtax-try up\nroute add 198.18.0.2/32 dev virtax-try src 198.18.0.1\nneigh replace 198.18.0.2 lladdr 02:00:00:00:00:07 dev virtax-try nud permanent\n", "ip", "-batch", "-"); err != nil {
+		t.Fatal(err)
+	}
+	defer run.Out(context.Background(), "ip", "link", "del", "virtax-try")
+	time.Sleep(50 * time.Millisecond)
+	before, _ := os.ReadFile("/sys/class/net/virtax-try/statistics/tx_packets")
+	if err := c.knock(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if after, _ := os.ReadFile("/sys/class/net/virtax-try/statistics/tx_packets"); string(after) == string(before) {
+		t.Errorf("nothing goes to the machine: %s", after)
 	}
 }
