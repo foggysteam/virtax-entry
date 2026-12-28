@@ -1,6 +1,8 @@
 package mover
 
 import (
+	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -54,5 +56,39 @@ func TestAwake(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, "broken"), nil, 0o644)
 	if err := awake(t.Context(), "m", 10*time.Second); err == nil || !strings.Contains(err.Error(), "no room") {
 		t.Errorf("it cannot be woken, and the reason is lost: %v", err)
+	}
+}
+
+// A fork may be slow, but nobody waits for one whose machine has ended.
+func TestForkAnswers(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "vx"), []byte("#!/bin/sh\necho \"{\\\"phase\\\": \\\"$4\\\"}\"\n"), 0o755) // the machine's name is its phase
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	free, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := free.Addr().String()
+	free.Close()
+	ended := make(chan error, 1)
+	go func() {
+		began := time.Now()
+		err := (&Fork{Machine: "stopped", Ports: map[string]string{"80": at}}).answers(t.Context())
+		if err != nil && strings.Contains(err.Error(), "its machine ended") && time.Since(began) < 6*time.Second {
+			err = nil
+		} else if err == nil {
+			err = errors.New("it answers, though its machine has ended")
+		}
+		ended <- err
+		late, err := net.Listen("tcp4", at)
+		if err == nil {
+			time.AfterFunc(10*time.Second, func() { late.Close() })
+		}
+	}()
+	if err := (&Fork{Machine: "running", Ports: map[string]string{"80": at}}).answers(t.Context()); err != nil {
+		t.Errorf("a slow one: %v", err)
+	}
+	if err := <-ended; err != nil {
+		t.Errorf("one whose machine ended: %v", err)
 	}
 }

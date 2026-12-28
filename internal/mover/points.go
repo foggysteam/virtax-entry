@@ -1062,14 +1062,22 @@ func (j *journal) goOnBack(ctx context.Context, say func(string, ...any)) error 
 	return err
 }
 
-// answers waits until every port of a fork takes a connection.
+// answers waits until every port of a fork takes a connection. Nobody stands still for that, so on a slow server a fork may take
+// its time, but not when its machine has ended.
 func (f *Fork) answers(ctx context.Context) error {
+	end, look := time.Now().Add(90*time.Second), time.Now().Add(5*time.Second)
 	for port, at := range f.Ports {
-		for end := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		for ; ; time.Sleep(20 * time.Millisecond) {
 			conn, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "tcp4", at)
 			if err == nil {
 				conn.Close()
 				break
+			}
+			if time.Now().After(look) {
+				if (machine{ID: f.Machine}).down(ctx) {
+					return fmt.Errorf("its machine ended before its port %s answered", port)
+				}
+				look = time.Now().Add(5 * time.Second)
 			}
 			if ctx.Err() != nil || time.Now().After(end) {
 				return fmt.Errorf("its port %s does not answer at %s: %w", port, at, err)
