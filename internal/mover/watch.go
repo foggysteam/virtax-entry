@@ -118,6 +118,7 @@ type watcher struct {
 	dir string
 	say func(string, ...any)
 	restless
+	full bool // it said already that the pool has too little room for it to sleep
 }
 
 func (w *watcher) run(ctx context.Context) {
@@ -187,9 +188,11 @@ func (w *watcher) sleep(ctx context.Context, rest time.Duration) bool {
 		w.say("%s: nothing to do for %s, so it sleeps now, after %.1f s, with %s open", j.Container.Name, rest, time.Since(began).Seconds(), connections(len(j.Asleep.Connections)))
 		return nil
 	})
-	if err != nil && !errors.Is(err, errBusy) && !errors.Is(err, errUnsaid) && !errors.Is(err, errDirect) {
+	full := errors.Is(err, errFull)
+	if err != nil && !errors.Is(err, errBusy) && !errors.Is(err, errUnsaid) && !errors.Is(err, errDirect) && !(full && w.full) {
 		w.say("it does not fall asleep: %v", err)
 	}
+	w.full = full
 	return err == nil
 }
 

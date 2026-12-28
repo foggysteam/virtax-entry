@@ -46,6 +46,28 @@ world = World()
 sh(f"{a.transplant} move ledger --rehearse")
 world.end()
 
+# A pool that is only short of room. What writes down a machine's memory would take the last of it, and then all that machines
+# write waits without an end. So transplant does not begin with it, and the container goes on.
+world = World()
+sh(f"{a.transplant} move ledger")
+point = json.loads(sh(f"{a.transplant} point ledger --json"))["name"]
+kept = json.loads(sh("vx cluster pool --json"))["reserve"] / 2**30
+near, near_disk = filler("full-near", int((settled() - kept - 0.5) * 1024))
+left = settled()
+print(f"the pool is short of room: {left:.1f} GiB are left, and virtax keeps {kept:.1f} of them for what is new", flush=True)
+world.say("mark")
+for command in ("point ledger", "sleep ledger --now", "fork ledger", f"back ledger {point}"):
+    began = time.monotonic()
+    r = subprocess.run(["timeout", "60", a.transplant, *command.split()], capture_output=True, text=True)
+    took = time.monotonic() - began
+    check(r.returncode == 1 and "too little room" in r.stderr and took < 5, f"transplant {command}: {r.stderr.strip()} ({took:.1f} s)")
+last = world.end()
+check(not last["wrong"] and last["longest_ms"] < 1500, f"it goes on: {last['answered']} requests, longest wait {last['longest_ms']} ms, {last['wrong'] or 'none lost'}")
+sh(f"vx machine stop {near} --force --wait; vx machine remove {near}; vx disk remove {near_disk}")
+sh(f"docker rm -f ledger; {a.transplant} forget ledger --yes", check=False)
+sh("for m in $(vx machine list --json | jq -r '.machines[] | select(.name | startswith(\"ledger\")) | .id'); do vx machine stop $m --force --wait; vx machine remove $m --disks all; done")
+settled()
+
 spare, spare_disk = filler("full-spare", 3000)
 settled()
 sh(f"vx machine stop {spare} --force --wait; vx machine remove {spare}")

@@ -202,6 +202,9 @@ func Keep(ctx context.Context, container, name string) (*Point, error) {
 	if name == "" {
 		name = "point-#"
 	}
+	if err := j.room(ctx); err != nil {
+		return nil, err
+	}
 	return j.capture(ctx, name)
 }
 
@@ -278,6 +281,40 @@ func carryOn(ctx context.Context, p *thing, name, address string, egress []strin
 		return nil, errors.Join(err, scrap(ctx, id))
 	}
 	return x, nil
+}
+
+// pool is virtax's storage. It keeps some of it, at most a quarter, for what is new.
+type pool struct {
+	Volumes []struct{ Size, Used uint64 }
+	Reserve uint64
+}
+
+var errFull = errors.New("virtax's storage pool has too little room")
+
+// takes says whether the pool can hold this much more, and what is wrong if not.
+func (p pool) takes(more uint64) error {
+	var size, used uint64
+	for _, v := range p.Volumes {
+		size, used = size+v.Size, used+v.Used
+	}
+	if size == 0 || used+more+p.Reserve < size {
+		return nil
+	}
+	const gib = 1 << 30
+	return fmt.Errorf("%w: %.1f GiB are free, the memory of this machine may take %.1f GiB, and once no more than %.1f GiB are left, everything that machines write waits. vx cluster pool shows it",
+		errFull, float64(size-min(used, size))/gib, float64(more)/gib, float64(p.Reserve)/gib)
+}
+
+// room makes sure that the memory of the container's machine can be written down. That may use what virtax keeps for what is
+// new, but the writes of a disk that is there already may not. They would wait then, without an end and without an error, and
+// with them this container and its neighbours. A virtax that cannot say how full it is does not stop anybody.
+func (j *journal) room(ctx context.Context) error {
+	var p pool
+	var x struct{ Shape struct{ Memory uint64 } }
+	if vx(ctx, &p, "cluster", "pool") != nil || vx(ctx, &x, "machine", "get", j.Machine.ID) != nil {
+		return nil
+	}
+	return p.takes(x.Shape.Memory)
 }
 
 // create makes a machine. If there is no room, it waits a little: the memory of one that was just removed comes back later.
@@ -382,6 +419,9 @@ func Copies(ctx context.Context, o Options, from string, count int) ([]Fork, err
 	}
 	defer held.Close()
 	if from == "" {
+		if err := j.room(ctx); err != nil {
+			return nil, err
+		}
 		p, err := j.capture(ctx, "for-a-fork-#")
 		if err != nil {
 			return nil, err
@@ -659,6 +699,9 @@ func Back(ctx context.Context, container, name string, say func(string, ...any))
 		if err := j.wake(ctx); err != nil {
 			return err
 		}
+	}
+	if err := j.room(ctx); err != nil { // for the point of the moment before
+		return err
 	}
 	b := &back{Point: p.ID, Left: j.Machine.ID}
 	j.Back, j.Shut = b, true
