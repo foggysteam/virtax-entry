@@ -2,8 +2,11 @@ package mover
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -25,10 +28,12 @@ func Watch(ctx context.Context, stay bool, say func(string, ...any)) error {
 	defer func() { held.Close() }()
 	ctx, stop := context.WithCancel(ctx)
 	var mu sync.Mutex
-	watched, all := map[string]bool{}, sync.WaitGroup{}
+	watched, looking, all := map[string]bool{}, map[string]bool{}, sync.WaitGroup{}
 	said := map[string]time.Time{}
 	once := func(format string, args ...any) { // it looks every few seconds, and finds the same each time
 		text := fmt.Sprintf(format, args...)
+		mu.Lock()
+		defer mu.Unlock()
 		if time.Since(said[text]) > time.Hour {
 			said[text] = time.Now()
 			say("%s", text)
@@ -36,36 +41,74 @@ func Watch(ctx context.Context, stay bool, say func(string, ...any)) error {
 	}
 	defer all.Wait()
 	defer stop()
+	look := func(dir string) {
+		j, err := readJournal(dir)
+		if err != nil {
+			once("%s: %v", dir, err)
+			return
+		}
+		if err := Recover(ctx, dir, once); err != nil {
+			once("%s: %v", j.Container.Name, err)
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if !watched[dir] {
+			watched[dir] = true
+			all.Go(func() {
+				w := watcher{dir: dir, say: say}
+				w.run(ctx)
+				mu.Lock()
+				delete(watched, dir)
+				mu.Unlock()
+			})
+		}
+	}
+	// Each is looked after by itself, so that one for which virtax takes long keeps nobody else waiting.
+	begin := func(what string, do func()) (ended chan struct{}) {
+		mu.Lock()
+		defer mu.Unlock()
+		if looking[what] {
+			return nil
+		}
+		looking[what], ended = true, make(chan struct{})
+		all.Go(func() {
+			do()
+			mu.Lock()
+			delete(looking, what)
+			mu.Unlock()
+			close(ended)
+		})
+		return ended
+	}
+	poke := make(chan struct{}, 1)
+	all.Go(func() { starts(ctx, poke) })
 	for idle := 0; ctx.Err() == nil; {
 		reasons := 0
+		var looks []chan struct{}
 		for _, dir := range Journals() {
-			j, err := readJournal(dir)
-			if err != nil {
-				once("%s: %v", dir, err)
-				continue
-			}
-			if err := Recover(ctx, dir, once); err != nil {
-				once("%s: %v", j.Container.Name, err)
-				continue
-			}
-			if needsWatch(dir) {
-				reasons++
-			}
-			mu.Lock()
-			if !watched[dir] {
-				watched[dir] = true
-				all.Go(func() {
-					w := watcher{dir: dir, say: say}
-					w.run(ctx)
-					mu.Lock()
-					delete(watched, dir)
-					mu.Unlock()
-				})
-			}
-			mu.Unlock()
+			looks = append(looks, begin(dir, func() { look(dir) }))
 		}
-		if err := Tidy(ctx, once); err != nil {
-			once("%v", err)
+		looks = append(looks, begin("", func() {
+			if err := Tidy(ctx, once); err != nil {
+				once("%v", err)
+			}
+		}))
+		enough := time.After(10 * time.Second)
+		for _, ended := range looks {
+			if ended == nil { // it is still at it from before
+				reasons++
+				continue
+			}
+			select {
+			case <-ended:
+			case <-enough:
+				reasons++
+				enough = time.After(0)
+			}
+		}
+		if slices.ContainsFunc(Journals(), needsWatch) {
+			reasons++
 		}
 		if idle++; reasons > 0 {
 			idle = 0
@@ -83,10 +126,38 @@ func Watch(ctx context.Context, stay bool, say func(string, ...any)) error {
 		}
 		select {
 		case <-ctx.Done():
+		case <-poke:
 		case <-time.After(5 * time.Second):
 		}
 	}
 	return nil
+}
+
+// starts pokes the watcher whenever Docker has started a container or made a network. If that is a container on the old files of one
+// that moved, somebody may write to them until it is stopped.
+func starts(ctx context.Context, poke chan<- struct{}) {
+	const which = `{"type":["container","network"],"event":["start","unpause","create"]}`
+	for ctx.Err() == nil {
+		q, err := http.NewRequestWithContext(ctx, "GET", "http://docker/events?filters="+url.QueryEscape(which), nil)
+		if err != nil {
+			return
+		}
+		if r, err := docker.Do(q); err == nil {
+			for events := json.NewDecoder(r.Body); err == nil && r.StatusCode == http.StatusOK; {
+				select {
+				case poke <- struct{}{}: // the first time because something may have happened before this
+				default: // it knows already
+				}
+				var event struct{}
+				err = events.Decode(&event)
+			}
+			r.Body.Close()
+		}
+		select { // Docker does not run now
+		case <-ctx.Done():
+		case <-time.After(time.Second):
+		}
+	}
 }
 
 func needsWatch(dir string) bool {
@@ -95,7 +166,7 @@ func needsWatch(dir string) bool {
 }
 
 // watching makes sure that there is one Watch only.
-func watching(wait time.Duration) (*os.File, error) {
+func watching(wait time.Duration) (*holding, error) {
 	held, err := claim(filepath.Join(journals, "watch"), wait)
 	if err != nil {
 		return nil, errors.New("another transplant watch runs already")

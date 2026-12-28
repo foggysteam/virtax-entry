@@ -168,9 +168,14 @@ func Recover(ctx context.Context, dir string, say func(string, ...any)) error {
 	}
 	if err != nil && j.Step == "done" { // no move, but a sleep or a way back
 		if worked(dir) {
-			return nil
+			held, err = lock(dir, 2*time.Second)
 		}
-		held, err = lock(dir, 30*time.Second)
+		if err != nil && worked(dir) {
+			say("%s: another transplant works on it", j.Container.Name)
+			return nil
+		} else if err != nil {
+			held, err = lock(dir, 30*time.Second)
+		}
 	}
 	for end := time.Now().Add(5 * time.Minute); err != nil && worked(dir); { // somebody else ends it, or drives this one
 		if held, err = lock(dir, time.Second); err != nil && time.Now().After(end) {
@@ -227,7 +232,10 @@ func Recover(ctx context.Context, dir string, say func(string, ...any)) error {
 	}
 	c.endOriginal(ctx)
 	j.Step = "done"
-	return j.write()
+	if err := j.write(); err != nil {
+		return err
+	}
+	return j.tend(ctx, say) // the gate may be gone, if the firewall was loaded anew
 }
 
 // tend is for a move that is done: this host leads to the machine, and a sleep or a way back that was cut off ends.
@@ -236,26 +244,40 @@ func (j *journal) tend(ctx context.Context, say func(string, ...any)) error {
 	if j.Leaving == decided || j.Leaving == gone { // it needs no way through here any more
 		return j.goOnLeaving(ctx, say)
 	}
+	// First, because the rest may have to wait, for virtax or for a network, and nobody may write to the old files meanwhile.
+	there, err := c.keepOut(ctx, j.Machine.Name, say)
+	if err != nil {
+		say("%s: %v", c.Name, err)
+		there = true // or not. So nobody takes its place now
+	}
 	gate, err := c.holds(ctx)
 	if err != nil {
 		return err
 	}
-	if again, err := c.newBridges(ctx); err != nil {
+	again, renamed, err := c.newBridges(ctx)
+	if err != nil {
 		say("%s: nobody reaches it: %v", c.Name, err)
-	} else if again {
-		if err := j.write(); err != nil {
-			return err
-		}
-		gate = ""
 	}
-	if !gate.left() {
+	if again || !gate.left() {
 		say("%s: it has moved, but this host's way to it was wiped. It is made again", c.Name)
-		if err := c.rebuild(ctx, j.Machine); err != nil {
-			return err
+		who := moved
+		if j.Back != nil {
+			who = quiet
+		}
+		if err := c.rebuild(ctx, j.Machine, who); err != nil {
+			return fmt.Errorf("this host cannot lead to it, and tries again if transplant watch runs: %w", err)
+		}
+		gate = who
+	}
+	if renamed { // only now, because the disk may be full, and the names can be found again
+		if err := j.write(); err != nil {
+			say("%s: %v", c.Name, err)
 		}
 	}
-	if err := c.guardPlace(ctx, j.Machine.Name, say); err != nil {
-		say("%s: %v", c.Name, err)
+	if !there {
+		if err := c.guardPlace(ctx, say); err != nil {
+			say("%s: %v", c.Name, err)
+		}
 	}
 	switch {
 	case j.Leaving == looking:
@@ -311,19 +333,9 @@ func (j *journal) afterRestart(ctx context.Context, who owner, say func(string, 
 	}
 	if who.left() {
 		say("%s: this host has restarted since it moved. The copy in machine %s (%s) goes on, and this host leads to it again", c.Name, j.Machine.Name, j.Machine.Address)
-		again, err := c.newBridges(ctx)
-		if err == nil && again {
-			err = j.write()
-		}
-		if err == nil {
-			err = c.rebuild(ctx, j.Machine)
-		}
-		if err != nil {
-			return fmt.Errorf("this host cannot lead to it, and tries again if transplant watch runs: %w", err)
-		}
 		j.Step, j.Boot = "done", bootID()
-		if err := j.write(); err != nil {
-			return err
+		if err := j.write(); err != nil { // the disk may be full, and that is no reason to leave its clients alone
+			say("%s: %v", c.Name, err)
 		}
 		return j.tend(ctx, say)
 	}
@@ -498,8 +510,11 @@ func Free(ctx context.Context, name string, say func(string, ...any)) error {
 			return err
 		}
 	}
-	delete(triedBefore, c.ID)
-	return c.guardPlace(ctx, j.Machine.Name, say)
+	triedBefore.Delete(c.ID)
+	if there, err := c.keepOut(ctx, j.Machine.Name, say); err != nil || there {
+		return err
+	}
+	return c.guardPlace(ctx, say)
 }
 
 // Forget removes what is left on this host of a finished move: the old copy, its gate and its journal. After it, this host

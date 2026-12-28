@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -308,41 +309,53 @@ func service(labels map[string]string) string {
 	return labels[compose+"project"] + "/" + labels[compose+"service"] + "/" + labels[compose+"container-number"]
 }
 
-// guardPlace is for a container that has moved: Docker keeps its place, and nobody else runs in it.
-func (c *container) guardPlace(ctx context.Context, machine string, say func(string, ...any)) error {
+// keepOut stops what may not run in Docker any more: the old copy, if somebody let it run again, and another container in its place.
+// there says that the original keeps its place in Docker itself.
+func (c *container) keepOut(ctx context.Context, machine string, say func(string, ...any)) (there bool, err error) {
 	i, err := inspect(ctx, c.ID)
 	if err != nil && !errors.Is(err, errNotThere) {
-		return err
+		return false, err
 	}
 	if i.State.Running {
 		if i.State.Pid == c.PID && i.State.Paused {
-			return nil
+			return true, nil
 		} else if i.State.Pid == c.PID {
 			err = pause(ctx, c.ID)
 		} else { // somebody started it again. Its files are from before the move
 			err = engine(ctx, "POST", "/containers/"+c.ID+"/stop?t=2", nil, nil)
 		}
 		if err != nil {
-			return fmt.Errorf("the old copy runs again in Docker: %w", err)
+			return false, fmt.Errorf("the old copy runs again in Docker: %w", err)
 		}
 		say("%s: somebody let the old copy in Docker run again. It is stopped, because %s has moved to machine %s", c.Name, c.Name, machine)
-		return nil
+		return true, nil
 	}
 	if id, name := c.second(ctx); id != "" { // whoever writes to it writes to the files from before the move
 		if err := engine(ctx, "POST", "/containers/"+id+"/stop?t=2", nil, nil); err != nil {
-			return fmt.Errorf("another container runs in its place in Docker: %s: %w", name, err)
+			return false, fmt.Errorf("another container runs in its place in Docker: %s: %w", name, err)
 		}
 		say("%s: somebody made another container in its place, %s, with the files from before the move. It is stopped, because %s has moved to machine %s", c.Name, name, c.Name, machine)
-		delete(triedBefore, c.ID)
+		triedBefore.Delete(c.ID)
 	}
-	if wait := triedBefore[c.ID]; time.Now().Before(wait) {
+	return false, nil
+}
+
+// guardPlace lets a stand-in take the original's place in Docker. That takes others off the network for a moment, so it is not tried
+// all the time. If there is no network, it takes nobody off.
+func (c *container) guardPlace(ctx context.Context, say func(string, ...any)) error {
+	if wait, tried := triedBefore.Load(c.ID); tried && time.Now().Before(wait.(time.Time)) {
 		return nil
 	}
-	// It takes others off the network for a moment, so it is not tried all the time. If there is no network, it takes nobody off.
-	if err = c.standIn(ctx, say); err != nil && !errors.Is(err, errNotThere) {
-		triedBefore[c.ID] = time.Now().Add(5 * time.Minute)
+	placing.Lock()
+	defer placing.Unlock()
+	err := c.standIn(ctx, say)
+	if err != nil && !errors.Is(err, errNotThere) {
+		triedBefore.Store(c.ID, time.Now().Add(5*time.Minute))
 	}
 	return err
 }
 
-var triedBefore = map[string]time.Time{}
+var (
+	triedBefore sync.Map   // by container, when to try again
+	placing     sync.Mutex // on Docker's own bridge two stand-ins at once would take each other's address
+)

@@ -57,7 +57,8 @@ add chain netdev %[1]s %[2]s_out_%[3]d { type filter hook egress device "%[4]s" 
 `, c.table(), which, i, device)
 }
 
-// holds says who can be heard now. Nothing means that no move is under way, or that the gate was wiped: the journal knows which.
+// holds says who can be heard now. Nothing means that no move is under way, or that the gate was wiped or is not whole: the journal
+// knows which.
 func (c *container) holds(ctx context.Context) (owner, error) {
 	out, err := run.Out(ctx, "nft", "list", "tables", "netdev")
 	if err != nil {
@@ -75,10 +76,7 @@ func (c *container) holds(ctx context.Context) (owner, error) {
 			return o, nil
 		}
 	}
-	if strings.Contains(out, "chain "+unfinished+" {") {
-		return "", nil
-	}
-	return "", fmt.Errorf("the table %s names no owner:\n%s", c.table(), out)
+	return "", nil
 }
 
 // buildGate makes the tunnels as further ports of the container's own bridges. Docker's rules lead there already, whatever
@@ -384,7 +382,7 @@ func (c *container) hush(ctx context.Context) error {
 	script, links := fmt.Sprintf("delete chain netdev %[1]s moved\nadd chain netdev %[1]s quiet\n", c.table()), strings.Builder{}
 	for i, l := range c.Links {
 		// From here on nobody learns the container's hardware address anew, and then this host forgets it.
-		script += fmt.Sprintf("add chain netdev %[1]s new_quiet_%[2]d { type filter hook ingress device %[3]q priority -1; }\nadd rule netdev %[1]s new_quiet_%[2]d meta protocol arp drop\n", c.table(), i, l.Tunnel)
+		script += c.unlearned(l.Tunnel, i)
 		links.WriteString(l.forget())
 	}
 	script += c.knocks()
@@ -403,6 +401,11 @@ func (c *container) hush(ctx context.Context) error {
 		script += c.drop("new", l.Tunnel, i)
 	}
 	return nft(ctx, script)
+}
+
+// unlearned keeps this host from learning the copy's hardware address.
+func (c *container) unlearned(device string, i int) string {
+	return fmt.Sprintf("add chain netdev %[1]s new_quiet_%[2]d { type filter hook ingress device %[3]q priority -1; }\nadd rule netdev %[1]s new_quiet_%[2]d meta protocol arp drop\n", c.table(), i, device)
 }
 
 // knocks shows packets for the container to whoever listens in its group, and counts those that may say something. A bare
@@ -463,18 +466,35 @@ func (c *container) heard(ctx context.Context) bool {
 	return false
 }
 
-// takeBack ends the copy's ownership, but does not give it to the original yet: undo does.
+// takeBack ends the ownership of a copy that never spoke, but does not give it to the original yet: undo does. The copy is shut out in
+// the same moment, because its machine may start it at any time. If it was quicker than that, it keeps the connection.
 func (c *container) takeBack(ctx context.Context) error {
-	return nft(ctx, fmt.Sprintf("delete chain netdev %[1]s moved\nadd chain netdev %[1]s nobody\n", c.table()))
+	shut, open := "", ""
+	for i, l := range c.Links {
+		shut += c.drop("new", l.Tunnel, i)
+		open += fmt.Sprintf("delete chain netdev %[1]s new_in_%[2]d\ndelete chain netdev %[1]s new_out_%[2]d\n", c.table(), i)
+	}
+	const change = "delete chain netdev %[1]s %[2]s\nadd chain netdev %[1]s %[3]s\n"
+	if err := nft(ctx, fmt.Sprintf(change, c.table(), moved, nobody)+shut); err != nil {
+		return err
+	}
+	if !c.heard(ctx) {
+		return nil
+	}
+	return errors.Join(errors.New("the copy has spoken after all, and goes on. Run: transplant recover"), nft(ctx, fmt.Sprintf(change, c.table(), nobody, moved)+open))
 }
 
 // newBridges finds the bridges of networks that were removed and made again under their old names, as docker compose down and
 // up do. The container keeps its address, so that has to belong to the network still. A new bridge may have the old one's name, but
-// the tunnel is not in it.
-func (c *container) newBridges(ctx context.Context) (again bool, err error) {
+// the tunnel is not in it. again says that a tunnel is missing, and renamed that the journal does not know a bridge's name yet.
+func (c *container) newBridges(ctx context.Context) (again, renamed bool, err error) {
 	for i := range c.Links {
 		l := &c.Links[i]
-		if _, err := os.Stat("/sys/class/net/" + l.Bridge + "/brif/" + l.Tunnel); err == nil {
+		there := func() bool {
+			_, err := os.Stat("/sys/class/net/" + l.Bridge + "/brif/" + l.Tunnel)
+			return err == nil
+		}
+		if there() {
 			continue
 		}
 		var network struct {
@@ -487,27 +507,30 @@ func (c *container) newBridges(ctx context.Context) (again bool, err error) {
 				again = true
 				continue
 			}
-			return false, fmt.Errorf("its network %s: %w", l.Network, err)
+			return false, false, fmt.Errorf("its network %s: %w", l.Network, err)
 		}
 		at, _ := netip.ParseAddr(l.ip())
 		if !slices.ContainsFunc(network.IPAM.Config, func(p struct{ Subnet string }) bool {
 			subnet, err := netip.ParsePrefix(p.Subnet)
 			return err == nil && subnet.Contains(at)
 		}) {
-			return false, fmt.Errorf("its network %s was made again with other addresses, and its own is %s", l.Network, at)
+			return false, false, fmt.Errorf("its network %s was made again with other addresses, and its own is %s", l.Network, at)
 		}
+		was := l.Bridge
 		if l.Bridge = network.Options["com.docker.network.bridge.name"]; l.Bridge == "" {
 			l.Bridge = "br-" + network.ID[:12]
 		}
-		again = true
+		renamed = renamed || l.Bridge != was
+		again = again || !there()
 	}
-	return again, nil
+	return again, renamed, nil
 }
 
 // rebuild makes the gate and the tunnels of a finished move again, after something on this host wiped them. That can fail, or be cut
 // off, for example while there is no network that the container could be on. So who has the connection is written last, and until then
-// the gate says that it is unfinished, and never that the original has it.
-func (c *container) rebuild(ctx context.Context, x machine) error {
+// the gate says that it is unfinished, and never that the original has it. On its way back to a point the copy may not be heard yet, so
+// then who is quiet, and speakAgain opens the gate.
+func (c *container) rebuild(ctx context.Context, x machine, who owner) error {
 	for _, l := range c.Links {
 		run.Out(ctx, "ip", "link", "del", l.Tunnel)
 	}
@@ -517,22 +540,33 @@ func (c *container) rebuild(ctx context.Context, x machine) error {
 	if err := c.buildGate(ctx, x, unfinished); err != nil {
 		return err
 	}
-	script := fmt.Sprintf("add table netdev %s\n", c.table())
+	script, links := fmt.Sprintf("add table netdev %s\n", c.table()), strings.Builder{}
 	for i, l := range c.Links {
 		if _, err := net.InterfaceByName(l.Veth); err == nil {
 			script += c.drop("old", l.Veth, i)
 		}
-		script += fmt.Sprintf("delete chain netdev %[1]s new_in_%[2]d\ndelete chain netdev %[1]s new_out_%[2]d\n", c.table(), i)
+		if who == quiet {
+			script += c.unlearned(l.Tunnel, i)
+			links.WriteString(l.forget())
+		} else {
+			script += fmt.Sprintf("delete chain netdev %[1]s new_in_%[2]d\ndelete chain netdev %[1]s new_out_%[2]d\n", c.table(), i)
+		}
 	}
 	if err := nft(ctx, script); err != nil {
 		return err
 	}
 	c.endOriginal(ctx)
-	if err := c.lead(ctx); err != nil {
+	if who != quiet {
+		if err := c.lead(ctx); err != nil {
+			return err
+		}
+	} else if _, err := run.In(ctx, links.String(), "ip", "-batch", "-"); err != nil {
+		return err
+	} else if err := c.patience(true); err != nil {
 		return err
 	}
 	c.remember(ctx)
-	return nft(ctx, fmt.Sprintf("delete chain netdev %[1]s %[2]s\nadd chain netdev %[1]s moved\n", c.table(), unfinished))
+	return nft(ctx, fmt.Sprintf("delete chain netdev %[1]s %[2]s\nadd chain netdev %[1]s %[3]s\n", c.table(), unfinished, who))
 }
 
 // noTables removes both tables. Adding before deleting makes it the same command whether they exist or not.

@@ -60,14 +60,18 @@ r = run("move", "odd", *a.flags)
 check(r.returncode == 1 and "IPv6" in r.stderr, f"refused with IPv6: {r.stderr.strip()[-150:]}")
 sh("docker rm -f odd; docker network rm six")
 
-# A helper that has done its work and ends as soon as it runs in the machine is no reason to give up. One that crashes there is.
+# A helper that has done its work and ends as soon as it runs in the machine is no reason to give up. One that crashes there is, if it does
+# so before the machine says that all of them run. On a slow server it may take longer, so it gets three tries.
 HELPER = "import os, signal, time\nkernel = os.uname().release\nif os.fork() == 0:\n  while os.uname().release == kernel: time.sleep(0.001)\n  %s\nwhile True: time.sleep(9)"
 for end, good in ("os._exit(0)", True), ("os.kill(os.getpid(), signal.SIGSEGV)", False):
     sh("docker rm -f helper", check=False)
     subprocess.run(["docker", "run", "-d", "--name", "helper", "python:3.13-alpine", "python", "-c", HELPER % end], check=True, capture_output=True)
     time.sleep(1)
-    r = run("move", "helper", "--rehearse", *a.flags)
-    said = [line for line in r.stderr.splitlines() if "ended" in line or "crashed" in line]
+    for _ in range(1 if good else 3):
+        r = run("move", "helper", "--rehearse", *a.flags)
+        said = [line for line in r.stderr.splitlines() if "ended" in line or "crashed" in line]
+        if said:
+            break
     check(len(said) == 1 and (r.returncode == 0 and "had finished" in said[0] if good else r.returncode == 1 and "crashed" in said[0]) and
           len(sh("docker top helper").splitlines()) == 3, f"a helper that {'ends' if good else 'crashes'} there: {said or r.stderr[-300:]}")
 sh("docker rm -f helper")

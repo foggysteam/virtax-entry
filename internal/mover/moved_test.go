@@ -1,0 +1,414 @@
+package mover
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"transplant/internal/run"
+	"transplant/internal/wire"
+)
+
+// fakeDocker takes the place of the Docker engine. It has one network and the old copy, which may run again.
+type fakeDocker struct {
+	sync.Mutex
+	runs   bool
+	events chan struct{}
+}
+
+func (d *fakeDocker) start() {
+	d.Lock()
+	d.runs = true
+	d.Unlock()
+	d.events <- struct{}{}
+}
+
+func (d *fakeDocker) running() bool { d.Lock(); defer d.Unlock(); return d.runs }
+
+func newDocker(t *testing.T, runs bool) *fakeDocker {
+	d := &fakeDocker{runs: runs, events: make(chan struct{})}
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/events" {
+			for w.(http.Flusher).Flush(); ; w.(http.Flusher).Flush() {
+				select {
+				case <-d.events:
+					w.Write([]byte("{\"Type\":\"container\",\"Action\":\"start\"}\n"))
+				case <-r.Context().Done():
+					return
+				}
+			}
+		}
+		d.Lock()
+		defer d.Unlock()
+		switch path := r.URL.Path; {
+		case strings.HasPrefix(path, "/networks/"):
+			w.Write([]byte(`{"Id":"0123456789abcdef","Options":{"com.docker.network.bridge.name":"br-tried"},"IPAM":{"Config":[{"Subnet":"198.19.0.0/24"}]}}`))
+		case strings.HasSuffix(path, "/stop"):
+			d.runs = false
+			w.WriteHeader(204)
+		case strings.HasPrefix(path, "/containers/eee"):
+			json.NewEncoder(w).Encode(map[string]any{"Id": strings.Repeat("e", 64), "Name": "/tried", "State": map[string]any{"Running": d.runs, "Pid": 4242}})
+		case path == "/containers/json":
+			w.Write([]byte("[]"))
+		default:
+			w.WriteHeader(500)
+		}
+	}))
+	t.Cleanup(s.Close)
+	was := docker
+	docker = &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", s.Listener.Addr().String())
+	}}}
+	t.Cleanup(func() { docker = was })
+	return d
+}
+
+func fromPoint(id string) thing {
+	return thing{ID: id, Name: id, Disks: []struct{ Name, Disk string }{{"boot", "dsk_" + id}}}
+}
+
+// hasMoved is a container that has moved, on a host that has restarted since. The network is there, and device leads to the machine.
+func hasMoved(t *testing.T, device string) (*journal, fakeVirtax, *fakeAgent) {
+	if _, err := exec.LookPath("nft"); err != nil || os.Getuid() != 0 {
+		t.Skip("needs nft and root")
+	}
+	ctx := context.Background()
+	const mark = "themark"
+	a := newAgent(t)
+	a.says["status"] = wire.Status{Move: mark, Running: true, Released: true}
+	j := &journal{Boot: "the one before", Step: "done", Machine: machine{ID: "mch_1", Name: "tried-1", Address: "198.18.0.2", Tunnel: "198.18.0.2:4789", Agent: a.at, Token: a.token, Mark: mark}}
+	c := &j.Container
+	c.ID, c.Name, c.PID = strings.Repeat("e", 64), "tried", 77
+	c.Links = []link{{Net: wire.Net{VNI: 0xeeeeee, Address: "198.19.0.2/24", MAC: "02:00:00:00:00:09"}, Veth: "vethtried", Bridge: "br-tried", BridgeMTU: 1500, Tunnel: "tptried", Network: "tried_default"}}
+	clear := func() {
+		for _, l := range []string{device, "tptried", "br-tried"} {
+			run.Out(ctx, "ip", "link", "del", l)
+		}
+		nft(ctx, c.noTables())
+		run.Out(ctx, "nft", "delete", "table", "bridge", c.table())
+	}
+	clear()
+	t.Cleanup(clear)
+	setup := "link add " + device + " type dummy\naddr add 198.18.0.1/24 dev " + device + "\nlink set " + device + " up\nlink add br-tried type bridge\naddr add 198.19.0.1/24 dev br-tried\nlink set br-tried up\n"
+	if _, err := run.In(ctx, setup, "ip", "-batch", "-"); err != nil {
+		t.Fatal(err)
+	}
+	keepsJournalsIn(t)
+	v := newVirtax(t, map[string][]thing{"machine": {{ID: "mch_1", Phase: "running", Labels: map[string]string{"transplant": mark}}}})
+	if err := errors.Join(os.MkdirAll(c.dir(), 0o700), j.write()); err != nil {
+		t.Fatal(err)
+	}
+	return j, v, a
+}
+
+// mayWait skips a test of a quiet gate where the kernel's settings cannot be changed, as in an ordinary container.
+func mayWait(t *testing.T) {
+	f, err := os.OpenFile("/proc/sys/net/ipv4/neigh/br-tried/mcast_solicit", os.O_WRONLY, 0)
+	if err != nil {
+		t.Skip(err)
+	}
+	f.Close()
+}
+
+// fillDisk lets no journal be written any more, until the function that it returns is called.
+func fillDisk(t *testing.T, c *container) func() {
+	full := filepath.Join(c.dir(), "journal.json.new")
+	if err := os.Mkdir(full, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return func() { os.Remove(full) }
+}
+
+func (c *container) gate(t *testing.T) owner {
+	who, err := c.holds(t.Context())
+	if err != nil {
+		t.Error(err)
+	}
+	return who
+}
+
+// This host has restarted, virtax is not there yet, and somebody starts the old copy. Nobody may write to its old files.
+func TestOldCopyWhileVirtaxIsAway(t *testing.T) {
+	j, _, _ := hasMoved(t, "other-try") // no device of virtax's
+	d := newDocker(t, true)
+	if err := Recover(t.Context(), j.Container.dir(), t.Logf); err == nil {
+		t.Error("this test shows nothing: there is a way to the machine")
+	}
+	if d.running() {
+		t.Error("the old copy runs on")
+	}
+}
+
+// Its journal cannot be written, but its clients can still be led to it, and the way there is made once only.
+func TestFullDiskAfterARestart(t *testing.T) {
+	j, _, _ := hasMoved(t, "virtax-try")
+	newDocker(t, false)
+	c := &j.Container
+	c.Links[0].Bridge = "br-before" // the network has another bridge now
+	if err := j.write(); err != nil {
+		t.Fatal(err)
+	}
+	fillDisk(t, c)
+	index := func() string {
+		raw, _ := os.ReadFile("/sys/class/net/tptried/ifindex")
+		return string(raw)
+	}
+	var first string
+	for range 2 {
+		if err := Recover(t.Context(), c.dir(), t.Logf); err != nil {
+			t.Error(err)
+		}
+		if who, there := c.gate(t), index(); who != moved || there == "" {
+			t.Errorf("the gate says %q, and the tunnel is %q", who, there)
+		} else if first == "" {
+			first = there
+		} else if there != first {
+			t.Error("the way is made anew each time")
+		}
+	}
+}
+
+// This host restarts in the middle of a way back. Until the machine from the point is settled, nobody may hear it.
+func TestRestartOnTheWayBack(t *testing.T) {
+	j, v, a := hasMoved(t, "virtax-try")
+	mayWait(t)
+	newDocker(t, false)
+	c := &j.Container
+	v.keep(map[string][]thing{"point": {fromPoint("pnt_there"), fromPoint("pnt_safe")}}) // the one that it goes on without is gone already
+	j.Back = &back{Point: "pnt_there", Left: "mch_1", Safe: "pnt_safe"}
+	if err := j.write(); err != nil {
+		t.Fatal(err)
+	}
+	a.says["settle"] = errors.New("not yet")
+	done := make(chan error, 1)
+	go func() { done <- Recover(t.Context(), c.dir(), t.Logf) }()
+	for !strings.Contains(a.heard(), "settle") {
+		select {
+		case err := <-done:
+			t.Fatal("it did not come that far:", err)
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	if who := c.gate(t); who != quiet {
+		t.Errorf("the gate says %q before the machine is settled", who)
+	}
+	a.Lock()
+	a.says["settle"] = nil
+	a.Unlock()
+	if err := <-done; err != nil {
+		t.Error(err)
+	}
+	now, err := readJournal(c.dir())
+	if who := c.gate(t); err != nil || who != moved || now.Back != nil || len(v.ids("machine")) != 1 {
+		t.Errorf("the gate says %q, machines %v, journal %+v, %v", who, v.ids("machine"), now, err)
+	}
+}
+
+// The disk of this host is full when a way back is settled. As long as that is not written down, nobody may be let in.
+func TestSettledAndNotWritten(t *testing.T) {
+	j, v, _ := hasMoved(t, "virtax-try")
+	mayWait(t)
+	newDocker(t, false)
+	ctx, c := t.Context(), &j.Container
+	if err := Recover(ctx, c.dir(), t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	j, _ = readJournal(c.dir())
+	c = &j.Container
+	v.keep(map[string][]thing{"point": {fromPoint("pnt_there"), fromPoint("pnt_safe")}})
+	j.Back = &back{Point: "pnt_there", Left: "mch_1", Safe: "pnt_safe"}
+	if err := errors.Join(j.write(), c.hush(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	empty := fillDisk(t, c)
+	for range 3 { // as Back does
+		if _, err := j.goBack(ctx, t.Logf); err == nil {
+			t.Error("this test shows nothing: the journal is written")
+		}
+		if who := c.gate(t); who != quiet {
+			t.Errorf("the gate says %q, and the journal knows nothing of it", who)
+		}
+	}
+	empty()
+	if _, err := j.goBack(ctx, t.Logf); err != nil || c.gate(t) != moved {
+		t.Error(c.gate(t), err)
+	}
+	// The same when all that is left is to write that it is over.
+	j.Back = &back{Point: "pnt_there", Left: "mch_1", Safe: "pnt_safe", Settled: true}
+	empty = fillDisk(t, c)
+	for range 2 {
+		if _, err := j.goBack(ctx, t.Logf); err == nil || j.Back == nil {
+			t.Error("a way back is over, and the journal does not say so:", err)
+		}
+	}
+	empty()
+	if _, err := j.goBack(ctx, t.Logf); err != nil || j.Back != nil {
+		t.Error(err, j.Back)
+	}
+}
+
+// The firewall is loaded anew between the commit and the end of a move.
+func TestWipedAtTheEnd(t *testing.T) {
+	j, _, _ := hasMoved(t, "virtax-try")
+	newDocker(t, false)
+	ctx, c := t.Context(), &j.Container
+	if err := Recover(ctx, c.dir(), t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	j, _ = readJournal(c.dir())
+	j.Step = "commit"
+	if err := errors.Join(j.write(), nft(ctx, c.noTables())); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := Recover(ctx, c.dir(), t.Logf); err != nil {
+			t.Error(err)
+		}
+		if who := c.gate(t); who != moved {
+			t.Errorf("the gate says %q", who)
+		}
+	}
+	if _, held, err := find(ctx, "tried"); err != nil {
+		t.Error(err)
+	} else {
+		held.Close()
+	}
+}
+
+// The machine ended right after the commit, and nothing was heard. While the original gets the connection back, the copy starts.
+func TestSpokeAfterAll(t *testing.T) {
+	j, _, _ := hasMoved(t, "virtax-try")
+	newDocker(t, false)
+	ctx, c := t.Context(), &j.Container
+	if err := Recover(ctx, c.dir(), t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	count := func(packets string) {
+		if err := nft(ctx, "add table netdev "+c.table()+"\nadd chain netdev "+c.table()+" heard_0 { type filter hook ingress device \"tptried\" priority 0; }\nflush chain netdev "+c.table()+" heard_0\nadd rule netdev "+c.table()+" heard_0 counter packets "+packets+" bytes 0\n"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	count("1")
+	if err := c.takeBack(ctx); err == nil || c.gate(t) != moved {
+		t.Errorf("it was heard, and the gate says %q: %v", c.gate(t), err)
+	}
+	count("0")
+	if err := c.takeBack(ctx); err != nil || c.gate(t) != nobody {
+		t.Errorf("it was not heard, and the gate says %q: %v", c.gate(t), err)
+	}
+	if out, err := run.Out(ctx, "nft", "list", "chain", "netdev", c.table(), "new_in_0"); err != nil || !strings.Contains(out, "policy drop") {
+		t.Error("the copy could still speak:", out, err)
+	}
+}
+
+// Tidy looks at a list of notes, and by the time it comes to the last of them, that one's maker is done.
+func TestTidyAndAFinishedFork(t *testing.T) {
+	keepsJournalsIn(t)
+	v := newVirtax(t, map[string][]thing{
+		"machine": {{ID: "mch_a", Labels: map[string]string{"transplant-fork": "a"}}, {ID: "mch_b", Labels: map[string]string{"transplant-fork": "b"}}},
+		"point":   {{ID: "pnt_a", Labels: map[string]string{"transplant-fork": "a"}}},
+		"port":    {{ID: "prt_c", Labels: map[string]string{"transplant": "c"}}},
+		"disk":    {{ID: "dsk_c", Labels: map[string]string{"transplant": "c"}}},
+	})
+	if err := errors.Join(note("transplant-fork=a", "999999999 1"), making("transplant-fork=b"), note(onlyPorts+"transplant=c", "")); err != nil {
+		t.Fatal(err)
+	}
+	// While what is left of a is removed, b is completed.
+	real, _ := os.Readlink(filepath.Join(v.dir, "vx"))
+	os.Mkdir(filepath.Join(v.dir, "real"), 0o700)
+	if err := errors.Join(os.Remove(filepath.Join(v.dir, "vx")), os.Symlink(real, filepath.Join(v.dir, "real", "vx")),
+		os.WriteFile(filepath.Join(v.dir, "vx"), []byte("#!/bin/sh\nrm -f '"+filepath.Join(journals, "left", "transplant-fork=b")+"'\nexec "+filepath.Join(v.dir, "real", "vx")+" \"$@\"\n"), 0o755)); err != nil {
+		t.Fatal(err)
+	}
+	if err := Tidy(t.Context(), t.Logf); err != nil {
+		t.Error(err)
+	}
+	if now := v.there(); len(now["machine"]) != 1 || now["machine"][0].ID != "mch_b" || len(now["point"]) != 0 || len(now["port"]) != 0 || len(now["disk"]) != 1 {
+		t.Errorf("there is: %+v", now)
+	}
+	if left, _ := filepath.Glob(filepath.Join(journals, "left", "*")); len(left) != 0 {
+		t.Error("notes are left:", left)
+	}
+}
+
+// What this process has started for one container does not keep the lock of another.
+func TestLockEndsWithItsOwner(t *testing.T) {
+	dir := t.TempDir()
+	held, err := lock(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inherits := exec.Command("sleep", "9")
+	if err := inherits.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { inherits.Process.Kill(); inherits.Wait() }()
+	if _, err := lock(dir, 0); err == nil {
+		t.Error("two have the lock")
+	}
+	held.Close()
+	if held, err = lock(dir, 0); err != nil {
+		t.Fatal(err)
+	}
+	held.Close()
+	held.Close() // as a defer does after an earlier one
+	(*holding)(nil).Close()
+}
+
+// A machine that moved gets an address that virtax gives to nobody by itself.
+func TestFarAddress(t *testing.T) {
+	block, seen := netip.MustParsePrefix("10.127.224.0/20"), []string{}
+	for range 1000 {
+		at := farIn(block.String())
+		ip, err := netip.ParseAddr(at)
+		if err != nil || !block.Contains(ip) || ip.Less(netip.MustParseAddr("10.127.232.0")) || at == "10.127.239.255" {
+			t.Fatal(at, err)
+		}
+		seen = append(seen, at)
+	}
+	if slices.Sort(seen); len(slices.Compact(seen)) < 500 {
+		t.Error("always the same ones")
+	}
+	for _, block := range []string{"", "10.0.0.0/30", "fd00::/64", "none"} {
+		if at := farIn(block); at != "" {
+			t.Errorf("%q: %s", block, at)
+		}
+	}
+}
+
+// The watcher hears of it when Docker starts the old copy, and need not find out at its next look.
+func TestHearsOfTheOldCopy(t *testing.T) {
+	j, _, _ := hasMoved(t, "virtax-try")
+	d := newDocker(t, false)
+	j.Rest = time.Hour // a reason to stay
+	if err := j.write(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(t.Context())
+	ended := make(chan error)
+	go func() { ended <- Watch(ctx, true, t.Logf) }()
+	time.Sleep(time.Second) // its first look is over
+	d.start()
+	for began := time.Now(); d.running(); time.Sleep(10 * time.Millisecond) {
+		if time.Since(began) > 2*time.Second {
+			t.Error("the old copy runs on")
+			break
+		}
+	}
+	stop()
+	if err := <-ended; err != nil {
+		t.Error(err)
+	}
+}

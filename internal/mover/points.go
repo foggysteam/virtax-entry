@@ -1,6 +1,7 @@
 package mover
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -118,7 +119,7 @@ func list(ctx context.Context, kind, label string) ([]thing, error) {
 func of(id string) string { return "transplant-of=" + id[:12] }
 
 // find looks for a container that has moved, and keeps everybody else from working on it.
-func find(ctx context.Context, name string) (*journal, *os.File, error) {
+func find(ctx context.Context, name string) (*journal, *holding, error) {
 	for _, dir := range Journals() {
 		j, err := readJournal(dir)
 		if err != nil {
@@ -172,7 +173,7 @@ func pointsOf(ctx context.Context, id string) ([]Point, error) {
 
 // capture keeps the container as it is at this moment. It runs on meanwhile.
 // It is of the moment of the call, and may be used once it is written.
-func (j *journal) capture(ctx context.Context, name string) (*Point, error) {
+func (j *journal) capture(ctx context.Context, name string, labels ...string) (*Point, error) {
 	all, err := pointsOf(ctx, j.Container.ID)
 	if err != nil {
 		return nil, err
@@ -192,7 +193,11 @@ func (j *journal) capture(ctx context.Context, name string) (*Point, error) {
 	var p thing
 	limited, cancel := context.WithTimeoutCause(ctx, 2*time.Minute, errors.New("virtax did not take a point within two minutes"))
 	defer cancel()
-	if err := vx(limited, &p, "machine", "capture", j.Machine.ID, "--name", name, "--label", of(j.Container.ID)); err != nil {
+	words := []string{"machine", "capture", j.Machine.ID, "--name", name, "--label", of(j.Container.ID)}
+	for _, l := range labels {
+		words = append(words, "--label", l)
+	}
+	if err := vx(limited, &p, words...); err != nil {
 		if limited.Err() != nil { // virtax may have taken it all the same
 			err = context.Cause(limited)
 			all, _ := pointsOf(context.WithoutCancel(ctx), j.Container.ID)
@@ -311,8 +316,10 @@ func carryOn(ctx context.Context, p *thing, name, address string, egress []strin
 		return nil, err
 	}
 	unneeded := func(err error) error { return errors.Join(err, vx(ctx, nil, "disk", "remove", disk.ID)) }
-	if err := vx(ctx, nil, "disk", "wait", disk.ID); err != nil {
-		return nil, unneeded(err)
+	limited, cancel := context.WithTimeoutCause(ctx, 2*time.Minute, errSlow)
+	defer cancel()
+	if err := vx(limited, nil, "disk", "wait", disk.ID); err != nil {
+		return nil, unneeded(cmp.Or(context.Cause(limited), err))
 	}
 	at := "eth0=" + p.network()
 	if address != "" {
@@ -321,6 +328,9 @@ func carryOn(ctx context.Context, p *thing, name, address string, egress []strin
 	x := &machine{Name: name}
 	id, err := create(ctx, slices.Concat([]string{disk.ID, "--point", p.ID, "--net", at}, egress, labelled)...)
 	if err != nil {
+		if by := whoHas(ctx, address); by != "" {
+			err = fmt.Errorf("another machine, %s, has got its address %s meanwhile, and this one cannot go on with another. Remove that one: %w", by, address, err)
+		}
 		return nil, unneeded(err)
 	}
 	x.ID = id
@@ -359,7 +369,7 @@ func (p pool) takes(more uint64) error {
 // new, but the writes of a disk that is there already may not. They would wait then, without an end and without an error, and
 // with them this container and its neighbours. A virtax that cannot say how full it is does not stop anybody. Until the file
 // is closed, nobody else on this host begins with that, because two could each find room for one.
-func (j *journal) room(ctx context.Context, wait time.Duration) (*os.File, error) {
+func (j *journal) room(ctx context.Context, wait time.Duration) (*holding, error) {
 	alone, err := claim(filepath.Join(journals, "pool"), wait)
 	if errors.Is(err, unix.EWOULDBLOCK) {
 		return nil, errWriting
@@ -416,10 +426,25 @@ func create(ctx context.Context, args ...string) (string, error) {
 	}
 }
 
+// whoHas finds the machine that has an address.
+func whoHas(ctx context.Context, address string) string {
+	var all struct{ Machines []json.RawMessage }
+	if address == "" || vx(ctx, &all, "machine", "list") != nil {
+		return ""
+	}
+	for _, raw := range all.Machines {
+		var m thing
+		if json.Unmarshal(raw, &m) == nil && addressIn(raw) == address {
+			return m.Name + " (" + m.ID + ")"
+		}
+	}
+	return ""
+}
+
 // remove ends everything that has a label, or only things of some kinds.
 func remove(ctx context.Context, label string, kinds ...string) error {
 	if len(kinds) == 0 {
-		kinds = []string{"port", "machine", "disk"}
+		kinds = []string{"port", "machine", "disk", "point"}
 	}
 	var errs []error
 	for _, kind := range kinds {
@@ -434,8 +459,8 @@ func remove(ctx context.Context, label string, kinds ...string) error {
 					return errors.Join(append(errs, err)...) // and its disks are still in use
 				}
 				errs = append(errs, vx(ctx, nil, "machine", "remove", x.ID))
-			case "disk":
-				errs = append(errs, vx(ctx, nil, "disk", "remove", x.ID))
+			case "disk", "point":
+				errs = append(errs, vx(ctx, nil, kind, "remove", x.ID))
 			}
 		}
 	}
@@ -469,6 +494,9 @@ func making(label string) error {
 	return note(label, fmt.Sprintf("%d %s", os.Getpid(), started(os.Getpid())))
 }
 
+// onlyPorts comes before a label if the rest that has it is to stay.
+const onlyPorts = "ports:"
+
 func made(label string) { os.Remove(filepath.Join(journals, "left", label)) }
 
 func note(label, maker string) error {
@@ -481,17 +509,29 @@ func Tidy(ctx context.Context, say func(string, ...any)) error {
 	errs := []error{online(ctx, say)}
 	notes, _ := filepath.Glob(filepath.Join(journals, "left", "*"))
 	for _, note := range notes {
-		raw, _ := os.ReadFile(note)
+		raw, err := os.ReadFile(note)
+		if err != nil || strings.HasSuffix(note, ".new") {
+			continue // it is complete by now
+		}
 		pid, since, _ := strings.Cut(string(raw), " ")
-		if n, _ := strconv.Atoi(pid); n > 0 && started(n) == since || strings.HasSuffix(note, ".new") {
+		if n, _ := strconv.Atoi(pid); n > 0 && started(n) == since {
 			continue // somebody is about to make it
 		}
-		if err := remove(ctx, filepath.Base(note)); err != nil {
+		if _, err := os.Stat(note); err != nil {
+			continue // its maker completed it, and ended after that
+		}
+		label, kinds := filepath.Base(note), []string(nil)
+		if l, only := strings.CutPrefix(label, onlyPorts); only {
+			label, kinds = l, []string{"port"}
+		}
+		if err := remove(ctx, label, kinds...); err != nil {
 			errs = append(errs, err)
 			continue
 		}
 		say("what was left over in virtax of something that failed is gone now")
-		errs = append(errs, os.Remove(note))
+		if err := os.Remove(note); !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, err)
+		}
 	}
 	return errors.Join(errs...)
 }
@@ -537,7 +577,12 @@ func Copies(ctx context.Context, o Options, from string, count int) ([]Fork, err
 				}
 			}
 		}
-		p, err := j.capture(ctx, "for-a-fork-#")
+		label := "transplant-fork=" + newToken()[:16]
+		if err := making(label); err != nil {
+			return nil, err
+		}
+		defer abandon(ctx, label)
+		p, err := j.capture(ctx, "for-a-fork-#", label)
 		if err != nil {
 			return nil, err
 		}
@@ -547,7 +592,6 @@ func Copies(ctx context.Context, o Options, from string, count int) ([]Fork, err
 		}
 		alone.Close()
 		from = p.ID
-		defer p.remove(ctx)
 		if j.Asleep == nil {
 			if took, calm := j.calm(ctx, usual); calm {
 				o.Say("%s answers as before, %.1f s after the point", j.Container.Name, took.Seconds())
@@ -592,10 +636,14 @@ func outOfDocker(ctx context.Context, o Options, count int) ([]Fork, error) {
 		return forks, nil
 	}
 	var p thing
-	if err := vx(ctx, &p, "machine", "capture", r.Fork.Machine, "--name", "for-a-fork", "--label", of(r.container.ID)); err != nil {
+	label := "transplant-fork=" + newToken()[:16]
+	if err := making(label); err != nil {
 		return forks, err
 	}
-	defer vx(context.WithoutCancel(ctx), nil, "point", "remove", p.ID)
+	defer abandon(ctx, label)
+	if err := vx(ctx, &p, "machine", "capture", r.Fork.Machine, "--name", "for-a-fork", "--label", of(r.container.ID), "--label", label); err != nil {
+		return forks, err
+	}
 	if err := vx(ctx, nil, "point", "wait", p.ID); err != nil {
 		return forks, err
 	}
@@ -901,6 +949,8 @@ func Back(ctx context.Context, container, name string, say func(string, ...any))
 	}
 	if errors.Is(err, errNotBack) {
 		return fmt.Errorf("%s: %w", container, err)
+	} else if err != nil && b.Settled {
+		return fmt.Errorf("%s is back at %s, but this did not end as it should: %w. Run: transplant recover", container, p.Name, err)
 	} else if err != nil {
 		return fmt.Errorf("%s is quiet, on its way back: %w. Run: transplant recover", container, err)
 	}
@@ -964,6 +1014,9 @@ func (j *journal) goBack(ctx context.Context, say func(string, ...any)) (int, er
 		}
 		// The next one is for when it cannot go on from there. That virtax does not answer now is no reason, nor that this ends. And
 		// what it leaves behind would be taken for a machine that goes on.
+		if errors.Is(err, errSlow) {
+			return 0, err
+		}
 		if left, lerr := list(ctx, "machine", x.label()); lerr != nil || len(left) > 0 {
 			return 0, errors.Join(err, lerr)
 		}
@@ -996,6 +1049,7 @@ func (j *journal) goBack(ctx context.Context, say func(string, ...any)) (int, er
 	}
 	b.Settled = true
 	if err := j.write(); err != nil {
+		b.Settled = false // whoever goes on here has to know what whoever goes on after a restart would
 		return 0, err
 	}
 	die("said", "after")
@@ -1008,9 +1062,10 @@ func (j *journal) speakBack(ctx context.Context, say func(string, ...any)) error
 		return err
 	}
 	die("spoke", "after")
-	b := j.Back
+	b, slept := j.Back, j.Asleep
 	j.Back, j.Asleep, j.Shut = nil, nil, true
 	if err := j.write(); err != nil {
+		j.Back, j.Asleep = b, slept
 		return err
 	}
 	if err := j.letIn(ctx); err != nil {

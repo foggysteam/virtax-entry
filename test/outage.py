@@ -70,7 +70,10 @@ for part in parts:
     before = boot()
     r = old(f"python3 -u test/{sys.argv[1]}.py {part}")
     said(r)
-    check('"failed": 0' in r.stdout and "FAIL" not in r.stdout, f"test/{sys.argv[1]}.py {part}")
+    good = '"failed": 0' in r.stdout and "FAIL" not in r.stdout
+    check(good, f"test/{sys.argv[1]}.py {part}")
+    if not good:
+        said(old("journalctl -u transplant -b --no-pager | tail -30; out/transplant status; docker ps -a; vx node list; vx machine list; ip route; ip -br addr; nft list tables"))
     if part != parts[-1]:
         again(before)
 

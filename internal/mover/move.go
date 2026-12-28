@@ -210,10 +210,19 @@ func Move(ctx context.Context, o Options) (*Result, error) {
 		if m.r.Fork, err = open(ctx, c, x, &x, x.Mark); err != nil {
 			return nil, errors.Join(err, abandon(ctx, x.label()), abandon(ctx, "transplant-fork="+x.Mark))
 		}
-		err = remove(ctx, x.label(), "port") // those were for the move
+		// The fork is complete. The ports that were for the move are not its own.
+		ports := onlyPorts + x.label()
+		if err := making(ports); err != nil {
+			return &m.r, err
+		}
 		made(x.label())
 		made("transplant-fork=" + x.Mark)
-		return &m.r, err
+		if err := remove(ctx, x.label(), "port"); err != nil {
+			o.Say("two of virtax's public ports are left over, and transplant recover releases them: %v", err)
+		} else {
+			made(ports)
+		}
+		return &m.r, nil
 	}
 	o.Say("the original runs on, %.0f ms after it was given up", ms(time.Since(back)))
 	return &m.r, err

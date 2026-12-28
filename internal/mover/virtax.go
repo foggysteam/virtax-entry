@@ -5,12 +5,15 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	mrand "math/rand/v2"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -125,18 +128,37 @@ func newToken() string {
 	return hex.EncodeToString(raw)
 }
 
-func (m *move) network(ctx context.Context) (string, error) {
-	var all struct{ Networks []named }
+// network finds the network for the machines, or makes it. While a container is on its way back to a point, its address belongs to no
+// machine, and it needs that very one again. So the network has a block of addresses that virtax gives to nobody else. This one is far
+// from the first ones of the block that virtax has unless somebody chose another. Then it refuses, and it has to go without.
+func (m *move) network(ctx context.Context) (id, block string, err error) {
+	var all struct{ Networks []thing }
 	if err := vx(ctx, &all, "network", "list"); err != nil {
-		return "", err
+		return "", "", err
 	}
 	for _, n := range all.Networks {
 		if n.Name == m.Network || n.ID == m.Network {
-			return n.ID, nil
+			return n.ID, n.Range, nil
 		}
 	}
+	const far = "10.127.224.0/20"
 	var n named
-	return n.ID, vx(ctx, &n, "network", "create", "--name", m.Network)
+	if vx(ctx, &n, "network", "create", "--name", m.Network, "--range", far) == nil {
+		return n.ID, far, nil
+	}
+	err = vx(ctx, &n, "network", "create", "--name", m.Network)
+	return n.ID, "", err
+}
+
+// farIn chooses an address in the second half of a block. All that say nothing, such as forks, get the first one that is free.
+func farIn(block string) string {
+	p, err := netip.ParsePrefix(block)
+	if err != nil || !p.Addr().Is4() || p.Bits() > 28 {
+		return ""
+	}
+	half := uint32(1) << (31 - p.Bits())
+	first := p.Masked().Addr().As4()
+	return netip.AddrFrom4([4]byte(binary.BigEndian.AppendUint32(nil, binary.BigEndian.Uint32(first[:])+half+mrand.Uint32N(half-1)))).String()
 }
 
 // landingDisk finds the prepared disk for these versions of the two programs, or makes it. It is made once, and of two moves
@@ -238,8 +260,10 @@ func (m *move) landingDisk(ctx context.Context, network string) (_ string, err e
 	return disk.ID, os.WriteFile(made, []byte(disk.ID), 0o600)
 }
 
+var errSlow = errors.New("virtax did not copy a disk within two minutes. Is its storage pool full? vx node list --json shows poolFree")
+
 func (m *move) makeMachine(ctx context.Context) error {
-	network, err := m.network(ctx)
+	network, block, err := m.network(ctx)
 	if err != nil {
 		return err
 	}
@@ -274,7 +298,7 @@ func (m *move) makeMachine(ctx context.Context) error {
 	if err := vx(ctx, &disk, append([]string{"disk", "copy", landing, "--name", x.Name}, labels...)...); err != nil {
 		return err
 	}
-	limited, cancel := context.WithTimeoutCause(ctx, 2*time.Minute, errors.New("virtax did not copy a disk within two minutes. Is its storage pool full? vx node list --json shows poolFree"))
+	limited, cancel := context.WithTimeoutCause(ctx, 2*time.Minute, errSlow)
 	defer cancel()
 	if err := vx(limited, nil, "disk", "wait", disk.ID); err != nil {
 		return cmp.Or(context.Cause(limited), err)
@@ -289,8 +313,18 @@ func (m *move) makeMachine(ctx context.Context) error {
 	if m.NoInternet {
 		egress = "eth0=none" // what the move needs are answers to this host, which it is never kept from
 	}
-	id, err := create(ctx, append(append([]string{disk.ID, "--name", x.Name}, labels...), "--cpus", fmt.Sprint(m.CPUs), "--memory", fmt.Sprintf("%dM", (memory+mib-1)/mib),
-		"--net", "eth0="+network, "--egress", egress, "--command", "/usr/local/bin/transplant", "--", "land")...)
+	made := func(at string) (string, error) {
+		return create(ctx, append(append([]string{disk.ID, "--name", x.Name}, labels...), "--cpus", fmt.Sprint(m.CPUs), "--memory", fmt.Sprintf("%dM", (memory+mib-1)/mib),
+			"--net", "eth0="+network+at, "--egress", egress, "--command", "/usr/local/bin/transplant", "--", "land")...)
+	}
+	at := farIn(block)
+	id, err := "", error(nil)
+	if at != "" && !m.Fork {
+		id, err = made(":" + at)
+	}
+	if id == "" && (err == nil || whoHas(ctx, at) != "") { // no address was chosen, or somebody has it
+		id, err = made("")
+	}
 	if err != nil {
 		return err
 	}

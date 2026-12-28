@@ -623,8 +623,12 @@ func (a *agent) status(ctx context.Context) (*wire.Status, error) {
 	return s, nil
 }
 
-// disconnect takes the container's network away.
+// disconnect takes the container's network away, and with it the place where its questions about names are answered.
 func (a *agent) disconnect(ctx context.Context) {
+	for _, l := range a.names {
+		l.Close()
+	}
+	a.names = nil
 	for _, n := range a.state.Nets {
 		// By name: a namespace goes away in its own time, and until then the tunnel's number is taken.
 		run.Out(ctx, "ip", "-n", netns, "link", "del", n.Name)

@@ -141,7 +141,7 @@ func readJournal(dir string) (*journal, error) {
 // lock keeps two movers from working on one container. Every program this one starts holds it too, because the descriptor
 // is left open for them. So when recovery gets the lock, not one part of the killed move is still running: no CRIU in the
 // middle of a dump, no nft with the commit in its hands. Without the directory there is nothing to lock.
-func lock(dir string, wait time.Duration) (*os.File, error) {
+func lock(dir string, wait time.Duration) (*holding, error) {
 	path := filepath.Join(dir, "lock")
 	fd, err := unix.Open(path, unix.O_CREAT|unix.O_RDWR, 0o600)
 	if err != nil {
@@ -153,7 +153,7 @@ func lock(dir string, wait time.Duration) (*os.File, error) {
 			// Whoever had it may have removed the directory at the end. Then this lock is of a file that nobody else will find.
 			var mine, now unix.Stat_t
 			if unix.Fstat(fd, &mine) == nil && unix.Stat(path, &now) == nil && mine.Ino == now.Ino && mine.Dev == now.Dev {
-				held := os.NewFile(uintptr(fd), path)
+				held := &holding{os.NewFile(uintptr(fd), path)}
 				held.Truncate(0)
 				held.WriteAt(fmt.Appendf(nil, "%d %s", os.Getpid(), started(os.Getpid())), 0)
 				return held, nil
@@ -168,8 +168,21 @@ func lock(dir string, wait time.Duration) (*os.File, error) {
 	}
 }
 
+// holding is a lock that this process has.
+type holding struct{ *os.File }
+
+// Close lets go of it at once. A program that this process has started for another container meanwhile has the file open as well, and
+// would keep it until it ends.
+func (h *holding) Close() error {
+	if h == nil {
+		return os.ErrInvalid
+	}
+	unix.Flock(int(h.Fd()), unix.LOCK_UN)
+	return h.File.Close()
+}
+
 // claim is a lock for whoever begins something new.
-func claim(dir string, wait time.Duration) (held *os.File, err error) {
+func claim(dir string, wait time.Duration) (held *holding, err error) {
 	for range 100 { // somebody else may be about to remove it
 		if err = os.MkdirAll(dir, 0o700); err != nil {
 			break
