@@ -16,6 +16,20 @@ grep -E ' \*?(virtax-install-linux-x86_64|vx-linux-x86_64\.tar\.gz)$' SHA256SUMS
 install -m 755 virtax-install-linux-x86_64 virtax-install; tar -xzf vx-linux-x86_64.tar.gz -C ~/.local/bin vx
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils >/dev/null
 
+# On a host that is a virtual machine of Hyper-V, as some of GitHub's are, such servers broke within a minute when the host's kernel split,
+# joined or moved their memory. So there they get large pages that are set aside now, and that it leaves alone.
+back() { :; }
+if [ "$(systemd-detect-virt)" = microsoft ]; then
+  third=4608; [ -z "${OLD:-}" ] || third=3072; pages=$(((1536 + 4608 + third) / 2))
+  sudo sh -c "sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory; echo $pages > /proc/sys/vm/nr_hugepages"
+  if [ "$(cat /proc/sys/vm/nr_hugepages)" -ge $pages ]; then
+    back() { echo "-object memory-backend-memfd,id=ram,size=$1,hugetlb=on,hugetlbsize=2M,prealloc=on -machine memory-backend=ram"; }
+  else
+    sudo sh -c "echo 0 > /proc/sys/vm/nr_hugepages"
+  fi
+  echo "$(cat /proc/sys/vm/nr_hugepages) of $pages large pages set aside for the servers"
+fi
+
 # The network that they and this host are on, with a way out.
 sudo ip link add servers type bridge; sudo ip addr add $net.1/24 dev servers; sudo ip link set servers up
 sudo sysctl -qw net.ipv4.ip_forward=1
@@ -42,7 +56,7 @@ server() { # NAME MEMORY ADDRESS...
   printf 'version: 2\nethernets: {eth0: {match: {macaddress: "%s"}, set-name: eth0, addresses: [%s], routes: [{to: default, via: %s.1}], nameservers: {addresses: [1.1.1.1, 8.8.8.8]}}}\n' $mac "${at%,}" $net > "$name.net"
   cloud-localds -N "$name.net" "$name.seed" "$name.user"
   sudo ip tuntap add dev "$name" mode tap; sudo ip link set dev "$name" master servers up
-  sudo qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m "$memory" -daemonize -display none -serial "file:$dir/$name.console" -pidfile "$dir/$name.pid" \
+  sudo qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m "$memory" $(back "$memory") -daemonize -display none -serial "file:$dir/$name.console" -pidfile "$dir/$name.pid" \
     -drive "file=$name.qcow2,if=virtio,cache=unsafe,discard=unmap" -drive "file=$name.seed,if=virtio,format=raw,readonly=on" \
     -netdev tap,id=n,ifname="$name",script=no,downscript=no,vhost=on -device virtio-net-pci,netdev=n,mac=$mac
   for _ in $(seq 120); do ssh -o ConnectTimeout=2 -o StrictHostKeyChecking=accept-new "ubuntu@$1" true 2>/dev/null && break; sleep 1; done
@@ -53,7 +67,7 @@ worker() { # NAME ADDRESS
   printf '[[worker]]\nname = "%s"\nssh = "ubuntu@%s"\nat = "%s"\n[worker.storage.target]\nhost_nqn = "nqn.2014-08.dev.transplant:%s"\nhost_id = "%s"\n' $1 $2 $2 $1 "$(cat /proc/sys/kernel/random/uuid)"
 }
 server front 1536M $net.4 $net.5 $net.10 & a=$!; server one 4608M $net.2 & b=$!
-if [ -n "${OLD:-}" ]; then server old 3G $net.6 & else server two 4608M $net.3 & fi; c=$!; wait $a; wait $b; wait $c
+if [ -n "${OLD:-}" ]; then server old 3072M $net.6 & else server two 4608M $net.3 & fi; c=$!; wait $a; wait $b; wait $c
 
 cat > cluster.toml <<END
 [release]
