@@ -88,24 +88,29 @@ func TestDisk(t *testing.T) {
 	defer d.Close()
 	s := from(t, src)
 	send(t, s, dst, nil)
-	fd, writes, ended := asynchronously(t, path, bytes.Repeat([]byte("new page"), size/8))
-	most, began := 0, time.Now()
-	for {
-		n, err := d.Busy([]int{fd})
-		must(t, err)
-		if most = max(most, n); n == 0 {
-			break
+	fd, most := 0, 0
+	for try := 0; most == 0; try++ { // or the disk was done before the first question
+		if try == 20 {
+			t.Fatal("the disk is too fast here, so this shows nothing")
 		}
+		var writes int
+		var ended func() int
+		fd, writes, ended = asynchronously(t, path, bytes.Repeat(fmt.Appendf(nil, "page %02d ", try), size/8))
+		began := time.Now()
+		for {
+			n, err := d.Busy([]int{fd})
+			must(t, err)
+			if most = max(most, n); n == 0 {
+				break
+			}
+		}
+		took := time.Since(began)
+		time.Sleep(2 * time.Millisecond) // the kernel notes it right after
+		if n := ended(); n != writes {
+			t.Errorf("nothing is under way any more, and %d of %d writes have ended", n, writes)
+		}
+		t.Logf("%d of %d writes were under way, for %v", most, writes, took)
 	}
-	took := time.Since(began)
-	time.Sleep(2 * time.Millisecond) // the kernel notes it right after
-	if n := ended(); n != writes {
-		t.Errorf("nothing is under way any more, and %d of %d writes have ended", n, writes)
-	}
-	if most == 0 {
-		t.Error("the disk was done before the first question, so this shows nothing")
-	}
-	t.Logf("%d of %d writes were under way, for %v", most, writes, took)
 	s.Still = true
 	send(t, s, dst, nil)
 	same(t, src, dst)
