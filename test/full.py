@@ -1,8 +1,8 @@
-# virtax's storage pool is full, and writes of its machines wait without end. A move into such a virtax has to give up, say why,
-# and leave the original going on. Fills the pool for real, so it needs as much free disk as the pool has, and nobody else
-# should use this virtax meanwhile. Runs as root on the old host.
+# virtax's storage pool is full, and writes of its machines wait without end. A move into such a virtax does not begin. If the pool
+# fills up during a move, that gives up, says why, and leaves the original going on. Fills the pool for real, so it needs as much
+# free disk as the pool has, and nobody else should use this virtax meanwhile. Runs as root on the old host.
 #   full.py [--transplant PATH]
-import argparse, json, os, subprocess, sys, time
+import argparse, json, os, signal, subprocess, sys, time
 
 from moves import World, here, sh
 
@@ -78,18 +78,30 @@ settled()
 spare, spare_disk = filler("full-spare", 3000)
 settled()
 sh(f"vx machine stop {spare} --force --wait; vx machine remove {spare}")
-full, full_disk = filler("full", 999999)
+full, full_disk = filler("full", int((settled() - kept - 1.5) * 1024))
+settled()
+
+# It fills up while a move is on its way, after that has looked whether there is room.
+world = World()
+halted = subprocess.Popen([a.transplant, "move", "ledger"], env=dict(os.environ, TRANSPLANT_WORKER="1", TRANSPLANT_HALT="files:before"), stderr=subprocess.PIPE, text=True)
+while open(f"/proc/{halted.pid}/stat").read().rsplit(")", 1)[1].split()[0] != "T":
+    if halted.poll() is not None:
+        raise SystemExit(f"the move did not get to its files: {halted.communicate()[1]}")
+    time.sleep(0.02)
+sh(f"vx machine exec {full} --no-terminal -- sh -c 'dd if=/dev/urandom of=/more bs=1M count=999999 >/dev/null 2>&1 &'")
 left = settled()
 print(f"the pool is full: {left:.1f} GiB are left, and virtax keeps them for new disks", flush=True)
-
-world = World()
+began = time.monotonic()
+os.kill(halted.pid, signal.SIGCONT)
+said = " | ".join(halted.communicate()[1].strip().splitlines()[-2:])
+took = time.monotonic() - began
+check(halted.returncode == 1 and "storage pool full" in said and took < 180, f"the move gives up after {took:.0f} s: {said}")
 began = time.monotonic()
 r = subprocess.run([a.transplant, "move", "ledger"], capture_output=True, text=True)
 took = time.monotonic() - began
+check(r.returncode == 1 and "too little room" in r.stderr and took < 5, f"the next one does not begin: {r.stderr.strip().splitlines()[-1]} ({took:.1f} s)")
 time.sleep(1)
 last = world.end()
-said = " | ".join(r.stderr.strip().splitlines()[-2:])
-check(r.returncode == 1 and ("storage pool full" in said or "did not start" in said) and took < 180, f"the move gives up after {took:.0f} s: {said}")
 check(not last["wrong"] and last["last"] == os.uname().release and last["longest_ms"] < 1500, f"the original goes on: {last['answered']} requests, longest wait {last['longest_ms']} ms, {last['wrong'] or 'none lost'}")
 
 sh(f"timeout 5 vx machine exec {full} --no-terminal -- pkill -9 dd", check=False)

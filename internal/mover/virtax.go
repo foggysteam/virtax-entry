@@ -262,7 +262,29 @@ func (m *move) landingDisk(ctx context.Context, network string) (_ string, err e
 
 var errSlow = errors.New("virtax did not copy a disk within two minutes. Is its storage pool full? vx node list --json shows poolFree")
 
+// room says how much the container's files take, and makes sure that virtax's storage has as much. If it filled up during the move, the
+// writes of all its machines would wait, also of those that have nothing to do with this one. What is in memory here is so there too.
+func (m *move) room(ctx context.Context) (used int64, err error) {
+	var stored int64
+	for i, source := range m.c.Sources {
+		n := diskUsed(source)
+		used += n
+		if m.c.Trees[i].Memory == 0 {
+			stored += n
+		}
+	}
+	var p pool
+	if vx(ctx, &p, "cluster", "pool") != nil { // it cannot say how full it is, and that stops nobody
+		return used, nil
+	}
+	return used, p.takes(uint64(stored), "the files of this container")
+}
+
 func (m *move) makeMachine(ctx context.Context) error {
+	used, err := m.room(ctx)
+	if err != nil {
+		return err
+	}
 	network, block, err := m.network(ctx)
 	if err != nil {
 		return err
@@ -279,10 +301,6 @@ func (m *move) makeMachine(ctx context.Context) error {
 	// The journal first: if this process dies while the machine is made, recovery finds the machine by its mark.
 	if err := m.j.write(); err != nil {
 		return err
-	}
-	var used int64
-	for _, source := range m.c.Sources {
-		used += diskUsed(source)
 	}
 	memory := m.Memory
 	if memory == 0 {

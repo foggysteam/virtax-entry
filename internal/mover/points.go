@@ -373,7 +373,7 @@ var (
 )
 
 // takes says whether the pool can hold this much more, and what is wrong if not.
-func (p pool) takes(more uint64) error {
+func (p pool) takes(more uint64, what string) error {
 	var size, used uint64
 	for _, v := range p.Volumes {
 		size, used = size+v.Size, used+v.Used
@@ -382,8 +382,8 @@ func (p pool) takes(more uint64) error {
 		return nil
 	}
 	const gib = 1 << 30
-	return fmt.Errorf("%w: %.1f GiB are free, the memory of this machine may take %.1f GiB, and once no more than %.1f GiB are left, everything that machines write waits. vx cluster pool shows it",
-		errFull, float64(size-min(used, size))/gib, float64(more)/gib, float64(p.Reserve)/gib)
+	return fmt.Errorf("%w: %.1f GiB are free, %s may take %.1f GiB, and once no more than %.1f GiB are left, everything that machines write waits. vx cluster pool shows it",
+		errFull, float64(size-min(used, size))/gib, what, float64(more)/gib, float64(p.Reserve)/gib)
 }
 
 // room makes sure that the memory of the container's machine can be written down. That may use what virtax keeps for what is
@@ -400,7 +400,7 @@ func (j *journal) room(ctx context.Context, wait time.Duration) (*holding, error
 	var p pool
 	var x struct{ Shape struct{ Memory uint64 } }
 	if vx(ctx, &p, "cluster", "pool") == nil && vx(ctx, &x, "machine", "get", j.Machine.ID) == nil {
-		if err := p.takes(x.Shape.Memory); err != nil {
+		if err := p.takes(x.Shape.Memory, "the memory of this machine"); err != nil {
 			alone.Close()
 			return nil, err
 		}
