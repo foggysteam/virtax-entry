@@ -14,6 +14,9 @@ def about():
     # What a program gets from whoever starts it, and may not notice that it has changed.
     found = {name: open(f"/proc/self/{name}").read().split("\n") for name in ("oom_score_adj", "limits", "timerslack_ns", "cgroup")}
     found["status"] = [line for line in open("/proc/self/status") if line.startswith(("Umask", "Uid", "Gid", "Groups", "SigBlk", "SigIgn", "SigCgt", "Cap", "NoNewPrivs", "Seccomp"))]
+    for name in ("memory.max", "memory.swap.max", "memory.low", "cpu.max", "cpu.weight", "cpuset.cpus", "pids.max"):
+        if os.path.exists("/sys/fs/cgroup/" + name):
+            found[name] = open("/sys/fs/cgroup/" + name).read().strip()
     stat = open("/proc/self/stat").read().rsplit(")", 1)[1].split()
     return found | {"nice, priority and policy": [stat[16], stat[37], stat[38]], "directory": os.getcwd(), "environment": dict(os.environ), "group and session": [os.getpgid(0), os.getsid(0)]}
 

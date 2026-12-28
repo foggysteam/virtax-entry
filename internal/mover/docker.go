@@ -55,7 +55,59 @@ type inspected struct {
 		Devices, DeviceRequests                            []any
 		RestartPolicy                                      restartPolicy
 		PortBindings                                       map[string][]struct{ HostIp string }
+		limits
 	}
+}
+
+// limits are what docker update can change while a container runs. Zero is for what was never asked for.
+type limits struct {
+	Memory, MemorySwap, MemoryReservation    int64
+	NanoCpus, CpuQuota, CpuPeriod, CpuShares int64
+	CpusetCpus                               string
+	PidsLimit                                *int64
+	BlkioWeight                              uint16
+}
+
+// into writes them into the runtime's description of the container. Docker wrote that when the container started, and never again.
+func (l limits) into(raw []byte) ([]byte, error) {
+	var c map[string]any
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.UseNumber() // limits such as 9223372036854771712 do not survive a float
+	if err := d.Decode(&c); err != nil {
+		return nil, err
+	}
+	part := func(of map[string]any, name string) map[string]any {
+		p, ok := of[name].(map[string]any)
+		if !ok {
+			p = map[string]any{}
+			of[name] = p
+		}
+		return p
+	}
+	resources := part(part(c, "linux"), "resources")
+	set := func(in, name string, value int64) {
+		if value != 0 {
+			part(resources, in)[name] = value
+		}
+	}
+	set("memory", "limit", l.Memory)
+	set("memory", "swap", l.MemorySwap)
+	set("memory", "reservation", l.MemoryReservation)
+	if l.NanoCpus != 0 {
+		l.CpuPeriod = 100_000
+		l.CpuQuota = l.NanoCpus * l.CpuPeriod / 1e9
+	}
+	set("cpu", "quota", l.CpuQuota)
+	set("cpu", "period", l.CpuPeriod)
+	set("cpu", "shares", l.CpuShares)
+	if l.CpusetCpus != "" {
+		part(resources, "cpu")["cpus"] = l.CpusetCpus
+	}
+	if l.PidsLimit != nil && *l.PidsLimit != 0 {
+		set("pids", "limit", max(*l.PidsLimit, -1))
+	}
+	set("blockIO", "weight", int64(l.BlkioWeight))
+	return json.Marshal(c)
 }
 
 // endpoint is a container's place on a network.

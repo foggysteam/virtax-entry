@@ -105,7 +105,7 @@ func examine(ctx context.Context, name string, copyShared bool) (*container, err
 		}
 	}
 	c := &container{ID: i.ID, Name: strings.TrimPrefix(i.Name, "/"), PID: i.State.Pid, Restart: h.RestartPolicy, OneTime: h.AutoRemove}
-	if err := c.readBundle(); err != nil {
+	if err := c.readBundle(h.limits); err != nil {
 		return nil, fmt.Errorf("%s: %w", name, err)
 	}
 	if err := c.readLinks(ctx); err != nil {
@@ -332,7 +332,7 @@ func (c *container) neighbours(ctx context.Context) (map[string][]string, error)
 	return found, nil
 }
 
-func (c *container) readBundle() error {
+func (c *container) readBundle(now limits) error {
 	var found string
 	for _, pattern := range []string{"/run/containerd/io.containerd.runtime.v2.task/*/", "/run/docker/containerd/daemon/io.containerd.runtime.v2.task/*/"} {
 		if paths, _ := filepath.Glob(pattern + c.ID + "/config.json"); len(paths) > 0 {
@@ -348,6 +348,9 @@ func (c *container) readBundle() error {
 	}
 	var s spec
 	if err := json.Unmarshal(raw, &s); err != nil {
+		return err
+	}
+	if raw, err = now.into(raw); err != nil {
 		return err
 	}
 	for _, ns := range s.Linux.Namespaces {

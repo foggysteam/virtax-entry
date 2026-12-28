@@ -83,6 +83,8 @@ for end, good in ("os._exit(0)", True), ("os.kill(os.getpid(), signal.SIGSEGV)",
           len(sh("docker top helper").splitlines()) == 3, f"a helper that {'ends' if good else 'crashes'} there: {said or r.stderr[-300:]}")
 sh("docker rm -f helper")
 
+# Its limits are changed while it runs. The file that the runtime got when it started does not say so.
+sh("docker update --memory 300m --memory-swap 400m --memory-reservation 200m --cpus 1.5 --cpu-shares 700 --cpuset-cpus 1 --pids-limit 200 ledger")
 ask = f"ip netns exec outside python3 {here}/ask.py 192.0.2.1 about"
 was = json.loads(sh(ask))
 r = run("move", "ledger", "--json", *a.flags)
@@ -91,8 +93,8 @@ if r.returncode:
 machine, address = json.loads(r.stdout)["machine"], json.loads(r.stdout)["address"]
 well("after the move")
 now = json.loads(sh(ask))
-differ = {k: (was[k], now[k]) for k in was if was[k] != now[k]}
-check(not differ, f"its limits, rights, signals, priority and score for the kernel's memory killer are what they were {differ or ''}")
+differ = {k: (was[k], now.get(k)) for k in was if was[k] != now.get(k)}
+check(not differ and was["cpu.max"] == "150000 100000", f"its limits, rights, signals, priority and score for the kernel's memory killer are what they were {differ or ''}")
 
 r = run("recover")
 check(r.returncode == 0 and not r.stderr, f"recover has nothing to do {r.stderr}")
