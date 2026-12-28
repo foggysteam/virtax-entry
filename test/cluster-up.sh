@@ -51,7 +51,7 @@ server() { # NAME MEMORY ADDRESS...
 worker() { # NAME ADDRESS
   printf '[[worker]]\nname = "%s"\nssh = "ubuntu@%s"\nat = "%s"\n[worker.storage.target]\nhost_nqn = "nqn.2014-08.dev.transplant:%s"\nhost_id = "%s"\n' $1 $2 $2 $1 "$(cat /proc/sys/kernel/random/uuid)"
 }
-server front 1536M $net.4 $net.5 & a=$!; server one 4608M $net.2 & b=$!
+server front 1536M $net.4 $net.5 $net.10 & a=$!; server one 4608M $net.2 & b=$!
 if [ -n "${OLD:-}" ]; then server old 3G $net.6 & else server two 4608M $net.3 & fi; c=$!; wait $a; wait $b; wait $c
 
 cat > cluster.toml <<END
@@ -63,7 +63,7 @@ name_servers = ["1.1.1.1", "8.8.8.8"]
 [[cluster.ranges]]
 name = "ports"
 use = "ports"
-blocks = ["$net.5/32"]
+blocks = ["$net.10/32"] # not the address that the servers know the ingress node by: no machine may open anything to that
 [cluster.worker]
 outside = "eth0"
 [cluster.worker.storage.target]
@@ -79,7 +79,7 @@ at = "$net.4"
 name = "ingress"
 ssh = "ubuntu@$net.4"
 at = "$net.5"
-addresses = ["$net.5"]
+addresses = ["$net.10"]
 edge = ["eth0"] # without it, nobody serves the public ports
 $(worker one $net.2; [ -n "${OLD:-}" ] || worker two $net.3)
 END
