@@ -2,7 +2,7 @@
 # O_DIRECT). When such a container is stopped, its requests go on: the disk writes into its files and into its memory. The program here
 # knows what has to be in each block and in each page, and says what is not. Its disk is held back, so that dozens of requests are
 # under way at any moment, and the machine has to hold back its own disk as much. Runs as root on the old host.
-#   direct.py [--times N] [--transplant PATH] -- FLAGS FOR transplant move
+#   direct.py [--times N] [--rate IOPS] [--layer] [--transplant PATH] -- FLAGS FOR transplant move
 import argparse, ctypes, errno, json, mmap, os, random, socket, struct, subprocess, sys, threading, time
 
 PAGE, FRAMES, STAGE, DEPTH = 4096, 4096, 128, 64
@@ -20,6 +20,7 @@ def serve():
 
     content = lambda block, version: struct.pack("<II", block, version) * (PAGE // 8)
     fds, blocks = [], []
+    os.makedirs("/data", exist_ok=True)
     for path, size in FILES.items():
         with open(path, "wb") as f:
             for i in range(size // PAGE):
@@ -140,6 +141,7 @@ def test():
     p = argparse.ArgumentParser()
     p.add_argument("--times", type=int, default=3)
     p.add_argument("--rate", type=int, default=400, help="reads and writes that its disk does in a second")
+    p.add_argument("--layer", action="store_true", help="its files are in the container's own layer, and not in a volume")
     p.add_argument("--transplant", default=os.path.join(here, "..", "out", "transplant"))
     p.add_argument("flags", nargs="*")
     a = p.parse_args()
@@ -147,7 +149,7 @@ def test():
     failed = 0
     for n in range(a.times):
         sh("docker rm -fv direct; docker volume rm direct", check=False)
-        sh(f"docker run -d --name direct -p 7100:7100 -v direct:/data -v {here}/direct.py:/direct.py:ro --device-read-iops {disk}:{a.rate} --device-write-iops {disk}:{a.rate} --cpus 1.5 --cpuset-cpus 1-{os.cpu_count() - 1} --memory 400m python:3.13-alpine python3 -u /direct.py serve")
+        sh(f"docker run -d --name direct -p 7100:7100 {'' if a.layer else '-v direct:/data'} -v {here}/direct.py:/direct.py:ro --device-read-iops {disk}:{a.rate} --device-write-iops {disk}:{a.rate} --cpus 1.5 --cpuset-cpus 1-{os.cpu_count() - 1} --memory 400m python:3.13-alpine python3 -u /direct.py serve")
         for _ in range(240):
             time.sleep(0.5)
             try:
