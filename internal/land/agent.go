@@ -74,6 +74,7 @@ func Agent() error {
 			a.state = s
 			a.mu.Lock()
 			if runs {
+				os.WriteFile(s.freezer(), []byte("0"), 0) // the agent before this one may have been killed while it held the container, see frozen
 				err = a.answerNames()
 			} else {
 				err = a.begin(context.Background())

@@ -29,7 +29,7 @@ const (
 )
 
 type known struct {
-	ino, dev   uint64
+	Inode
 	size       int64
 	mode       uint32
 	ctime      int64
@@ -41,7 +41,7 @@ type known struct {
 	born       int64
 }
 
-type inode struct{ dev, ino uint64 }
+type Inode struct{ Dev, Ino uint64 }
 
 // Tree is a directory or a single file, held open. The programs whose files are copied run meanwhile, and may be hostile: they
 // can put a link where a directory was a moment ago. So nothing below a tree is ever reached by its path, which could lead
@@ -60,18 +60,13 @@ func Open(path string) (Tree, error) {
 	return Tree{path, os.NewFile(uintptr(fd), path)}, nil
 }
 
-// Place is a file in one of the trees.
-type Place struct {
-	Tree int
-	Path string
-}
-
 // Sender remembers what the other side has.
 type Sender struct {
 	Trees []Tree
 	Pace  func(bytes int) // called after so much was read. It returns when the copy may go on
 	Seen  *Follower       // knows what is written to large files. Without it they are read as a whole
 	Still bool            // nobody writes any more
+	Doubt bool            // then read every file once more, also what is known not to have changed
 
 	// All writes that had begun before that had ended by then, if that is known. Then a pass has less to compare again.
 	Landed time.Time
@@ -79,10 +74,11 @@ type Sender struct {
 	known []map[string]*known
 	seed  maphash.Seed
 	pass  int
+	quiet map[uint64]bool // see keepsQuiet
 }
 
 func NewSender(trees ...Tree) *Sender {
-	s := &Sender{Trees: trees, seed: maphash.MakeSeed()}
+	s := &Sender{Trees: trees, seed: maphash.MakeSeed(), quiet: map[uint64]bool{}}
 	for range trees {
 		s.known = append(s.known, map[string]*known{})
 	}
@@ -95,22 +91,24 @@ type Sent struct {
 	Bytes int64
 	Read  int64 // to find what has changed
 	Whole int64 // in large files that will have to be read as a whole each time
+
+	Missed []string // files of which something had changed that nobody knew of. Only with Doubt, and none is expected
 }
 
 type pass struct {
 	*Sender
 	out     *gob.Encoder
 	tree    int
-	links   map[inode]string
+	links   map[Inode]string
 	resent  map[string]bool // files sent again in this pass: what was linked to them has to be linked again
-	suspect map[Place]bool
+	suspect map[Inode]bool
 	sent    Sent
 	buf     []byte
 }
 
 // Pass sends what changed since the last one. Files in suspect are compared block by block even when their times did not
 // change: that is how a file is caught that a program writes through a shared mapping.
-func (s *Sender) Pass(w io.Writer, suspect map[Place]bool) (Sent, error) {
+func (s *Sender) Pass(w io.Writer, suspect map[Inode]bool) (Sent, error) {
 	buffered := bufio.NewWriterSize(w, 1<<20)
 	s.pass++
 	if s.Seen != nil {
@@ -118,7 +116,7 @@ func (s *Sender) Pass(w io.Writer, suspect map[Place]bool) (Sent, error) {
 	}
 	p := &pass{Sender: s, out: gob.NewEncoder(buffered), suspect: suspect, buf: make([]byte, batch)}
 	for tree, root := range s.Trees {
-		p.tree, p.links, p.resent = tree, map[inode]string{}, map[string]bool{}
+		p.tree, p.links, p.resent = tree, map[Inode]string{}, map[string]bool{}
 		if err := p.visit(int(root.Root.Fd()), "", "."); err != nil {
 			return p.sent, err
 		}
@@ -170,18 +168,19 @@ func (p *pass) visit(dir int, name, path string) error {
 		return nil // CRIU makes the sockets a program listens on; the others are leftovers nobody answers
 	}
 	before := p.known[p.tree][path]
-	now := &known{ino: st.Ino, dev: uint64(st.Dev), size: st.Size, mode: st.Mode, ctime: st.Ctim.Nano(), sure: sure, pass: p.pass}
-	same := before != nil && before.ino == now.ino && before.dev == now.dev && before.size == now.size && before.mode == now.mode &&
-		before.ctime == now.ctime && before.ctime < before.sure && !p.suspect[Place{p.tree, path}] && !(before.followed && p.Seen.touched(before.ino))
+	now := &known{Inode: Inode{uint64(st.Dev), st.Ino}, size: st.Size, mode: st.Mode, ctime: st.Ctim.Nano(), sure: sure, pass: p.pass}
+	same := before != nil && before.Inode == now.Inode && before.size == now.size && before.mode == now.mode &&
+		before.ctime == now.ctime && before.ctime < before.sure && !p.suspect[now.Inode] && !(before.followed && p.Seen.touched(owner{p.tree, before.Inode})) &&
+		!(kind == unix.S_IFREG && p.keepsQuiet(dir, name, now.Dev))
 	if before != nil && before.mode&unix.S_IFMT == kind && before.linkedWith == "" {
 		now.sums = before.sums
-		if before.ino == now.ino && before.dev == now.dev {
+		if before.Inode == now.Inode {
 			now.followed, now.born = before.followed, before.born
 		}
 	}
 	p.known[p.tree][path] = now
 	if st.Nlink > 1 && kind == unix.S_IFREG {
-		first, seen := p.links[inode{uint64(st.Dev), st.Ino}]
+		first, seen := p.links[now.Inode]
 		if seen {
 			now.linkedWith, now.sums = first, nil // its content is kept under that name
 			if same && before.linkedWith == first && !p.resent[first] {
@@ -189,9 +188,10 @@ func (p *pass) visit(dir int, name, path string) error {
 			}
 			return p.out.Encode(p.entry(opLink, path, &st, first))
 		}
-		p.links[inode{uint64(st.Dev), st.Ino}] = path
+		p.links[now.Inode] = path
 	}
-	if same && before.linkedWith == "" && kind != unix.S_IFDIR {
+	same = same && before.linkedWith == ""
+	if same && kind != unix.S_IFDIR && !(kind == unix.S_IFREG && p.Still && p.Doubt) {
 		return nil
 	}
 	if kind != unix.S_IFDIR && kind != unix.S_IFREG && kind != unix.S_IFLNK {
@@ -239,7 +239,7 @@ func (p *pass) visit(dir int, name, path string) error {
 		return nil
 	case unix.S_IFREG:
 		p.resent[path] = true
-		return p.file(fd, path, &st, now)
+		return p.file(fd, path, &st, now, same)
 	}
 	to := make([]byte, unix.PathMax)
 	n, err := unix.Readlinkat(fd, "", to)
@@ -247,6 +247,29 @@ func (p *pass) visit(dir int, name, path string) error {
 		return fmt.Errorf("%s: %w", p.named(path), err)
 	}
 	return p.out.Encode(p.entry(opSymlink, path, &st, string(to[:n])))
+}
+
+// telling are the file systems that change a file's times with the first write through a mapping. An overlay passes that on.
+var telling = []int64{unix.EXT4_SUPER_MAGIC, unix.XFS_SUPER_MAGIC, unix.BTRFS_SUPER_MAGIC, unix.F2FS_SUPER_MAGIC, unix.OVERLAYFS_SUPER_MAGIC}
+
+// keepsQuiet says that a file system may not do that. In one that lives in memory, a page that was read first can be written without
+// anybody noticing, and no time changes. The program may have mapped the file for a moment, between two looks. So all files in there are
+// compared each time.
+func (p *pass) keepsQuiet(dir int, name string, dev uint64) bool {
+	if is, known := p.quiet[dev]; known {
+		return is
+	}
+	fd, err := hold(dir, name)
+	if err != nil {
+		return true // it is gone, or it says itself why it cannot be read
+	}
+	defer unix.Close(fd)
+	var fs unix.Statfs_t
+	if unix.Fstatfs(fd, &fs) != nil {
+		return true
+	}
+	p.quiet[dev] = !slices.Contains(telling, int64(fs.Type))
+	return p.quiet[dev]
 }
 
 // hold gets hold of a file without opening it, which could wait, or do something, if it were a pipe or a device by now.
@@ -285,7 +308,7 @@ func list(dir int) (names []string, attributes map[string][]byte, err error) {
 
 var zeros [block]byte
 
-func (p *pass) file(held int, path string, st *unix.Stat_t, now *known) error {
+func (p *pass) file(held int, path string, st *unix.Stat_t, now *known, same bool) error {
 	f, err := os.Open(fmt.Sprintf("/proc/self/fd/%d", held)) // the same file, and to read now
 	if err != nil {
 		return fmt.Errorf("%s: %w", p.named(path), err)
@@ -301,6 +324,12 @@ func (p *pass) file(held int, path string, st *unix.Stat_t, now *known) error {
 	sums := make([]uint64, 0, len(old))
 	empty := maphash.Bytes(p.seed, zeros[:])
 	written, known := p.follow(f, st, now)
+	believed := func(i int) bool { return false }
+	if p.Still && p.Doubt {
+		parts, sure := written, known
+		written, known = nil, false
+		believed = func(i int) bool { return same || sure && i < len(old)-1 && !parts[int64(i)] }
+	}
 	for {
 		if known {
 			// Up to the next block that was written, all is as it was. What is behind the old end is new.
@@ -340,6 +369,9 @@ func (p *pass) file(held int, path string, st *unix.Stat_t, now *known) error {
 			i := len(sums)
 			sums = append(sums, sum)
 			unchanged := i < len(old) && old[i] == sum
+			if !unchanged && believed(i) && !slices.Contains(p.sent.Missed, p.named(path)) {
+				p.sent.Missed = append(p.sent.Missed, p.named(path))
+			}
 			hole := !unchanged && end-off == block && sum == empty
 			if unchanged || hole {
 				if err := flush(off); err != nil {
@@ -386,11 +418,11 @@ func (p *pass) follow(f *os.File, st *unix.Stat_t, now *known) (map[int64]bool, 
 		if !was {
 			return nil, false
 		}
-		return p.Seen.take(st.Ino)
+		return p.Seen.take(owner{p.tree, now.Inode})
 	}
-	written, known := p.Seen.take(st.Ino)
+	written, known := p.Seen.take(owner{p.tree, now.Inode})
 	if !was {
-		if p.Seen.add(st.Ino) != nil {
+		if p.Seen.add(owner{p.tree, now.Inode}) != nil {
 			return nil, false
 		}
 	}

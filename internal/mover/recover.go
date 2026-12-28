@@ -69,9 +69,16 @@ func (j *journal) undo(ctx context.Context, say func(string, ...any)) error {
 	if j.Step == "commit" || j.Step == "release" {
 		// Nothing was ever heard from the copy, but the machine may say that it was released all the same. So the journal has to know
 		// better before the original runs. Whoever reads it later, when the gate is gone, would believe the machine.
+		was := j.Step
 		j.Step = "taken back"
 		if err := j.write(); err != nil {
-			return err
+			j.Step = was
+			// The disk may be full. The original does not have to wait for that if the machine itself says that it was never released.
+			var s wire.Status
+			if was != "commit" || j.Machine.client().Call(ctx, "status", struct{}{}, &s) != nil || s.Released && s.Move == j.Machine.Mark {
+				return err
+			}
+			say("the journal cannot be written (%v). The machine says that it was never released, so %s goes on without that", err, c.Name)
 		}
 	}
 	i, err := inspect(ctx, c.ID)
@@ -389,7 +396,11 @@ func Unfinished(mover int) bool {
 func Moved(mover int, since string) bool {
 	return slices.ContainsFunc(Journals(), func(dir string) bool {
 		j, err := readJournal(dir)
-		return err == nil && j.Mover == mover && j.Since == since && j.Step == "done"
+		if err != nil || j.Mover != mover || j.Since != since || j.Step != "done" {
+			return false
+		}
+		mirror.Unfollow(j.Container.table()) // it may have been killed before it did that itself
+		return true
 	})
 }
 

@@ -45,7 +45,8 @@ func (a *agent) begin(ctx context.Context) error {
 }
 
 // startAgain starts the container from its files, as docker start would: after it ended and its restart policy wants it
-// back, and when the machine was stopped, or its power went, and it starts again.
+// back, and when the machine was stopped, or its power went, and it starts again. Then it does not ask for the policy: whoever starts the
+// machine wants what is in it.
 func (a *agent) startAgain(ctx context.Context) error {
 	s := a.state
 	own := ownAddress()

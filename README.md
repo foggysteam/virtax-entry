@@ -151,7 +151,7 @@ release                   ends                the copy                     is he
 
 **The place in Docker stays taken.** After the move the original is still there, paused, so Docker keeps its address and its ports for it. When Docker or the host restarts, or after `transplant free`, a stand-in takes the place: a container that does nothing, with the same address, names and ports. If somebody starts the old copy again, or lets `docker compose` make a new one, its files are from before the move. So `transplant watch` takes it off its network at once and then stops it.
 
-**The machine is a stock one**, with virtax's own guest kernel and a normal disk. If it stops and starts again, its memory is gone, as with any computer. The agent in it then starts the container from its files, by Docker's restart policy.
+**The machine is a stock one**, with virtax's own guest kernel and a normal disk. If it stops and starts again, its memory is gone, as with any computer. The agent in it then starts the container from its files. If the program ends by itself, Docker's restart policy decides.
 
 The code: [`internal/mover`](internal/mover) is the old host's side, [`internal/land`](internal/land) is process 1 and the agent in the machine, [`internal/mirror`](internal/mirror) copies files in passes, [`internal/ckpt`](internal/ckpt) fits a checkpoint to the other kernel.
 

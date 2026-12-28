@@ -32,9 +32,16 @@ type Follower struct {
 
 	mu     sync.Mutex
 	filter string
-	files  map[uint64]*written // by inode number. The same number on another disk only makes it read more
-	rest   []byte              // the beginning of a line
-	err    error               // once something is wrong, all is unknown from then on
+	files  map[uint64]map[owner]*written // by inode number, which is all that the kernel's events tell
+	rest   []byte                        // the beginning of a line
+	err    error                         // once something is wrong, all is unknown from then on
+}
+
+// owner is a file in one of the trees. Files on two disks can have the same number, and one directory can be in the container twice.
+// What the kernel tells of a number goes to all that have it, and each has to be read again.
+type owner struct {
+	tree int
+	Inode
 }
 
 type written struct {
@@ -56,7 +63,7 @@ var events = []string{"writeback/writeback_dirty_folio", "iomap/iomap_dio_rw_beg
 // Follow begins with no file at all. The name is what Unfollow needs to end it if this program cannot.
 func Follow(name string) (*Follower, error) {
 	Unfollow(name)
-	f := &Follower{at: filepath.Join(tracing, name), stop: make(chan struct{}), files: map[uint64]*written{}}
+	f := &Follower{at: filepath.Join(tracing, name), stop: make(chan struct{}), files: map[uint64]map[owner]*written{}}
 	if err := os.Mkdir(f.at, 0o700); err != nil {
 		return nil, err
 	}
@@ -105,11 +112,14 @@ func (f *Follower) set(file, value string) error {
 }
 
 // add listens for one more file. Its events count from when this returns.
-func (f *Follower) add(ino uint64) error {
+func (f *Follower) add(o owner) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.files[ino] == nil {
-		f.files[ino] = &written{blocks: map[int64]bool{}}
+	if f.files[o.Ino] == nil {
+		f.files[o.Ino] = map[owner]*written{}
+	}
+	if f.files[o.Ino][o] == nil {
+		f.files[o.Ino][o] = &written{blocks: map[int64]bool{}}
 	}
 	filter := "0"
 	if len(f.files) <= several {
@@ -131,24 +141,24 @@ func (f *Follower) add(ino uint64) error {
 }
 
 // take returns the parts of a file that were written since it was asked last, or false if they are not known.
-func (f *Follower) take(ino uint64) (map[int64]bool, bool) {
+func (f *Follower) take(o owner) (map[int64]bool, bool) {
 	f.catchUp()
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	w := f.files[ino]
+	w := f.files[o.Ino][o]
 	if w == nil || f.err != nil {
 		return nil, false
 	}
-	if f.files[ino] = w.again; w.again == nil {
-		f.files[ino] = &written{blocks: map[int64]bool{}}
+	if f.files[o.Ino][o] = w.again; w.again == nil {
+		f.files[o.Ino][o] = &written{blocks: map[int64]bool{}}
 	}
 	return w.blocks, !w.all
 }
 
-func (f *Follower) touched(ino uint64) bool {
+func (f *Follower) touched(o owner) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	w := f.files[ino]
+	w := f.files[o.Ino][o]
 	return w != nil && (f.err != nil || w.all || len(w.blocks) > 0)
 }
 
@@ -244,8 +254,8 @@ func (f *Follower) note(line string) error {
 	if !ok {
 		return fmt.Errorf("an event without a file: %q", line)
 	}
-	w := f.files[uint64(ino)]
-	if w == nil {
+	theirs := f.files[uint64(ino)]
+	if len(theirs) == 0 {
 		return nil
 	}
 	from, to, begins := int64(0), int64(-1), false
@@ -275,14 +285,16 @@ func (f *Follower) note(line string) error {
 			from, to = at, at+n
 		}
 	}
-	w.note(from, to)
-	if begins {
-		// The kernel says that it begins to change this, and never that it has. On a busy disk a shift took effect 300 ms after
-		// it was announced, and what this pass read until then was old. So the next one reads it once more.
-		if w.again == nil {
-			w.again = &written{blocks: map[int64]bool{}}
+	for _, w := range theirs {
+		w.note(from, to)
+		if begins {
+			// The kernel says that it begins to change this, and never that it has. On a busy disk a shift took effect 300 ms after
+			// it was announced, and what this pass read until then was old. So the next one reads it once more.
+			if w.again == nil {
+				w.again = &written{blocks: map[int64]bool{}}
+			}
+			w.again.note(from, to)
 		}
-		w.again.note(from, to)
 	}
 	return nil
 }

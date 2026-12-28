@@ -33,7 +33,7 @@ func from(t *testing.T, path string) *Sender {
 	return NewSender(tree)
 }
 
-func send(t *testing.T, s *Sender, dst string, suspect map[Place]bool) Sent {
+func send(t *testing.T, s *Sender, dst string, suspect map[Inode]bool) Sent {
 	t.Helper()
 	var wire bytes.Buffer
 	sent, err := s.Pass(&wire, suspect)
@@ -168,10 +168,100 @@ func TestWritesThroughAMapping(t *testing.T) {
 	s := from(t, src)
 	send(t, s, dst, nil)
 	mem[1] = 2
-	send(t, s, dst, map[Place]bool{{0, "mapped"}: true})
+	send(t, s, dst, map[Inode]bool{is(t, path): true})
 	got, _ := os.ReadFile(filepath.Join(dst, "mapped"))
 	if got[0] != 1 || got[1] != 2 {
 		t.Fatalf("the copy holds %v", got[:2])
+	}
+}
+
+func is(t *testing.T, path string) Inode {
+	t.Helper()
+	var st unix.Stat_t
+	must(t, unix.Stat(path, &st))
+	return Inode{uint64(st.Dev), st.Ino}
+}
+
+// The program has mapped a file by its second name. The first one is the one that is looked at.
+func TestMappedByItsSecondName(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	first, second := filepath.Join(src, "a"), filepath.Join(src, "b")
+	must(t, os.WriteFile(first, make([]byte, 2*block), 0o600))
+	must(t, os.Link(first, second))
+	f, err := os.OpenFile(second, os.O_RDWR, 0)
+	must(t, err)
+	defer f.Close()
+	mem, err := unix.Mmap(int(f.Fd()), 0, 2*block, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
+	must(t, err)
+	defer unix.Munmap(mem)
+	mem[0] = 1
+	time.Sleep(aSecond + 4*aTick) // or it is compared for being so new
+	s := from(t, src)
+	s.Landed = time.Now()
+	send(t, s, dst, nil)
+	mem[1] = 2
+	time.Sleep(4 * aTick)
+	s.Still, s.Landed = true, time.Now()
+	send(t, s, dst, map[Inode]bool{is(t, second): true})
+	same(t, src, dst)
+}
+
+// In a file system that lives in memory, a program maps a file for a moment, reads it, writes to it, and is gone before anybody looks.
+// No time changes.
+func TestMappedForAMomentInMemory(t *testing.T) {
+	src, err := os.MkdirTemp("/dev/shm", "transplant")
+	must(t, err)
+	defer os.RemoveAll(src)
+	dst, path := t.TempDir(), filepath.Join(src, "segment")
+	must(t, os.WriteFile(path, make([]byte, 2*block), 0o600))
+	time.Sleep(aSecond + 4*aTick)
+	s := from(t, src)
+	s.Landed = time.Now()
+	send(t, s, dst, nil)
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	must(t, err)
+	mem, err := unix.Mmap(int(f.Fd()), 0, 2*block, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
+	must(t, err)
+	mem[1] = mem[0] + 7
+	must(t, unix.Munmap(mem))
+	must(t, f.Close())
+	s.Still, s.Landed = true, time.Now()
+	if sent := send(t, s, dst, nil); sent.Bytes != block {
+		t.Errorf("%d bytes were sent for one that was written", sent.Bytes)
+	}
+	same(t, src, dst)
+}
+
+// Something has changed in a file, and nothing that is looked at says so. That should not happen. Who does not want to rely on it has
+// all files read again, and is told.
+func TestDoubt(t *testing.T) {
+	src := t.TempDir()
+	path := filepath.Join(src, "file")
+	must(t, os.WriteFile(path, bytes.Repeat([]byte("old "), block), 0o600))
+	must(t, os.WriteFile(filepath.Join(src, "other"), []byte("as it was"), 0o600))
+	time.Sleep(aSecond + 4*aTick)
+	for _, doubt := range []bool{false, true} {
+		dst := t.TempDir()
+		s := from(t, src)
+		s.Landed = time.Now()
+		send(t, s, dst, nil)
+		f, err := os.OpenFile(path, os.O_RDWR, 0)
+		must(t, err)
+		_, err = f.WriteAt(fmt.Appendf(nil, "doubt %v", doubt), 2*block)
+		must(t, err)
+		must(t, f.Close())
+		var st unix.Stat_t
+		must(t, unix.Stat(path, &st))
+		s.known[0]["file"].ctime = st.Ctim.Nano() // so it seems to have been looked at after that
+		s.known[0]["file"].sure = st.Ctim.Nano() + 1
+		s.Still, s.Doubt = true, doubt
+		sent := send(t, s, dst, nil)
+		if now, _ := os.ReadFile(filepath.Join(dst, "file")); bytes.Contains(now, []byte("doubt")) != doubt {
+			t.Errorf("with doubt %v, the copy has what was written: %v", doubt, !doubt)
+		}
+		if doubt != slices.Equal(sent.Missed, []string{path}) || !doubt && sent.Missed != nil {
+			t.Errorf("with doubt %v it says that it had missed %q", doubt, sent.Missed)
+		}
 	}
 }
 
@@ -414,6 +504,63 @@ func TestLargeFilesAreFollowed(t *testing.T) {
 	}
 }
 
+// Two disks can each have a file with the same number, and a directory can be in the container twice. What is written to one of them has
+// to reach every copy that it belongs to, though the kernel only tells the number.
+func TestSameNumberTwice(t *testing.T) {
+	src, one, two := t.TempDir(), t.TempDir(), t.TempDir()
+	path := filepath.Join(src, "table")
+	must(t, os.WriteFile(path, bytes.Repeat([]byte("old page"), 40<<20/8), 0o600))
+	seen, err := Follow("transplant_test")
+	if err != nil {
+		if os.Getenv("GITHUB_ACTIONS") != "" && os.Getuid() == 0 {
+			t.Fatal(err)
+		}
+		t.Skip("no tracing here: ", err)
+	}
+	defer seen.Close()
+	first, err := Open(src)
+	must(t, err)
+	second, err := Open(src)
+	must(t, err)
+	s := NewSender(first, second)
+	s.Seen = seen
+	pass := func() (sent Sent) {
+		t.Helper()
+		var wire bytes.Buffer
+		sent, err := s.Pass(&wire, nil)
+		must(t, err)
+		must(t, Receive(&wire, []string{one, two}))
+		return sent
+	}
+	pass()
+	for i := range 3 {
+		f, err := os.OpenFile(path, os.O_RDWR, 0)
+		must(t, err)
+		_, err = f.WriteAt(fmt.Appendf(nil, "new page %d", i), int64(3+i)*block)
+		must(t, err)
+		must(t, f.Close())
+		s.Still = i == 2
+		sent := pass()
+		same(t, src, one)
+		same(t, src, two)
+		if ok := s.known[0]["table"].followed; ok && sent.Read > 2*(batch+block) {
+			t.Errorf("it read %d bytes again", sent.Read)
+		}
+	}
+}
+
+func TestTheSameNumberOnTwoDisks(t *testing.T) {
+	here, there := owner{0, Inode{1, 77}}, owner{1, Inode{2, 77}}
+	f := &Follower{files: map[uint64]map[owner]*written{77: {here: {blocks: map[int64]bool{}}, there: {blocks: map[int64]bool{}}}}, err: nil}
+	must(t, f.note("py-1 [002] d..1. 971.0: writeback_dirty_folio: bdi 253:0: ino=77 index=17"))
+	for _, o := range []owner{here, there} { // the first that takes them leaves the other its own
+		if !f.touched(o) || !f.files[77][o].blocks[4] {
+			t.Errorf("%v has not heard of it", o)
+		}
+		f.files[77][o] = &written{blocks: map[int64]bool{}}
+	}
+}
+
 // A file grows just after the pass has looked at it. What is new has to be written to the disk as well, or nobody hears of it
 // when it is written once more.
 func TestGrownSinceItWasLookedAt(t *testing.T) {
@@ -436,19 +583,20 @@ func TestGrownSinceItWasLookedAt(t *testing.T) {
 	s.Seen = seen
 	var looked unix.Stat_t
 	must(t, unix.Fstat(int(f.Fd()), &looked))
-	must(t, seen.add(looked.Ino))
+	of := owner{0, Inode{uint64(looked.Dev), looked.Ino}}
+	must(t, seen.add(of))
 	grow := func() {
 		_, err := f.WriteAt(bytes.Repeat([]byte{2}, block), size)
 		must(t, err)
 	}
 	grow()
-	now := &known{}
+	now := &known{Inode: of.Inode}
 	(&pass{Sender: s}).follow(f, &looked, now)
 	if !now.followed {
 		t.Fatal("it is not followed")
 	}
 	grow()
-	if blocks, ok := seen.take(looked.Ino); !ok || !blocks[size/block] {
+	if blocks, ok := seen.take(of); !ok || !blocks[size/block] {
 		t.Fatalf("written to again, but it hears only of %v, %v", blocks, ok)
 	}
 }
@@ -462,7 +610,7 @@ func TestChangesThatOnlyBegin(t *testing.T) {
 		"py-1 [002] d..1. 971.0: writeback_dirty_folio: bdi 253:0: ino=77 index=17":                              false,
 	} {
 		w := &written{blocks: map[int64]bool{}}
-		must(t, (&Follower{files: map[uint64]*written{77: w}}).note(line))
+		must(t, (&Follower{files: map[uint64]map[owner]*written{77: {owner{}: w}}}).note(line))
 		if got := w.again != nil && w.again.all == w.all && w.again.blocks[1] == w.blocks[1]; got != want {
 			t.Errorf("%s\n\tcounts for the next pass too: %v", line, got)
 		}
@@ -486,13 +634,14 @@ func TestNote(t *testing.T) {
 		"py-1 [001] ..... 971.0: ext4_something_new: dev 253,1 ino 77":                                                                           "error",
 		"CPU:3 [LOST 12 EVENTS]": "error",
 	} {
-		f := &Follower{files: map[uint64]*written{77: {blocks: map[int64]bool{}}}}
+		w := &written{blocks: map[int64]bool{}}
+		f := &Follower{files: map[uint64]map[owner]*written{77: {owner{}: w}}}
 		err := f.note(line)
 		var got []string
-		for _, b := range slices.Sorted(maps.Keys(f.files[77].blocks)) {
+		for _, b := range slices.Sorted(maps.Keys(w.blocks)) {
 			got = append(got, fmt.Sprint(b))
 		}
-		if f.files[77].all {
+		if w.all {
 			got = []string{"all"}
 		}
 		if err != nil {

@@ -19,10 +19,12 @@ import (
 	"transplant/internal/wire"
 )
 
+func (s *state) freezer() string { return filepath.Join("/sys/fs/cgroup", s.Cgroup, "cgroup.freeze") }
+
 // frozen does something with each socket of the container, which stands still meanwhile, for some milliseconds: a program
 // that used a socket just then would be told that it cannot.
 func (a *agent) frozen(do func(pid, number string, fd int)) error {
-	freezer := filepath.Join("/sys/fs/cgroup", a.state.Cgroup, "cgroup.freeze")
+	freezer := a.state.freezer()
 	if was, err := os.ReadFile(freezer); err != nil {
 		return err
 	} else if strings.TrimSpace(string(was)) == "0" {

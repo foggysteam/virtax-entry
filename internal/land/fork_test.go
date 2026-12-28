@@ -194,6 +194,98 @@ func TestClientsWhileTheNetworkIsMade(t *testing.T) {
 	}
 }
 
+// Somebody on the machine's network knows the container's address, and sends what is for it to the machine. That must not lead to a port
+// that was never published. The way out, and the way to a published one, stay open.
+func TestNobodyComesInToAFork(t *testing.T) {
+	if os.Getuid() != 0 {
+		t.Skip("needs root")
+	}
+	const host, stranger, own, theirs = "forktest", "forkstranger", "192.0.2.10", "192.0.2.11"
+	if at := os.Getenv("FORKTEST_ASK"); at != "" {
+		if err := asked(at); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	if os.Getenv("FORKTEST") == "" {
+		script := fmt.Sprintf("netns add %[1]s\nnetns add %[2]s\nnetns add %[3]s\nlink add out netns %[1]s type veth peer name eth0 netns %[3]s\n", host, netns, stranger)
+		for _, ns := range []string{host, netns, stranger} {
+			defer run.Out(t.Context(), "ip", "netns", "del", ns)
+		}
+		if _, err := run.In(t.Context(), script, "ip", "-batch", "-"); err != nil {
+			t.Fatal(err)
+		}
+		for where, what := range map[string]string{
+			host:     "addr add " + own + "/24 dev out\nlink set out up\nlink set lo up\n",
+			stranger: "addr add " + theirs + "/24 dev eth0\nlink set eth0 up\nlink set lo up\nroute add 10.94.0.0/24 via " + own + "\n",
+			netns:    "link set lo up\n",
+		} {
+			if _, err := run.In(t.Context(), what, "ip", "-n", where, "-batch", "-"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cmd := exec.CommandContext(t.Context(), "ip", "netns", "exec", host, os.Args[0], "-test.run", "^"+t.Name()+"$")
+		cmd.Env = append(os.Environ(), "FORKTEST=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		return
+	}
+	var public, private net.Listener
+	if err := inside(func() (err error) {
+		public, err = net.Listen("tcp4", ":0")
+		if err == nil {
+			private, err = net.Listen("tcp4", ":0")
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	echo := func(c net.Conn) { go io.Copy(c, c) }
+	go everyone(public, echo)
+	go everyone(private, echo)
+	port := func(l net.Listener) int { return l.Addr().(*net.TCPAddr).Port }
+	a := &agent{ports: map[int]net.Listener{}, state: &state{Released: true, Fork: true, Prepare: wire.Prepare{Machine: own, Ports: []int{port(public)}, Private: []int{port(private)},
+		Nets: []wire.Net{{Name: "eth0", MAC: "02:00:00:00:00:02", Address: "10.94.0.2/24", Gateway: "10.94.0.1", GatewayMAC: "02:00:00:00:00:01", MTU: 1400, Routes: []wire.Route{{To: "default", Via: "10.94.0.1"}}}}}}}
+	defer a.shutPorts()
+	if err := a.ownNetwork(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.openPorts(); err != nil {
+		t.Fatal(err)
+	}
+	ask := func(ip string, l net.Listener) error {
+		cmd := exec.CommandContext(t.Context(), "timeout", "3", "ip", "netns", "exec", stranger, os.Args[0], "-test.run", "^"+t.Name()+"$")
+		cmd.Env = append(os.Environ(), "FORKTEST_ASK="+net.JoinHostPort(ip, strconv.Itoa(port(l))))
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("%w: %s", err, out)
+		}
+		return nil
+	}
+	if err := ask(own, public); err != nil {
+		t.Error("the published port:", err)
+	}
+	if ask(own, private) == nil {
+		t.Error("the private port answers at the machine's address")
+	}
+	if ask("10.94.0.2", private) == nil || ask("10.94.0.2", public) == nil {
+		t.Error("somebody comes in at the container's own address")
+	}
+	if err := inside(func() error {
+		_, err := run.Out(t.Context(), "ping", "-c1", "-W2", theirs)
+		return err
+	}); err != nil {
+		t.Error("the way out:", err)
+	}
+	if _, err := run.Out(t.Context(), "ip", "addr", "flush", "dev", "out"); err != nil {
+		t.Fatal(err)
+	}
+	if at := ownAddress(); at != "" { // for a moment it has none. The gateway of the container's network is there, but that is not its own
+		t.Error("it takes this for its address:", at)
+	}
+}
+
 // spoiler puts something in front of these programs that lets one of the next calls with "-" for input fail, the first, second or third.
 func spoiler(t *testing.T, programs ...string) func(which int) {
 	dir := t.TempDir()

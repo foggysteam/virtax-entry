@@ -1,6 +1,6 @@
 # Load on real programs, each through its own protocol and without a client library, so that nothing reconnects behind the
 # test's back. Every connection is opened once. Starts on its own, reads "mark" and "end" like test/clients.py, and judges.
-#   load.py postgres|redis|chat|echo|shared|maps HOST
+#   load.py postgres|redis|chat|echo|shared|maps|quick HOST
 import base64, json, os, random, socket, struct, sys, threading, time
 
 kind, host = sys.argv[1], sys.argv[2]
@@ -358,7 +358,7 @@ def shared(places="32768 shared pages", asked="writes by processes that ended"):
 
 
 {"postgres": postgres, "redis": redis, "chat": chat, "echo": echo, "shared": shared,
- "maps": lambda: shared("128 files", "answers")}[kind]()
+ "maps": lambda: shared("128 files", "answers"), "quick": lambda: shared("128 files", "answers")}[kind]()
 for word in sys.stdin:
     if word.strip() == "mark":
         with lock:

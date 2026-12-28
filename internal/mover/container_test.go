@@ -2,6 +2,7 @@ package mover
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -91,7 +92,8 @@ func TestLimitsOfNow(t *testing.T) {
 		`{}`: file,
 		`{"Memory":0,"PidsLimit":null,"CpusetCpus":""}`:                                                          file,
 		`{"Memory":200,"MemorySwap":-1,"NanoCpus":1500000000,"CpuShares":700,"CpusetCpus":"0-1","PidsLimit":-1}`: `{"linux":{"resources":{"memory":{"limit":200,"swap":-1},"cpu":{"shares":700,"quota":150000,"period":100000,"cpus":"0-1"},"pids":{"limit":-1},"blockIO":{"throttleReadIOPSDevice":[{"rate":7}]}}},"root":{"path":"r"}}`,
-		`{"MemoryReservation":50,"CpuQuota":70000,"CpuPeriod":200000,"PidsLimit":11,"BlkioWeight":300}`:          `{"linux":{"resources":{"memory":{"limit":100,"swap":9223372036854771712,"reservation":50},"cpu":{"shares":512,"quota":70000,"period":200000},"pids":{"limit":11},"blockIO":{"weight":300,"throttleReadIOPSDevice":[{"rate":7}]}}},"root":{"path":"r"}}`,
+		`{"PidsLimit":0}`: `{"linux":{"resources":{"memory":{"limit":100,"swap":9223372036854771712},"cpu":{"shares":512,"quota":50000,"period":100000},"pids":{"limit":-1},"blockIO":{"throttleReadIOPSDevice":[{"rate":7}]}}},"root":{"path":"r"}}`, // docker update --pids-limit -1
+		`{"MemoryReservation":50,"CpuQuota":70000,"CpuPeriod":200000,"PidsLimit":11,"BlkioWeight":300}`: `{"linux":{"resources":{"memory":{"limit":100,"swap":9223372036854771712,"reservation":50},"cpu":{"shares":512,"quota":70000,"period":200000},"pids":{"limit":11},"blockIO":{"weight":300,"throttleReadIOPSDevice":[{"rate":7}]}}},"root":{"path":"r"}}`,
 	} {
 		var i inspected
 		if err := json.Unmarshal([]byte(`{"HostConfig":`+now+`}`), &i); err != nil {
@@ -107,6 +109,33 @@ func TestLimitsOfNow(t *testing.T) {
 	}
 	if got, err := (limits{Memory: 5}).into([]byte(`{}`)); err != nil || string(got) != `{"linux":{"resources":{"memory":{"limit":5}}}}` {
 		t.Errorf("%s %v", got, err)
+	}
+}
+
+// Volumes are named by where they are, and not by how they were asked for.
+func TestPlacesOfMounts(t *testing.T) {
+	got, err := inPlace([]byte(`{"mounts":[{"destination":"/var/run/x","type":"bind","source":"/a"},{"destination":"/var/run/x","type":"tmpfs"},{"destination":"/b","type":"bind"}],"n":9223372036854771712}`),
+		map[string]string{"/var/run/x": "/run/x", "/b": "/b"})
+	if want := `{"mounts":[{"destination":"/run/x","type":"bind","source":"/a"},{"destination":"/var/run/x","type":"tmpfs"},{"destination":"/b","type":"bind"}],"n":9223372036854771712}`; err != nil || tidy(t, string(got)) != tidy(t, want) {
+		t.Errorf("%s %v", got, err)
+	}
+	if os.Getuid() != 0 {
+		t.Skip("needs root")
+	}
+	dir := t.TempDir()
+	odd := filepath.Join(dir, "with a space")
+	if err := errors.Join(os.Mkdir(odd, 0o700), os.Symlink("with a space", filepath.Join(dir, "link")), unix.Mount("none", odd, "tmpfs", 0, "")); err != nil {
+		t.Skip("cannot mount here: ", err)
+	}
+	defer unix.Unmount(odd, 0)
+	c := &container{PID: os.Getpid()}
+	for path, want := range map[string]string{odd: odd, filepath.Join(dir, "link"): odd, "/": "/"} {
+		if at, err := c.mountedAt(path); err != nil || at != want {
+			t.Errorf("%s is at %q: %v", path, at, err)
+		}
+	}
+	if at, err := c.mountedAt(filepath.Join(dir, "nothing")); err == nil {
+		t.Errorf("what is not there is at %q", at)
 	}
 }
 

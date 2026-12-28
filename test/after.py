@@ -62,6 +62,12 @@ check(int(sh("docker logs odd")) > 2 and r.returncode == 1 and "io_uring" in r.s
 sh("docker rm -f odd; docker run -d --name odd --network container:ledger python:3.13-alpine sleep 9999")
 r = run("move", "ledger", *a.flags)
 check(r.returncode == 1 and "the container odd is in its network" in r.stderr, f"nobody is left behind without a network: {r.stderr.strip()[-150:]}")
+for share, where in ("pid", "among its processes"), ("ipc", "in its memory segments"):
+    sh("docker rm -f lends odd; docker run -d --name lends --ipc shareable python:3.13-alpine sleep 9999")
+    sh(f"docker run -d --name odd --{share} container:lends python:3.13-alpine sleep 9999")
+    r = run("move", "lends", *a.flags)
+    check(r.returncode == 1 and f"the container odd is {where}" in r.stderr, f"nobody is left behind by --{share}: {r.stderr.strip()[-150:]}")
+sh("docker rm -f lends")
 sh("docker rm -f odd; docker network create --ipv6 six && docker run -d --name odd --network six python:3.13-alpine sleep 9999")
 r = run("move", "odd", *a.flags)
 check(r.returncode == 1 and "IPv6" in r.stderr, f"refused with IPv6: {r.stderr.strip()[-150:]}")

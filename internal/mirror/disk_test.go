@@ -167,10 +167,10 @@ func TestDisk(t *testing.T) {
 
 func TestShown(t *testing.T) {
 	for line, want := range map[string][]uint64{
-		" transplant-3344  [002] .....  971.017975: at_1f_x: (security_file_ioctl+0x0/0x90) what=1953524852 which=77 v0=3\n":                                          {77, 3},
-		" which=9 v0=1-12  [002] d.h1.  971.017975: at_1f_x: (security_file_ioctl+0x0/0x90) what=1953524852 which=9223372036854775807 v0=18446744073709551615 v1=0\n": {9223372036854775807, 18446744073709551615, 0},
-		" transplant-3344  [002] .....  971.017975: at_1f_x: (security_file_ioctl+0x0/0x90) what=1953524852 which=77 v0=(fault)\n":                                    nil,
-		" transplant-3344  [002] .....  971.017975: at_1f_x: (security_file_ioctl+0x0/0x90) what=1953524852 which=77 v0=1 v2=1\n":                                     nil,
+		" transplant-3344  [002] .....  971.017975: at_1f_x: (security_task_prctl+0x0/0x90) what=1953524852 which=77 v0=3\n":                                          {77, 3},
+		" which=9 v0=1-12  [002] d.h1.  971.017975: at_1f_x: (security_task_prctl+0x0/0x90) what=1953524852 which=9223372036854775807 v0=18446744073709551615 v1=0\n": {9223372036854775807, 18446744073709551615, 0},
+		" transplant-3344  [002] .....  971.017975: at_1f_x: (security_task_prctl+0x0/0x90) what=1953524852 which=77 v0=(fault)\n":                                    nil,
+		" transplant-3344  [002] .....  971.017975: at_1f_x: (security_task_prctl+0x0/0x90) what=1953524852 which=77 v0=1 v2=1\n":                                     nil,
 		"CPU:1 [LOST 12 EVENTS]\n": nil,
 	} {
 		question, values, ok := shown(line)
@@ -181,8 +181,8 @@ func TestShown(t *testing.T) {
 }
 
 func TestEventsOf(t *testing.T) {
-	list := "p:transplant/ring_transplant_12 security_inode_getattr first=+1($arg1):u64\np:transplant/at_1f_transplant_12 security_file_ioctl\n" +
-		"p:transplant/at_1f_transplant_13 security_file_ioctl\np:mine/ring_transplant_12 do_exit\nr4:kprobes/other vfs_read\n"
+	list := "p:transplant/ring_transplant_12 security_inode_getattr first=+1($arg1):u64\np:transplant/at_1f_transplant_12 security_task_prctl\n" +
+		"p:transplant/at_1f_transplant_13 security_task_prctl\np:mine/ring_transplant_12 do_exit\nr4:kprobes/other vfs_read\n"
 	if got := eventsOf(list, "transplant_12"); !slices.Equal(got, []string{"transplant/ring_transplant_12", "transplant/at_1f_transplant_12"}) {
 		t.Errorf("%q", got)
 	}

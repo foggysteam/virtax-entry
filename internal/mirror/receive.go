@@ -26,6 +26,7 @@ func Receive(r io.Reader, roots []string) error {
 		mtime int64
 	}
 	var dirs []stamp // their times are set last, because filling a directory changes them
+	kept := map[string]bool{}
 	for {
 		var e entry
 		if err := in.Decode(&e); err != nil {
@@ -43,6 +44,13 @@ func Receive(r io.Reader, roots []string) error {
 			return fmt.Errorf("refused the path %q of tree %d", e.Path, e.Tree)
 		}
 		path := filepath.Join(roots[e.Tree], e.Path)
+		// A link that is made anew changes the time of a directory in which nothing has changed on the other side.
+		if in := filepath.Dir(path); path != roots[e.Tree] && !kept[in] {
+			var st unix.Stat_t
+			if kept[in] = true; unix.Lstat(in, &st) == nil {
+				dirs = append(dirs, stamp{in, st.Mtim.Nano()})
+			}
+		}
 		var err error
 		switch e.Op {
 		case opDir:
@@ -55,7 +63,7 @@ func Receive(r io.Reader, roots []string) error {
 			if err == nil {
 				err = own(path, e)
 			}
-			dirs = append(dirs, stamp{path, e.MTime})
+			dirs, kept[path] = append(dirs, stamp{path, e.MTime}), true
 		case opFile:
 			// Its old content stays until the end, because a block that did not change is not sent. Not even the size that
 			// the sender saw first may cut it: a program that writes the file anew makes it empty for a moment.

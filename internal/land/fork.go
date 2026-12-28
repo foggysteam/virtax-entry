@@ -111,14 +111,20 @@ func (a *agent) sure(to net.Addr) {
 }
 
 func ownAddress() string {
-	all, err := net.InterfaceAddrs()
+	devices, err := net.Interfaces()
 	if err != nil {
 		return ""
 	}
-	for _, x := range all {
-		n, ok := x.(*net.IPNet)
-		if ok && n.IP.To4() != nil && !n.IP.IsLoopback() && !strings.HasPrefix(n.IP.String(), "169.254.") {
-			return n.IP.String()
+	for _, d := range devices {
+		if strings.HasPrefix(d.Name, "fk") {
+			continue // the container's gateway is there, see ownNetwork
+		}
+		all, _ := d.Addrs()
+		for _, x := range all {
+			n, ok := x.(*net.IPNet)
+			if ok && n.IP.To4() != nil && !n.IP.IsLoopback() && !strings.HasPrefix(n.IP.String(), "169.254.") {
+				return n.IP.String()
+			}
 		}
 	}
 	return ""
@@ -185,6 +191,9 @@ func (a *agent) ownNetwork(ctx context.Context) error {
 		}
 	}
 	var outside, rules strings.Builder
+	// This machine passes on what the container sends. Nobody on the machine's network may come in by that way: they would find the ports
+	// that were never published. Who comes to a published one comes to this machine itself, which asks the container.
+	rules.WriteString("  chain closed { type filter hook forward priority 0; oifname \"fk*\" iifname != \"fk*\" ct state != { established, related } drop; }\n")
 	for i, n := range s.Nets {
 		fmt.Fprintf(&outside, "link add fk%d mtu %d type veth peer name %s mtu %d netns %s\n", i, n.MTU, n.Name, n.MTU, netns)
 		if n.GatewayMAC != "" {

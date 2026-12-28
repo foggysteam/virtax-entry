@@ -95,7 +95,7 @@ type move struct {
 	agent  wire.Client
 	files  *mirror.Sender
 	disk   *mirror.Disk
-	mapped map[mirror.Place]bool
+	mapped map[mirror.Inode]bool
 	still  bool      // the container stands still, or soon will
 	held   time.Time // since when it does
 	r      Result
@@ -147,7 +147,7 @@ func Move(ctx context.Context, o Options) (*Result, error) {
 		return nil, err
 	}
 	if !o.Fork {
-		if err := c.lendsNetwork(ctx); err != nil {
+		if err := c.lends(ctx); err != nil {
 			return nil, err
 		}
 	}
@@ -166,12 +166,13 @@ func Move(ctx context.Context, o Options) (*Result, error) {
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("%s: %w", c.Name, err), c.remove())
 	}
-	m := &move{Options: o, c: c, files: mirror.NewSender(trees...), mapped: map[mirror.Place]bool{}}
+	m := &move{Options: o, c: c, files: mirror.NewSender(trees...), mapped: map[mirror.Inode]bool{}}
 	m.j = &journal{Container: *c, Boot: bootID(), Mover: os.Getpid(), Since: Started(os.Getpid())}
 	if err := m.j.write(); err != nil { // before there is anything that somebody would have to clean up
 		return nil, errors.Join(err, c.remove())
 	}
-	if os.Getenv("TRANSPLANT_FOLLOW") == "no" { // to measure what it is good for
+	m.files.Doubt = os.Getenv("TRANSPLANT_DOUBT") == "yes" // for the tests: the last pass trusts nothing that saves it from reading a file
+	if os.Getenv("TRANSPLANT_FOLLOW") == "no" {            // to measure what it is good for
 	} else if seen, err := mirror.Follow(c.table()); err == nil {
 		m.files.Seen = seen
 	}
@@ -591,6 +592,9 @@ func (m *move) sendFiles(ctx context.Context) error {
 	close(done)
 	if err = errors.Join(err, <-looked); err != nil {
 		return err
+	}
+	if len(sent.Missed) > 0 {
+		return fmt.Errorf("these had changed, and nothing had told of it: %s", strings.Join(sent.Missed, ", "))
 	}
 	m.r.FilesBytes, m.r.FilesRead, m.r.FilesWhole = append(m.r.FilesBytes, sent.Bytes), append(m.r.FilesRead, sent.Read), sent.Whole
 	return nil

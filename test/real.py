@@ -19,6 +19,8 @@ APPS = {
     "echo": ("python:3.13-alpine", "5300/udp", f"-v {here}/apps/echo.py:/echo.py:ro", "python -u /echo.py", "grep -q :14B4 /proc/net/udp"),
     "shared": ("python:3.13-alpine", 5400, f"-v {here}/apps/shared.py:/shared.py:ro", "python -u /shared.py", "grep -q :1518 /proc/net/tcp"),
     "maps": ("python:3.13-alpine", 5400, f"-v {here}/apps/maps.py:/maps.py:ro", "python -u /maps.py", "grep -q :1518 /proc/net/tcp"),
+    # Its files are in memory, on a volume whose place is called /run/quick in there: /var/run is a link.
+    "quick": ("python:3.13-alpine", 5400, f"-v {here}/apps/maps.py:/maps.py:ro --mount type=volume,src=real-quick,dst=/var/run/quick,volume-driver=local,volume-opt=type=tmpfs,volume-opt=device=tmpfs", "python -u /maps.py /var/run/quick", "grep -q :1518 /proc/net/tcp"),
 }
 
 failed = 0
@@ -27,7 +29,7 @@ for name, (image, port, options, command, ready) in APPS.items():
         continue
     for _ in range(a.times):
         outside()
-        sh(f"docker rm -fv {name}; docker volume rm real-pg real-redis", check=False)
+        sh(f"docker rm -fv {name}; docker volume rm real-pg real-redis real-quick", check=False)
         sh(f"docker run -d --name {name} -p {str(port).partition('/')[0]}:{port} {options} {image} {command}")
         for _ in range(150):
             if subprocess.run(f"docker exec {name} {ready}", shell=True, capture_output=True).returncode == 0:

@@ -59,7 +59,8 @@ type inspected struct {
 	}
 }
 
-// limits are what docker update can change while a container runs. Zero is for what was never asked for.
+// limits are what docker update can change while a container runs. Zero is for what was never asked for. Only of the number of processes
+// it means that there is no limit any more, and Docker leaves it out if it was never asked for.
 type limits struct {
 	Memory, MemorySwap, MemoryReservation    int64
 	NanoCpus, CpuQuota, CpuPeriod, CpuShares int64
@@ -103,8 +104,10 @@ func (l limits) into(raw []byte) ([]byte, error) {
 	if l.CpusetCpus != "" {
 		part(resources, "cpu")["cpus"] = l.CpusetCpus
 	}
-	if l.PidsLimit != nil && *l.PidsLimit != 0 {
-		set("pids", "limit", max(*l.PidsLimit, -1))
+	if l.PidsLimit != nil && *l.PidsLimit > 0 {
+		set("pids", "limit", *l.PidsLimit)
+	} else if l.PidsLimit != nil {
+		set("pids", "limit", -1)
 	}
 	set("blockIO", "weight", int64(l.BlkioWeight))
 	return json.Marshal(c)

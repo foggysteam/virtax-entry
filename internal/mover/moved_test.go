@@ -509,6 +509,26 @@ func TestMachineStartedAgainBeforeRelease(t *testing.T) {
 	}
 }
 
+// This host's disk is full. The original has to wait for the journal only if the machine could say later on that the copy was released.
+func TestTakenBackWithAFullDisk(t *testing.T) {
+	for _, released := range []bool{false, true} {
+		d := newDocker(t, true)
+		j, v, a := committed(t, d)
+		a.says["status"] = wire.Status{Released: released, Move: "themark"}
+		a.says["release"] = errors.New("no way")
+		if released { // it was, just before it ended, and is up again. Nobody has heard it
+			v.keep(map[string][]thing{"machine": {{ID: "mch_1", Phase: "stopped", Labels: map[string]string{"transplant": "themark"}}}})
+		}
+		if err := os.Mkdir(filepath.Join(j.Container.dir(), "journal.json.new"), 0o700); err != nil { // so nothing can be written there
+			t.Fatal(err)
+		}
+		err := Recover(t.Context(), j.Container.dir(), t.Logf)
+		if who := j.Container.gate(t); released != (err != nil) || released == (who == "") || !d.running() {
+			t.Errorf("released %v: the gate says %q, and that the original runs is %v, %v", released, who, d.running(), err)
+		}
+	}
+}
+
 // Tidy looks at a list of notes, and by the time it comes to the last of them, that one's maker is done.
 func TestTidyAndAFinishedFork(t *testing.T) {
 	keepsJournalsIn(t)

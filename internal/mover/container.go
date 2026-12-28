@@ -1,6 +1,7 @@
 package mover
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -240,18 +241,38 @@ func overlap(a, b string) bool {
 	return in(a, b) || in(b, a)
 }
 
-// lendsNetwork finds a running container that is in this one's network (network_mode: service:NAME). It would stay behind without any.
-func (c *container) lendsNetwork(ctx context.Context) error {
+// lends finds a running container that lives in this one's network (network_mode: service:NAME), or among its processes or in its memory
+// segments. It would stay behind without them.
+func (c *container) lends(ctx context.Context) error {
 	var others []struct {
-		Names      []string
-		HostConfig struct{ NetworkMode string }
+		ID    string `json:"Id"`
+		Names []string
 	}
 	if err := engine(ctx, "GET", "/containers/json", nil, &others); err != nil {
 		return err
 	}
+	names := map[string]bool{}
 	for _, o := range others {
-		if of, ok := strings.CutPrefix(o.HostConfig.NetworkMode, "container:"); ok && (of == c.ID || of == c.Name) {
-			return fmt.Errorf("%s cannot move: the container %s is in its network, and would stay behind without one", c.Name, strings.TrimPrefix(strings.Join(o.Names, " "), "/"))
+		for _, name := range o.Names {
+			names[strings.TrimPrefix(name, "/")] = true
+		}
+	}
+	for _, o := range others {
+		i, err := inspect(ctx, o.ID)
+		if errors.Is(err, errNotThere) {
+			continue
+		} else if err != nil {
+			return err
+		}
+		for _, in := range []struct{ mode, where, what string }{
+			{i.HostConfig.NetworkMode, "in its network", "one"},
+			{i.HostConfig.PidMode, "among its processes", "them"},
+			{i.HostConfig.IpcMode, "in its memory segments", "them"},
+		} {
+			// Docker takes a name before the beginning of a number.
+			if of, ok := strings.CutPrefix(in.mode, "container:"); ok && (of == c.ID || of == c.Name || of != "" && strings.HasPrefix(c.ID, of) && !names[of]) {
+				return fmt.Errorf("%s cannot move: the container %s is %s, and would stay behind without %s", c.Name, strings.TrimPrefix(i.Name, "/"), in.where, in.what)
+			}
 		}
 	}
 	return nil
@@ -353,6 +374,7 @@ func (c *container) readBundle(now limits) error {
 	if raw, err = now.into(raw); err != nil {
 		return err
 	}
+	places := map[string]string{}
 	for _, ns := range s.Linux.Namespaces {
 		if ns.Type == "user" {
 			return errors.New("it runs in a user namespace, which this tool does not carry over yet")
@@ -365,7 +387,7 @@ func (c *container) readBundle(now limits) error {
 	if !filepath.IsAbs(root) {
 		root = filepath.Join(filepath.Dir(found), root)
 	}
-	c.Spec, c.Masked = raw, s.Linux.MaskedPaths
+	c.Masked = s.Linux.MaskedPaths
 	c.Trees, c.Sources = []wire.Tree{{At: "/"}}, []string{root}
 	for _, m := range s.Mounts {
 		if m.Type != "bind" {
@@ -378,7 +400,13 @@ func (c *container) readBundle(now limits) error {
 		if !st.IsDir() && !st.Mode().IsRegular() {
 			return fmt.Errorf("%s is mounted into it, which is not a file or a directory but something of this host", m.Source)
 		}
-		t := wire.Tree{At: m.Destination}
+		// By where it is, and not by how it was asked for: /var/run is a link to /run in most images.
+		at, err := c.mountedAt(m.Destination)
+		if err != nil {
+			return err
+		}
+		places[m.Destination] = at
+		t := wire.Tree{At: at}
 		var fs unix.Statfs_t
 		if err := unix.Statfs(m.Source, &fs); err != nil {
 			return err
@@ -387,6 +415,9 @@ func (c *container) readBundle(now limits) error {
 			t.Memory = max(1<<20, int64(fs.Blocks)*fs.Bsize)
 		}
 		c.Trees, c.Sources = append(c.Trees, t), append(c.Sources, m.Source)
+	}
+	if c.Spec, err = inPlace(raw, places); err != nil {
+		return err
 	}
 	group, err := os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", c.PID))
 	if err != nil {
@@ -398,6 +429,60 @@ func (c *container) readBundle(now limits) error {
 	}
 	c.Cgroup = path
 	return nil
+}
+
+// mountedAt says where in the container something is that was to be mounted there.
+func (c *container) mountedAt(path string) (string, error) {
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/mountinfo", c.PID))
+	if err != nil {
+		return "", err
+	}
+	at := map[string]string{} // of each mount, by its number
+	for line := range strings.Lines(string(raw)) {
+		if f := strings.Fields(line); len(f) > 4 {
+			at[f[0]] = strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`).Replace(f[4])
+			if at[f[0]] == path {
+				return path, nil
+			}
+		}
+	}
+	root, err := unix.Open(fmt.Sprintf("/proc/%d/root", c.PID), unix.O_PATH|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return "", err
+	}
+	defer unix.Close(root)
+	fd, err := unix.Openat2(root, path, &unix.OpenHow{Flags: unix.O_PATH | unix.O_CLOEXEC, Resolve: unix.RESOLVE_IN_ROOT})
+	if err != nil {
+		return "", fmt.Errorf("%s in the container: %w", path, err)
+	}
+	defer unix.Close(fd)
+	var st unix.Statx_t
+	if err := unix.Statx(fd, "", unix.AT_EMPTY_PATH, unix.STATX_MNT_ID, &st); err != nil {
+		return "", err
+	}
+	if found := at[fmt.Sprint(st.Mnt_id)]; found != "" && found != "/" {
+		return found, nil
+	}
+	return "", fmt.Errorf("%s in the container is not what was mounted there", path)
+}
+
+// inPlace names the mounts in the runtime's description by where they are.
+func inPlace(raw []byte, places map[string]string) ([]byte, error) {
+	var c map[string]any
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.UseNumber()
+	if err := d.Decode(&c); err != nil {
+		return nil, err
+	}
+	mounts, _ := c["mounts"].([]any)
+	for _, m := range mounts {
+		mount, _ := m.(map[string]any)
+		to, _ := mount["destination"].(string)
+		if at := places[to]; at != "" && mount["type"] == "bind" {
+			mount["destination"] = at
+		}
+	}
+	return json.Marshal(c)
 }
 
 type device struct {
@@ -567,13 +652,14 @@ func (c *container) strangers() ([]string, error) {
 	return found, nil
 }
 
-// mapped lists the files that some process can write through a shared mapping. Such writes change no time stamp.
-func (c *container) mapped() (map[mirror.Place]bool, error) {
+// mapped lists the files that some process can write through a shared mapping. Such writes change no time stamp. It asks for the file
+// itself and not for its name: that can be one of several, or be gone while another one is still there.
+func (c *container) mapped() (map[mirror.Inode]bool, error) {
 	pids, err := c.processes()
 	if err != nil {
 		return nil, err
 	}
-	found := map[mirror.Place]bool{}
+	found := map[mirror.Inode]bool{}
 	for _, pid := range pids {
 		raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/maps", pid))
 		if err != nil {
@@ -584,25 +670,20 @@ func (c *container) mapped() (map[mirror.Place]bool, error) {
 			if len(f) < 6 || len(f[1]) < 4 || f[1][1] != 'w' || f[1][3] != 's' {
 				continue
 			}
-			if path := strings.TrimLeft(f[5], " "); strings.HasPrefix(path, "/") {
-				found[c.place(path)] = true
+			from, to, _ := strings.Cut(f[0], "-")
+			var st unix.Stat_t
+			err := unix.Stat(fmt.Sprintf("/proc/%d/map_files/%s-%s", pid, strings.TrimLeft(from, "0"), strings.TrimLeft(to, "0")), &st)
+			if err == unix.ENOENT { // it is mapped elsewhere by now, or together with what was next to it
+				err = unix.Stat(fmt.Sprintf("/proc/%d/root%s", pid, strings.TrimLeft(f[5], " ")), &st)
+			}
+			if err == nil {
+				found[mirror.Inode{Dev: uint64(st.Dev), Ino: st.Ino}] = true
+			} else if err != unix.ENOENT && err != unix.ESRCH && err != unix.ENOTDIR { // it has just given that up. If it was there for long, another look has found it
+				return nil, fmt.Errorf("a file that process %d can write through its memory: %w", pid, err)
 			}
 		}
 	}
 	return found, nil
-}
-
-// place says in which tree a path is that the container sees.
-func (c *container) place(path string) mirror.Place {
-	best, at := 0, ""
-	for i, t := range c.Trees {
-		rel, err := filepath.Rel(t.At, path)
-		if err == nil && filepath.IsLocal(rel) && len(t.At) > len(at) {
-			best, at = i, t.At
-		}
-	}
-	rel, _ := filepath.Rel(at, path)
-	return mirror.Place{Tree: best, Path: rel}
 }
 
 // settle waits until everything the container has written to its connections is acknowledged, but not longer than most.

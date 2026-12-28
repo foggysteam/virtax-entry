@@ -27,7 +27,6 @@ import (
 type Disk struct {
 	at, name string // its directory in tracefs, and what the names of its events end with
 	pipe     *os.File
-	null     *os.File
 	next     uint64              // the number of the next question
 	list     uint64              // where a ring has its list
 	cpus     []uint64            // where each processor has its own part of the kernel's memory
@@ -93,9 +92,6 @@ func (d *Disk) open(of []int, cpus []int) error {
 		return err
 	}
 	d.pipe = os.NewFile(uintptr(fd), "trace_pipe")
-	if d.null, err = os.Open(os.DevNull); err != nil {
-		return err
-	}
 	var where []string
 	for _, cpu := range cpus {
 		where = append(where, fmt.Sprintf("@__per_cpu_offset+%d", 8*cpu))
@@ -110,9 +106,6 @@ func (d *Disk) open(of []int, cpus []int) error {
 func (d *Disk) Close() {
 	if d.pipe != nil {
 		d.pipe.Close()
-	}
-	if d.null != nil {
-		d.null.Close()
 	}
 	forgetDisk(d.name)
 }
@@ -151,9 +144,10 @@ func (d *Disk) question(places []string) (questions []uint64, err error) {
 	for some := range slices.Chunk(places, parts) {
 		q := d.next
 		d.next++
-		// Each ioctl passes here, with its number and its argument.
+		// Each prctl passes here, with its number and its argument. Programs do that when they begin a thread, and hardly ever else. So
+		// it costs this server nothing to listen there for the whole move.
 		event := fmt.Sprintf("at_%x_%s", q&0xffff, d.name)
-		line := fmt.Sprintf("p:%s/%s security_file_ioctl what=$arg2:u32 which=$arg3:u64", group, event)
+		line := fmt.Sprintf("p:%s/%s security_task_prctl what=$arg1:u32 which=$arg2:u64", group, event)
 		for i, place := range some {
 			line += fmt.Sprintf(" v%d=%s:u64", i, place)
 		}
@@ -175,8 +169,8 @@ func (d *Disk) question(places []string) (questions []uint64, err error) {
 // ask gives what is in those places now.
 func (d *Disk) ask(questions []uint64) (values []uint64, err error) {
 	for _, q := range questions {
-		// No file knows this ioctl, so it does nothing but to pass where the kernel's tracing listens.
-		if _, _, e := unix.Syscall(unix.SYS_IOCTL, d.null.Fd(), show, uintptr(q)); e != unix.ENOTTY && e != unix.EINVAL && e != 0 {
+		// The kernel does not know this one, so it does nothing but to pass where its tracing listens.
+		if _, _, e := unix.Syscall(unix.SYS_PRCTL, show, uintptr(q), 0); e != unix.EINVAL {
 			return nil, e
 		}
 	}
@@ -291,7 +285,7 @@ func (d *Disk) Busy(rings []Ring) (busy int, err error) {
 
 // shown understands a line such as
 //
-//	transplant-3344  [002] .....  971.017975: at_1f_transplant_0123: (security_file_ioctl+0x0/0x90) what=1953524852 which=77 v0=1 v1=0
+//	transplant-3344  [002] .....  971.017975: at_1f_transplant_0123: (security_task_prctl+0x0/0x90) what=1953524852 which=77 v0=1 v1=0
 func shown(line string) (question uint64, values []uint64, ok bool) {
 	i := strings.LastIndex(line, " which=")
 	if i < 0 {
