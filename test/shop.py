@@ -119,7 +119,8 @@ def restart():
 outside()
 outsiders = subprocess.Popen(["ip", "netns", "exec", "outside", "python3", "-u", "-c", CUSTOMERS], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 if a.part == "first":
-    sh(f"{COMPOSE} down -v; {COMPOSE} up -d --build --wait", check=False)
+    sh(f"{COMPOSE} down -v", check=False)
+    sh(f"{COMPOSE} up -d --build --wait")
     before = web()
     address = addresses()["shop-db-1"]
     customers("buy")

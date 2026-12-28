@@ -62,6 +62,9 @@ if sys.argv[1] == "power":
             drop(m["id"])
 
 parts = {"restart": ("services", "asleep", "judge"), "shop": ("first", "second", "last")}.get(sys.argv[1], ())
+if sys.argv[1] == "shop":
+    r = old("DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends docker-compose-v2 docker-buildx >/dev/null && docker compose version")
+    check(r.returncode == 0, f"the old host has docker compose: {(r.stdout + r.stderr).strip()[-300:]}")
 for part in parts:
     before = boot()
     r = old(f"python3 -u test/{sys.argv[1]}.py {part}")
