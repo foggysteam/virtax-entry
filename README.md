@@ -2,28 +2,28 @@
 
 Moves a running Docker container into a [virtax](https://virtax.dev) machine without restarting it. It is the same processes, with the same memory and the same open connections, but from then on in a microVM with a kernel of its own. There you can fork it, put it to sleep until somebody needs it, and take it back to an earlier moment, while its clients stay connected.
 
-It is for whoever has a Postgres, a Redis or another service with memory and long connections in plain Docker, wants it in virtax, and does not want to plan a night for that. Nothing has to be prepared: the container was started by `docker run` or `docker compose up`, the image knows nothing about it, and clients keep the address and port that they have. In the move below no payment took longer than 0.58 seconds.
+It is for whoever has a Postgres, a Redis or another service with memory and long connections in plain Docker, wants it in virtax, and does not want to plan a night for that. Nothing has to be prepared: the container was started by `docker run` or `docker compose up`, the image knows nothing about it, and clients keep the address and port that they have. In the move below no payment took longer than 0.52 seconds.
 
 ```
 $ transplant move transplant-demo-db-1
-   1.55s  machine transplant-demo-db-1-4ebc49 at 10.127.234.227, kernel 6.18.66
-   7.93s  files: 461 MiB while it runs
-   9.15s  memory, round 1: 140 MiB, with a stop of 85 ms
+   1.50s  machine transplant-demo-db-1-9c047c at 10.127.238.240, kernel 6.18.66
+  14.57s  files: 463 MiB while it runs
+  15.46s  memory, round 1: 145 MiB, with a stop of 71 ms
           ...
-   9.66s  memory, round 4: 8.0 MiB, with a stop of 73 ms
-  10.38s  moved: 18 processes, held still for 567 ms
-ok    the same Postgres, never restarted, now on the kernel of machine mch_48bb2f005223c788d981
-ok    psql is still in its open transaction: server process 101, transaction 1499
+  15.89s  memory, round 4: 8.0 MiB, with a stop of 60 ms
+  16.97s  moved: 18 processes, held still for 509 ms
+ok    the same Postgres, never restarted, now on the kernel of machine mch_4a310b3539060716689f
+ok    psql is still in its open transaction: server process 101, transaction 1502
 ok    and commits it: "written before the move"
 ok    no connection broke, and no payment failed
-ok    the shop had 17857 payments confirmed, and the database has exactly as many: none lost, none made twice
+ok    the shop had 21484 payments confirmed, and the database has exactly as many: none lost, none made twice
 
 $ transplant sleep transplant-demo-db-1
-   3.27s  transplant-demo-db-1 sleeps, after 3.3 s, with 1 connection open. The first packet that says anything wakes it
-ok    psql asks something, which wakes it, and has its answer from server process 101 after 0.4 s
+   6.23s  transplant-demo-db-1 sleeps, after 6.2 s, with 1 connection open. The first packet that says anything wakes it
+ok    psql asks something, which wakes it, and has its answer from server process 101 after 0.3 s
 ```
 
-That is cut from [a run](https://github.com/foggysteam/virtax-entry/actions/runs/52363525887) of [the demo](demo/run.sh). A shop made 300 payments a second into this Postgres all the while.
+That is cut from [a run](https://github.com/foggysteam/virtax-entry/actions/runs/52391194100) of [the demo](demo/run.sh). A shop made 300 payments a second into this Postgres all the while.
 
 ```
               the Docker host                                   a virtax worker (the same server, or another one)
@@ -44,7 +44,7 @@ clients  -->  an address of its own, once you want to be rid of the Docker host
 
 **What is hard about it:**
 
-- **Exactly one copy may answer, whatever fails.** One transaction in the old host's kernel is the commit, and a note on the machine's disk decides when a power cut takes that kernel away. In the [tests](MEASURED.md#killed-at-every-moment) it was killed or stopped 331 times, at each of its 12 steps, at random moments, and by cutting the power. Each time exactly one copy went on, the right one, and nothing was lost or done twice.
+- **Exactly one copy may answer, whatever fails.** One transaction in the old host's kernel is the commit, and a note on the machine's disk decides when a power cut takes that kernel away. In the [tests](MEASURED.md#killed-at-every-moment) it was killed or stopped 339 times, at each of its 12 steps, at random moments, and by cutting the power. Each time exactly one copy went on, the right one, and nothing was lost or done twice.
 - **No client may notice.** While nobody can answer, packets wait in the kernel instead of being lost, and new connections wait outside.
 - **The other side has another kernel**, and CRIU, which writes down processes and makes them again, was not made for that, nor for a database with 25 processes that share a gigabyte. It took [eighteen patches](criu/). Now 40 images from Docker Hub move as they are.
 - **A fork wakes up in the middle of the original's life**, with its connections and its secrets, and must never answer its clients. Two walls see to that before the fork itself knows that it is one, and one of them is virtax's own.
@@ -62,7 +62,7 @@ clients  -->  an address of its own, once you want to be rid of the Docker host
 The demo is a compose stack with Postgres, a shop (Postgres's own `pgbench`, 8 connections, each opened once), and an open `psql`:
 
 1. `psql` begins a transaction and leaves it open.
-2. The database is forked straight out of Docker, where it goes on. All tables are dropped in the fork, and the live one keeps its own. The slowest payment meanwhile took 0.74 seconds in the slowest of three runs.
+2. The database is forked straight out of Docker, where it goes on. All tables are dropped in the fork, and the live one keeps its own. The slowest payment meanwhile took 1.07 seconds in the slowest of three runs.
 3. The database moves into a machine while the shop goes on. `psql` is still in its transaction, and commits it.
 4. The shop closes. The payments that it had confirmed and those in the database are the same number.
 5. The database sleeps, with `psql` connected. The next question from `psql` wakes it.
@@ -161,14 +161,14 @@ All of it on GitHub's standard runner, with 4 processors for Docker, virtax, the
 
 | Moved while in use | Stood still for | Longest wait of a client |
 | - | - | - |
-| Postgres 18: transactions, and one that stays open | 0.50 s | 0.55 s |
-| Redis 8: pipelines, blocking pops, a subscriber | 0.28 s | 0.26 s |
-| A WebSocket chat on Node 24 | 0.37 s | 0.35 s |
-| A UDP service, asked 200 times a second | 0.30 s | 0.40 s |
-| 96 MiB of shared memory, written by processes that end at once | 0.40 s | 0.53 s, of which its own work is a part: it reads all 32,768 pages |
-| 2,000 open connections | 0.69 s | not measured |
-| The demo's Postgres, with 300 payments a second | 0.57 s | 0.58 s |
-| Postgres with 1 GiB in its shared buffers, 20 clients | 0.91 s | 0.92 s |
+| Postgres 18: transactions, and one that stays open | 0.54 s | 0.59 s |
+| Redis 8: pipelines, blocking pops, a subscriber | 0.32 s | 0.28 s |
+| A WebSocket chat on Node 24 | 0.32 s | 0.37 s |
+| A UDP service, asked 200 times a second | 0.27 s | 0.26 s |
+| 96 MiB of shared memory, written by processes that end at once | 0.38 s | 1.04 s, of which its own work is a part: it reads all 32,768 pages |
+| 2,000 open connections | 0.96 s | not measured |
+| The demo's Postgres, with 300 payments a second | 0.51 s | 0.52 s |
+| Postgres with 1 GiB in its shared buffers, 20 clients | 0.96 s | 0.97 s |
 
 **Between two real servers** the only numbers so far are from 27 December, with older code and without a log that you could open: two rented machines with 4 processors each. The demo's Postgres stood still for 0.69 seconds there, and one with 4 GiB in its shared buffers for 1.61.
 
