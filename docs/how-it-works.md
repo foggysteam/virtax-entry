@@ -80,4 +80,4 @@ Used, and not mine:
 - [golang.org/x/sys](https://pkg.go.dev/golang.org/x/sys) (BSD-3-Clause), the only library.
 - [virtax](https://github.com/boxd-sh/virtax), through its `vx` program.
 
-Everything else here is under the [MIT licence](../LICENSE).
+Everything else here is under the [Functional Source License](../LICENSE) (FSL-1.1-MIT). Anybody may use, change and pass it on, companies too, except in a commercial product or service that does the same or replaces it. Two years after it was published, each version is under the MIT licence. The versions of 27 and 28 December 2026 before this change were published under MIT, and stay so.
