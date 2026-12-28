@@ -168,8 +168,17 @@ if a.part == "first":
     buys(3, "and after that", broken=4)
     sh("systemctl stop transplant; docker rm -f $(docker ps -aq --filter name=transplant-)")
     was = sh("docker network inspect -f '{{.Id}}' shop_default")
+    asked = time.time()
     r = subprocess.run(f"{COMPOSE} down; systemctl start transplant; {COMPOSE} up -d", shell=True, capture_output=True, text=True)
-    check(stopped() and sh("docker network inspect -f '{{.Id}}' shop_default") != was, f"docker compose down and up: another network, and a new db that is stopped {r.stderr[-150:] if r.returncode else ''}")
+    check(not r.returncode and stopped() and sh("docker network inspect -f '{{.Id}}' shop_default") != was, f"docker compose down and up: another network, and a new db that is stopped {r.stderr[-150:] if r.returncode else ''}")
+    began, ended = 0, 0
+    for e in map(json.loads, sh(f"docker events --since {asked:.3f} --until {time.time():.3f} --format '{{{{json .}}}}'").splitlines()):
+        who = e["Actor"]
+        if e["Type"] == "container" and e["Action"] == "start" and who["Attributes"]["name"] == "shop-db-1":
+            began, new = e["timeNano"], who["ID"]
+        elif began and not ended and e["Type"] == "network" and e["Action"] == "disconnect" and who["Attributes"]["container"] == new:
+            ended = e["timeNano"]
+    check(0 < ended - began < 2e9, f"nobody could reach that new db any more {(ended - began) / 1e6:.0f} ms after its start")
     web()
     customers("buy")  # web itself is another one now, so the customers have to connect to it again first
     time.sleep(0.5)
@@ -222,9 +231,16 @@ if a.part == "second":
             time.sleep(0.2)
             if sh("docker inspect -f '{{.State.Running}}' shop-db-1") == "false":
                 break
-        ran = float(sh("date +%s.%N -d $(docker inspect -f '{{.State.FinishedAt}}' shop-db-1)")) - float(sh("date +%s.%N -d $(docker inspect -f '{{.State.StartedAt}}' shop-db-1)"))
-        check(sh("docker inspect -f '{{.State.Running}}' shop-db-1") == "false" and 0 < ran < 3, f"the old copy is stopped after it ran for {ran:.2f} s: " + how.split(" -f ")[0])
+        check(sh("docker inspect -f '{{.State.Running}}' shop-db-1") == "false", "the old copy is stopped after: " + how.split(" -f ")[0])
         buys(3, "and after that", broken=4)
+    # Who knows of the move says so in the compose file.
+    r = subprocess.run(f"{COMPOSE} -f {here}/apps/shop/moved.yaml down && {COMPOSE} -f {here}/apps/shop/moved.yaml up -d", shell=True, capture_output=True, text=True)
+    check(not r.returncode, f"with db marked as moved, docker compose takes the others down and up: {(r.stdout + r.stderr).strip()[-150:]!r}")
+    web()
+    customers("buy")  # to a new web
+    time.sleep(0.5)
+    customers("stop")
+    buys(3, "and web finds db as before", broken=8)
     now = web()
     kept |= {"orders": now["orders"], "last": now["last"]}
     transplant("sleep shop-db-1")

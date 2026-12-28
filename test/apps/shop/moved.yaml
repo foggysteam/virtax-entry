@@ -1,0 +1,4 @@
+# db has moved, so docker compose leaves it alone: down and up are for the others. They reach it by its name as before.
+services:
+  db: {profiles: [moved]}
+  web: {depends_on: {db: {condition: service_healthy, required: false}}}

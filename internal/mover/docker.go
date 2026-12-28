@@ -35,6 +35,14 @@ type inspected struct {
 		Running, Paused, Restarting bool
 		Pid, ExitCode               int
 		Error                       string
+		StartedAt                   time.Time
+		Health                      struct {
+			Status string
+			Log    []struct {
+				End      time.Time
+				ExitCode int
+			}
+		}
 	}
 	Config struct {
 		Tty          bool

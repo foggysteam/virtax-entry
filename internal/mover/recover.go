@@ -245,7 +245,7 @@ func (j *journal) tend(ctx context.Context, say func(string, ...any)) error {
 		return j.goOnLeaving(ctx, say)
 	}
 	// First, because the rest may have to wait, for virtax or for a network, and nobody may write to the old files meanwhile.
-	there, err := c.keepOut(ctx, j.Machine.Name, say)
+	there, err := c.keepOut(ctx, say)
 	if err != nil {
 		say("%s: %v", c.Name, err)
 		there = true // or not. So nobody takes its place now
@@ -418,8 +418,8 @@ func Look(ctx context.Context) ([]Report, error) {
 		}
 		r := Report{Container: j.Container.Name, Owner: string(who), Step: j.Step, Machine: j.Machine.Name, MachineID: j.Machine.ID, Address: j.Machine.Address}
 		r.Rest = j.Rest
-		if id, name := j.Container.second(ctx); id != "" && who.left() {
-			r.Warning = "another container runs in its place in Docker, with the files from before the move: " + name
+		if i, err := j.Container.second(ctx); err == nil && who.left() {
+			r.Warning = "another container runs in its place in Docker, with the files from before the move: " + strings.TrimPrefix(i.Name, "/")
 		}
 		switch {
 		case j.Back != nil:
@@ -511,7 +511,7 @@ func Free(ctx context.Context, name string, say func(string, ...any)) error {
 		}
 	}
 	triedBefore.Delete(c.ID)
-	if there, err := c.keepOut(ctx, j.Machine.Name, say); err != nil || there {
+	if there, err := c.keepOut(ctx, say); err != nil || there {
 		return err
 	}
 	return c.guardPlace(ctx, say)

@@ -101,6 +101,9 @@ func (c *container) takeAddress(ctx context.Context, l link, say func(string, ..
 		if err != nil {
 			return again, err
 		}
+		if c.replacedBy(i.ID, []string{i.Name}, i.Config.Labels, i.Mounts) { // it has just come, and does not come back
+			return again, c.shutOut(ctx, i, "somebody made another container in its place, "+strings.TrimPrefix(i.Name, "/"), say)
+		}
 		end, name := i.on(l.Network), strings.TrimPrefix(i.Name, "/")
 		if end.IPAMConfig != nil && end.IPAMConfig.IPv4Address != "" {
 			return again, fmt.Errorf("the container %s has its address %s, and asks for it by its own settings", name, l.ip())
@@ -279,25 +282,31 @@ func makeImage(ctx context.Context) (string, error) {
 	return name, nil
 }
 
-// second finds a container that was made anew in this one's place although it has moved, by docker compose for example. The
-// name alone does not make it one: somebody may want to use it for something else.
-func (c *container) second(ctx context.Context) (id, name string) {
+// second finds a container that was made anew in this one's place although it has moved, by docker compose for example.
+func (c *container) second(ctx context.Context) (*inspected, error) {
 	var all []struct {
 		ID     string `json:"Id"`
 		Names  []string
 		Labels map[string]string
 		Mounts []mount
 	}
-	if engine(ctx, "GET", "/containers/json", nil, &all) != nil {
-		return "", ""
+	if err := engine(ctx, "GET", "/containers/json", nil, &all); err != nil {
+		return nil, err
 	}
 	for _, o := range all {
-		same := slices.ContainsFunc(o.Mounts, func(m mount) bool { return m.Source != "" && slices.Contains(c.Sources, m.Source) })
-		if o.ID != c.ID && (c.Service != "" && service(o.Labels) == c.Service || slices.Contains(o.Names, "/"+c.Name) && same) {
-			return o.ID, strings.TrimPrefix(strings.Join(o.Names, " "), "/")
+		if c.replacedBy(o.ID, o.Names, o.Labels, o.Mounts) {
+			if i, err := inspect(ctx, o.ID); err != nil || i.State.Running {
+				return i, err
+			}
 		}
 	}
-	return "", ""
+	return nil, errNotThere
+}
+
+// replacedBy knows such a container. The name alone does not make it one: somebody may want to use it for something else.
+func (c *container) replacedBy(id string, names []string, labels map[string]string, mounts []mount) bool {
+	same := slices.ContainsFunc(mounts, func(m mount) bool { return m.Source != "" && slices.Contains(c.Sources, m.Source) })
+	return id != c.ID && (c.Service != "" && service(labels) == c.Service || slices.Contains(names, "/"+c.Name) && same)
 }
 
 // service is what docker compose knows a container by, if it made it.
@@ -309,35 +318,71 @@ func service(labels map[string]string) string {
 	return labels[compose+"project"] + "/" + labels[compose+"service"] + "/" + labels[compose+"container-number"]
 }
 
-// keepOut stops what may not run in Docker any more: the old copy, if somebody let it run again, and another container in its place.
-// there says that the original keeps its place in Docker itself.
-func (c *container) keepOut(ctx context.Context, machine string, say func(string, ...any)) (there bool, err error) {
+// keepOut keeps from everybody what may not be heard from Docker any more: the old copy, if somebody let it run again, and another
+// container in its place. there says that the original keeps its place in Docker itself.
+func (c *container) keepOut(ctx context.Context, say func(string, ...any)) (there bool, err error) {
 	i, err := inspect(ctx, c.ID)
 	if err != nil && !errors.Is(err, errNotThere) {
 		return false, err
 	}
-	if i.State.Running {
-		if i.State.Pid == c.PID && i.State.Paused {
-			return true, nil
-		} else if i.State.Pid == c.PID {
-			err = pause(ctx, c.ID)
-		} else { // somebody started it again. Its files are from before the move
-			err = engine(ctx, "POST", "/containers/"+c.ID+"/stop?t=2", nil, nil)
-		}
-		if err != nil {
+	switch {
+	case i.State.Running && i.State.Pid != c.PID:
+		return false, c.shutOut(ctx, i, "somebody started the old copy in Docker", say)
+	case i.State.Running && !i.State.Paused:
+		if err := pause(ctx, c.ID); err != nil {
 			return false, fmt.Errorf("the old copy runs again in Docker: %w", err)
 		}
-		say("%s: somebody let the old copy in Docker run again. It is stopped, because %s has moved to machine %s", c.Name, c.Name, machine)
+		say("%s: somebody let the old copy in Docker go on. It is paused again, because %s has moved", c.Name, c.Name)
+		fallthrough
+	case i.State.Running:
 		return true, nil
 	}
-	if id, name := c.second(ctx); id != "" { // whoever writes to it writes to the files from before the move
-		if err := engine(ctx, "POST", "/containers/"+id+"/stop?t=2", nil, nil); err != nil {
-			return false, fmt.Errorf("another container runs in its place in Docker: %s: %w", name, err)
-		}
-		say("%s: somebody made another container in its place, %s, with the files from before the move. It is stopped, because %s has moved to machine %s", c.Name, name, c.Name, machine)
-		triedBefore.Delete(c.ID)
+	if i, err = c.second(ctx); errors.Is(err, errNotThere) {
+		return false, nil
+	} else if err != nil {
+		return false, err
 	}
-	return false, nil
+	return false, c.shutOut(ctx, i, "somebody made another container in its place, "+strings.TrimPrefix(i.Name, "/"), say)
+}
+
+// shutOut is for a container that runs on the files from before the move. Whoever writes to it loses that, so it is off its networks at
+// once. Then it is stopped. But docker compose may wait for it before it starts the rest of the stack, and it can see first that it runs.
+func (c *container) shutOut(ctx context.Context, i *inspected, why string, say func(string, ...any)) error {
+	var off []error
+	for network := range i.NetworkSettings.Networks {
+		if err := engine(ctx, "POST", "/networks/"+network+"/disconnect", map[string]any{"Container": i.ID, "Force": true}, nil); err != nil && !errors.Is(err, errNotThere) {
+			off = append(off, err)
+		}
+	}
+	if len(off) == 0 {
+		triedBefore.Delete(c.ID) // its address and its ports are free now
+	}
+	if len(off) == 0 && service(i.Config.Labels) != "" && i.fresh(time.Now()) && Watched() {
+		say("%s: %s, with the files from before the move. Nobody reaches that one any more, and it is stopped soon", c.Name, why)
+		return nil
+	}
+	if err := engine(ctx, "POST", "/containers/"+i.ID+"/stop?t=2", nil, nil); err != nil {
+		return errors.Join(fmt.Errorf("%s, and it runs on: %w", why, err), errors.Join(off...))
+	}
+	say("%s: %s, with the files from before the move. That one is stopped, because %s has moved", c.Name, why, c.Name)
+	return nil
+}
+
+// fresh says that docker compose may not have seen yet that a container runs, or is healthy if it says so itself.
+func (i *inspected) fresh(now time.Time) bool {
+	since, health := i.State.StartedAt, i.State.Health
+	if health.Status == "starting" {
+		return now.Sub(since) < 2*time.Minute
+	}
+	good := 0
+	for _, check := range slices.Backward(health.Log) {
+		if check.ExitCode != 0 {
+			break
+		}
+		since = check.End
+		good++
+	}
+	return good < 5 && now.Sub(since) < 5*time.Second // Docker keeps no more than five
 }
 
 // guardPlace lets a stand-in take the original's place in Docker. That takes others off the network for a moment, so it is not tried

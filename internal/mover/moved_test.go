@@ -24,8 +24,12 @@ import (
 // fakeDocker takes the place of the Docker engine. It has one network and the old copy, which may run again.
 type fakeDocker struct {
 	sync.Mutex
-	runs   bool
-	events chan struct{}
+	runs    bool
+	off     bool              // its network
+	began   time.Time         // when it started
+	labels  map[string]string // those of docker compose
+	healthy string            // what its own check says
+	events  chan struct{}
 }
 
 func (d *fakeDocker) start() {
@@ -53,13 +57,20 @@ func newDocker(t *testing.T, runs bool) *fakeDocker {
 		d.Lock()
 		defer d.Unlock()
 		switch path := r.URL.Path; {
+		case strings.HasSuffix(path, "/disconnect"):
+			d.off = true
 		case strings.HasPrefix(path, "/networks/"):
 			w.Write([]byte(`{"Id":"0123456789abcdef","Options":{"com.docker.network.bridge.name":"br-tried"},"IPAM":{"Config":[{"Subnet":"198.19.0.0/24"}]}}`))
 		case strings.HasSuffix(path, "/stop"):
 			d.runs = false
 			w.WriteHeader(204)
 		case strings.HasPrefix(path, "/containers/eee"):
-			json.NewEncoder(w).Encode(map[string]any{"Id": strings.Repeat("e", 64), "Name": "/tried", "State": map[string]any{"Running": d.runs, "Pid": 4242}})
+			networks := map[string]any{"tried_default": map[string]any{}}
+			if d.off {
+				networks = nil
+			}
+			json.NewEncoder(w).Encode(map[string]any{"Id": strings.Repeat("e", 64), "Name": "/tried", "Config": map[string]any{"Labels": d.labels}, "NetworkSettings": map[string]any{"Networks": networks},
+				"State": map[string]any{"Running": d.runs, "Pid": 4242, "StartedAt": d.began, "Health": map[string]any{"Status": d.healthy}}})
 		case path == "/containers/json":
 			w.Write([]byte("[]"))
 		default:
@@ -151,6 +162,65 @@ func TestOldCopyWhileThereIsNoWay(t *testing.T) {
 	}
 	if d.running() {
 		t.Error("the old copy runs on")
+	}
+}
+
+// docker compose starts the rest of a stack once the old copy is healthy. Until then it runs on, but nobody reaches it.
+func TestComposeWaitsForTheOldCopy(t *testing.T) {
+	j, _, _ := hasMoved(t, "virtax-try")
+	watch, err := watching(0) // somebody comes back to stop it
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer watch.Close()
+	d := newDocker(t, true)
+	d.began, d.healthy = time.Now(), "starting"
+	d.labels = map[string]string{"com.docker.compose.project": "tried", "com.docker.compose.service": "db", "com.docker.compose.container-number": "1"}
+	look := func() {
+		t.Helper()
+		Recover(t.Context(), j.Container.dir(), t.Logf) // there is no stand-in here to take its place
+	}
+	if look(); !d.off || !d.runs {
+		t.Errorf("it is off its network: %v. It runs: %v", d.off, d.runs)
+	}
+	d.healthy = "healthy"
+	if look(); !d.runs {
+		t.Error("it was stopped before docker compose can have seen it")
+	}
+	d.began = time.Now().Add(-6 * time.Second)
+	if look(); d.runs {
+		t.Error("it runs on")
+	}
+}
+
+func TestFresh(t *testing.T) {
+	now := time.Now()
+	for _, x := range []struct {
+		started int // seconds ago
+		status  string
+		checks  []int // when they ended, seconds ago. Those that failed are negative
+		fresh   bool
+	}{
+		{1, "", nil, true},
+		{6, "", nil, false},
+		{60, "starting", []int{-9, -4}, true},
+		{130, "starting", []int{-9, -4}, false},
+		{60, "healthy", []int{-9, -4, 3}, true},
+		{60, "healthy", []int{-9, 8, 3}, false},
+		{60, "healthy", []int{4, 3, 2, 1, 0}, false}, // it may have been so for long
+		{60, "unhealthy", []int{-9, -4, -1}, false},
+	} {
+		var i inspected
+		i.State.StartedAt, i.State.Health.Status = now.Add(-time.Duration(x.started)*time.Second), x.status
+		for _, ago := range x.checks {
+			i.State.Health.Log = append(i.State.Health.Log, struct {
+				End      time.Time
+				ExitCode int
+			}{now.Add(-time.Duration(max(ago, -ago)) * time.Second), max(-ago, 0)})
+		}
+		if i.fresh(now) != x.fresh {
+			t.Errorf("%+v", x)
+		}
 	}
 }
 
