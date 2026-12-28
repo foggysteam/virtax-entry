@@ -144,7 +144,7 @@ subprocess.run([a.transplant, "drop", "web", *[f["name"] for f in json.loads(for
 
 # The store is made anew, and somebody else has its address by then. The new one counts from 1, and the visitor counts there too.
 counted = get("count").get("count", 0)
-sh("docker rm -f store; docker run -d --name other --network shop redis:8-alpine; docker run -d --name store --network shop redis:8-alpine --save '' --appendonly no")
+sh("docker rm -f store; docker run -d --name other --network shop redis:8-alpine; docker run -d --name store --network shop redis:8-alpine --save '' --appendonly no; until docker exec store redis-cli ping; do sleep 0.05; done")
 r = subprocess.run([a.transplant, "recover"], capture_output=True, text=True)
 moved_to, got, count = sh("docker inspect -f '{{.NetworkSettings.Networks.shop.IPAddress}}' store"), get("find/store").get("found"), get("count")
 check(got == moved_to != found["store"] and 0 < count.get("count", 0) < min(counted, 1000), f"its store was made anew at {moved_to} and not {found['store']}, and it finds the new one: {got} {count} {r.stderr.strip()}")
