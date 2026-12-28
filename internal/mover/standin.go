@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -68,6 +69,11 @@ func (c *container) standIn(ctx context.Context, say func(string, ...any)) error
 	if err != nil || awaited && there {
 		return err
 	}
+	if there { // and does its work but for the ports, so it is made again only if they can be had
+		if err := taken(c.Opened); err != nil {
+			return fmt.Errorf("its ports stay closed for now: %w", err)
+		}
+	}
 	if err := discard(ctx, c.standInName()); err != nil {
 		return err
 	}
@@ -97,6 +103,28 @@ func (c *container) standIn(ctx context.Context, say func(string, ...any)) error
 		say("%s: in Docker the container %s keeps its address, names and ports from now on", c.Name, c.standInName())
 	}
 	return closed
+}
+
+// taken fails if somebody has one of these ports of this host.
+func taken(ports map[string][]binding) error {
+	for port, at := range ports {
+		for _, b := range at {
+			var has io.Closer
+			var err error
+			if where := net.JoinHostPort(b.HostIp, b.HostPort); strings.HasSuffix(port, "/udp") {
+				has, err = net.ListenPacket("udp", where)
+			} else if strings.HasSuffix(port, "/tcp") {
+				has, err = net.Listen("tcp", where)
+			}
+			if errors.Is(err, syscall.EADDRINUSE) {
+				return err
+			}
+			if err == nil && has != nil {
+				has.Close()
+			}
+		}
+	}
+	return nil
 }
 
 // awaited says whether docker compose has just made one of its networks, and has not had the time to start its stack. It fails if one
@@ -406,23 +434,33 @@ func (c *container) shutOut(ctx context.Context, i *inspected, why string, say f
 	return nil
 }
 
-// guardPlace lets a stand-in take the original's place in Docker. That takes others off the network for a moment, so it is not tried
-// all the time. If there is no network, it takes nobody off.
+// guardPlace lets a stand-in take the original's place in Docker. That takes others off the network for a moment, so if it fails it is
+// tried again soon, because somebody may only have been quicker, and then less and less often. If there is no network, it takes nobody off.
 func (c *container) guardPlace(ctx context.Context, say func(string, ...any)) error {
-	if wait, tried := triedBefore.Load(c.ID); tried && time.Now().Before(wait.(time.Time)) {
+	last, _ := triedBefore.Load(c.ID)
+	before, _ := last.(attempt)
+	if time.Now().Before(before.again) {
 		return nil
 	}
 	placing.Lock()
 	defer placing.Unlock()
 	err := c.standIn(ctx, say)
-	if err != nil && !errors.Is(err, errNotThere) {
-		triedBefore.Store(c.ID, time.Now().Add(5*time.Minute))
+	if err == nil || errors.Is(err, errNotThere) {
+		triedBefore.Delete(c.ID)
+		return err
 	}
+	wait := min(max(4*before.wait, 4*time.Second), 5*time.Minute)
+	triedBefore.Store(c.ID, attempt{time.Now().Add(wait), wait})
 	return err
 }
 
+type attempt struct {
+	again time.Time
+	wait  time.Duration
+}
+
 var (
-	triedBefore sync.Map     // by container, when to try again
+	triedBefore sync.Map     // by container, the last attempt, if it failed
 	shutOutAt   sync.Map     // by container, when another one was last found in its place
 	runsUntil   atomic.Int64 // when the last of those is to be stopped, so somebody has to be there then
 	placing     sync.Mutex   // on Docker's own bridge two stand-ins at once would take each other's address

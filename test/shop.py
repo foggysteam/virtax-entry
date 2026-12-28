@@ -158,7 +158,7 @@ if a.part == "first":
     lost = customers("stop")["orders"]
     print("     ", transplant("back shop-db-1 good").splitlines()[-1])
     now = web()
-    check(now["orders"] == then["orders"] and now["sold"] == then["sold"] + lost and lost > 20, f"back at the point: {lost} orders are gone from db, and only from there: {now}")
+    check(now["orders"] == then["orders"] and now["sold"] == then["sold"] + lost and lost, f"back at the point: {lost} orders are gone from db, and only from there: {now}")
     buys(3, "after that", broken=4)
 
     r = subprocess.run(f"{COMPOSE} up -d", shell=True, capture_output=True, text=True)

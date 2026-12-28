@@ -310,14 +310,26 @@ func placed(networks ...string) *container {
 func TestPortsOpenLater(t *testing.T) {
 	c, e := placed("net_a"), &fakeEngine{portTaken: true}
 	e.serve(t, c)
+	somebody, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer somebody.Close()
+	_, port, _ := net.SplitHostPort(somebody.Addr().String())
+	c.Opened = map[string][]binding{"5432/tcp": {{HostIp: "127.0.0.1", HostPort: port}}}
 	if err := c.guardPlace(t.Context(), t.Logf); err == nil || !e.there {
 		t.Errorf("the stand-in is there: %v. %v", e.there, err)
 	}
-	e.portTaken = false
 	if c.guardPlace(t.Context(), t.Logf); e.tried != 1 {
 		t.Error("it tries again at each look")
 	}
-	triedBefore.Delete(c.ID) // five minutes later
+	triedBefore.Delete(c.ID) // some time later
+	if err := c.guardPlace(t.Context(), t.Logf); err == nil || !e.there || e.tried != 1 {
+		t.Errorf("a stand-in that works was made again for a port that is still taken: %d. %v", e.tried, err)
+	}
+	e.portTaken = false
+	somebody.Close()
+	triedBefore.Delete(c.ID)
 	if err := c.guardPlace(t.Context(), t.Logf); err != nil || !e.there || !e.ports {
 		t.Errorf("the port is free, and the stand-in has it: %v. %v", e.ports, err)
 	}

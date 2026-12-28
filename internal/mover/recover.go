@@ -425,7 +425,7 @@ func Look(ctx context.Context) ([]Report, error) {
 		}
 		r := Report{Container: j.Container.Name, Owner: string(who), Step: j.Step, Machine: j.Machine.Name, MachineID: j.Machine.ID, Address: j.Machine.Address}
 		r.Rest = j.Rest
-		if i, err := j.Container.second(ctx); err == nil && who.left() {
+		if i, err := j.Container.second(ctx); err == nil && who.left() && len(i.NetworkSettings.Networks) > 0 {
 			r.Warning = "another container runs in its place in Docker, with the files from before the move: " + strings.TrimPrefix(i.Name, "/")
 		}
 		switch {
