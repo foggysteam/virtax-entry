@@ -528,7 +528,7 @@ func TestAWriteThatLandsLate(t *testing.T) {
 
 	// Once it is known that all writes until now have landed, only what has changed since is compared again. If the kernel has written
 	// the page to the disk in between, the second store did change the time, and that has to be a moment ago as well.
-	time.Sleep(2 * aTick)
+	time.Sleep(aSecond + 2*aTick)
 	s.Landed = time.Now()
 	if sent := send(t, s, dst, nil); sent.Read != 6*block {
 		t.Errorf("read %d bytes", sent.Read)
@@ -541,6 +541,30 @@ func TestAWriteThatLandsLate(t *testing.T) {
 	if sent := send(t, s, dst, nil); sent.Read != 3 {
 		t.Errorf("read %d bytes, and the last write may not have landed", sent.Read)
 	}
+	same(t, src, dst)
+}
+
+// A program maps a file for less than a second, and writes to one page twice. The second time changes no time stamp. Nobody has seen the
+// mapping, because it is not looked for that often. So the file has to be compared again, also when all writes are known to have landed.
+func TestAShortMapping(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	path := filepath.Join(src, "f")
+	must(t, os.WriteFile(path, make([]byte, 2*block), 0o600))
+	time.Sleep(aSecond + aTick)
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	must(t, err)
+	defer f.Close()
+	mem, err := unix.Mmap(int(f.Fd()), 0, 2*block, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
+	must(t, err)
+	mem[1] = 1
+	time.Sleep(4 * aTick)
+	s := from(t, src)
+	s.Landed = time.Now()
+	send(t, s, dst, nil)
+	mem[2] = 2
+	must(t, unix.Munmap(mem))
+	s.Still, s.Landed = true, time.Now()
+	send(t, s, dst, nil)
 	same(t, src, dst)
 }
 

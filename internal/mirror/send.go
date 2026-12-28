@@ -16,11 +16,15 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// A write changes the file's times when it begins, and its content some time later: on a slow disk, seconds later. And a file
-// written twice within one tick of the kernel's clock keeps one change time. So a file that changed this shortly before it was
-// looked at is compared again in the next pass, whatever its times say.
+// A write changes the file's times when it begins, and its content some time later: on a slow disk, seconds later. So a file that
+// changed this shortly before it was looked at is compared again in the next pass, whatever its times say.
+//
+// If it is known until when all writes have landed, that is not needed for older ones. But a file written twice within one tick of
+// the kernel's clock keeps one change time. And whoever looks for files that are written through a mapping relies on it that one which
+// is there for less than a second cannot hide anything, see mover.sendFiles.
 const (
 	tooRecent = 30 * time.Second
+	aSecond   = time.Second
 	aTick     = 50 * time.Millisecond
 )
 
@@ -152,7 +156,7 @@ func (p *pass) named(path string) string { return filepath.Join(p.Trees[p.tree].
 func (p *pass) visit(dir int, name, path string) error {
 	sure := time.Now().Add(-tooRecent).UnixNano()
 	if !p.Landed.IsZero() {
-		sure = p.Landed.Add(-aTick).UnixNano()
+		sure = min(p.Landed.Add(-aTick).UnixNano(), time.Now().Add(-aSecond).UnixNano())
 	}
 	var st unix.Stat_t
 	if err := unix.Fstatat(dir, name, &st, unix.AT_SYMLINK_NOFOLLOW|unix.AT_EMPTY_PATH); err != nil {

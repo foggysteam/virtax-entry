@@ -330,7 +330,13 @@ func (m *move) run(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			return m.sendFiles(ctx)
+			passes, err := m.sendWritten(ctx)
+			if err != nil || passes == 1 {
+				return err
+			}
+			last++ // that took a while, and the program has written to its memory too
+			_, err = m.sendRound(ctx, last-1)
+			return err
 		})
 		if err != nil {
 			return err
@@ -596,19 +602,42 @@ const (
 	page       = 4096
 	fewPages   = 8 << 20 / page // not worth another round
 	mostRounds = 8
+	fewWritten = 32 << 20 // to its files, and so not worth another pass
+	mostPasses = 5
 )
 
 // sendMemory copies the memory while the container runs, then again what it wrote meanwhile, until a round is small or does
 // not get smaller. It returns the number of the round that is left for the pause.
+// sendWritten sends what was written to the files since the last time. While that goes on, a busy database writes more. So it does it
+// again, as long as there is much less each time, and says how often.
+func (m *move) sendWritten(ctx context.Context) (passes int, err error) {
+	for passes = 1; ; passes++ {
+		if err := m.sendFiles(ctx); err != nil {
+			return passes, err
+		}
+		sent := m.r.FilesBytes
+		if now, before := sent[len(sent)-1], sent[len(sent)-2]; now <= fewWritten || now > before*3/4 || passes == mostPasses {
+			return passes, nil
+		}
+	}
+}
+
+func (m *move) sendRound(ctx context.Context, round int) (ckpt.Dumped, error) {
+	d, err := m.dump(ctx, round, false)
+	if err == nil {
+		m.r.Rounds = append(m.r.Rounds, Round{d.Pages, float64(d.FrozenUS) / 1000})
+		m.Say("memory, round %d: %s, with a stop of %.0f ms", round+1, size(int64(d.Pages)*page), float64(d.FrozenUS)/1000)
+	}
+	return d, err
+}
+
 func (m *move) sendMemory(ctx context.Context) (int, error) {
 	before, topped := ckpt.Dumped{}, false
 	for round := 0; ; round++ {
-		d, err := m.dump(ctx, round, false)
+		d, err := m.sendRound(ctx, round)
 		if err != nil {
 			return 0, err
 		}
-		m.r.Rounds = append(m.r.Rounds, Round{d.Pages, float64(d.FrozenUS) / 1000})
-		m.Say("memory, round %d: %s, with a stop of %.0f ms", round+1, size(int64(d.Pages)*page), float64(d.FrozenUS)/1000)
 		if d.Pages <= fewPages || round+1 >= mostRounds || round > 0 && d.Pages > before.Pages*3/4 {
 			if topped {
 				return round + 1, nil
