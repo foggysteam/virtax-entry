@@ -126,30 +126,34 @@ func TestDisk(t *testing.T) {
 					must(t, err)
 					list = []*iocb{{op: uint16(how.op), fd: uint32(fd)}}
 				}
-				a.submit(t, list...)
-				if how.closed == 1 {
-					must(t, unix.Close(fd))
-				}
-				began, noted := time.Now(), 0
-				for {
+				find := func() Ring {
 					r, err := d.Ring(os.Getpid(), a.at)
 					must(t, err)
 					if r.Waits {
 						t.Fatal("it waits for no connection")
 					}
+					return r
+				}
+				r := find() // before that, because it takes some milliseconds, and a fast disk is done by then
+				a.submit(t, list...)
+				if how.closed == 1 {
+					must(t, unix.Close(fd))
+				}
+				for began, noted := time.Now(), 0; ; r = find() {
 					n, err := d.Busy([]Ring{r, r}) // twice the same is once
 					must(t, err)
-					if noted += a.ended(t); n == 0 {
-						break
-					} else if n > len(list) {
+					if noted += a.ended(t); n > len(list) {
 						t.Fatalf("%d of %d requests are under way", n, len(list))
+					} else if n > 0 {
+						most = max(most, n)
+						continue
 					}
-					most = max(most, n)
+					if noted != len(list) {
+						t.Errorf("nothing is under way any more, and %d of %d requests have been noted", noted, len(list))
+					}
+					t.Logf("%d of %d were under way, for %v", most, len(list), time.Since(began))
+					break
 				}
-				if noted != len(list) {
-					t.Errorf("nothing is under way any more, and %d of %d requests have been noted", noted, len(list))
-				}
-				t.Logf("%d of %d were under way, for %v", most, len(list), time.Since(began))
 				if how.closed == 0 {
 					must(t, unix.Close(fd))
 				}
