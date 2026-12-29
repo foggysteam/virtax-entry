@@ -440,14 +440,13 @@ def swapped():
         sh("fallocate -l 1G /swap-for-this && chmod 600 /swap-for-this && mkswap /swap-for-this && swapon /swap-for-this")
     program = """
 import hashlib, os, socket
-mib, all = 1 << 20, bytearray(90 << 20)
-for i in range(90): all[i * mib:(i + 1) * mib] = os.urandom(mib)
+all = [os.urandom(1 << 20) for _ in range(90)]
 c = socket.create_server(('', 7000)).accept()[0]
 for line in c.makefile():
-    c.sendall(f"{os.uname().release} {hashlib.sha1(all).hexdigest()} {open('/sys/fs/cgroup/memory.max').read()}".encode())
+    c.sendall(f"{os.uname().release} {hashlib.sha1(b''.join(hashlib.sha1(x).digest() for x in all)).hexdigest()} {open('/sys/fs/cgroup/memory.max').read()}".encode())
 """
     sh("docker rm -f swapped", check=False)
-    subprocess.run(["docker", "run", "-d", "--name", "swapped", "--memory", "64m", "python:3.13-alpine", "python", "-uc", program], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(["docker", "run", "-d", "--name", "swapped", "--memory", "64m", "--memory-swap", "256m", "python:3.13-alpine", "python", "-uc", program], check=True, stdout=subprocess.DEVNULL)
     c = None
     for _ in range(60):
         time.sleep(0.5)
@@ -456,6 +455,8 @@ for line in c.makefile():
             break
         except OSError:
             pass
+    if not c:
+        return check(False, f"the program with swap does not even run here: {sh('docker logs swapped 2>&1; docker inspect -f {{.State}} swapped', check=False)[-300:]}")
     c.settimeout(60)
 
     def ask():
@@ -466,8 +467,8 @@ for line in c.makefile():
     out = int(sh(f"cat /sys/fs/cgroup/system.slice/docker-{inspect('swapped', '.Id')}.scope/memory.swap.current")) >> 20
     r = run("move", "swapped")
     after = ask() if r.returncode == 0 else [host, "", ""]
-    check(out > 20 and before[2] == str(64 << 20) and after[0] != host and after[1] == before[1] and after[2] == str(128 << 20),
-          f"a container with {out} MiB in swap moves, and all of it is right: it may have {int(after[2] or 0) >> 20} MiB of memory there, and had 64 and as much swap {r.said[-3:] if r.returncode else ''}")
+    check(out > 20 and before[2] == str(64 << 20) and after[0] != host and after[1] == before[1] and after[2] == str(256 << 20),
+          f"a container with {out} MiB in swap moves, and all of it is right: it may have {int(after[2] or 0) >> 20} MiB of memory there, and had 64 MiB and 192 of swap {r.said[-3:] if r.returncode else ''}")
     gone()
     sh("docker rm -f swapped")
 
