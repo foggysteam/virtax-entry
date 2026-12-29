@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"os"
@@ -166,7 +167,7 @@ func examine(ctx context.Context, name string, copyShared bool) (*container, err
 	if err != nil {
 		return nil, err
 	}
-	raw, _ := os.ReadFile(filepath.Join("/sys/fs/cgroup", c.Cgroup, "memory.stat"))
+	raw, _ := os.ReadFile(filepath.Join(cgroups, c.Cgroup, "memory.stat"))
 	var own int64
 	for _, line := range strings.Split(string(raw), "\n") {
 		name, value, _ := strings.Cut(line, " ")
@@ -179,18 +180,69 @@ func examine(ctx context.Context, name string, copyShared bool) (*container, err
 		}
 	}
 	alone, swapped := anonymous(pids)
-	if raw, err := os.ReadFile(filepath.Join("/sys/fs/cgroup", c.Cgroup, "memory.swap.current")); err == nil {
-		all, _ := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
-		c.Shared += max(0, all-swapped)
+	var out int64
+	if raw, err := os.ReadFile(filepath.Join(cgroups, c.Cgroup, "memory.swap.current")); err == nil {
+		out, _ = strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+		c.Shared += max(0, out-swapped)
 	}
 	c.Memory = c.Shared + max(own, alone) + swapped
-	c.Spec, err = withoutSwap(c.Spec, c.Memory+c.Memory/16)
-	return c, err
+	if c.Spec, err = roomier(c.Spec, c.Memory, max(0, alone-own)+max(0, swapped-out), len(pids)); err != nil {
+		return nil, err
+	}
+	return c, c.fits()
 }
 
-// withoutSwap is for a machine, which has no disk to swap to. If what the container holds does not fit into the memory that it may have, a part
-// of it was on this host's disk. In the machine all of it is in memory, so there it may have as much memory as it may have of both here.
-func withoutSwap(spec []byte, holds int64) ([]byte, error) {
+// fits says whether the kernel lets CRIU copy the container. CRIU holds every page of a process in memory until all of them are on their way, also
+// those that were on this host's disk. If that is more than the container may have, the kernel ends the program, and it is the original that
+// ends then. So this is asked before each round.
+func (c *container) fits() error {
+	// The groups above it may have a limit too.
+	for at := filepath.Join(cgroups, c.Cgroup); len(at) > len(cgroups); at = filepath.Dir(at) {
+		number := func(name string) int64 { // 0 also for "max", and if there is no such file
+			raw, _ := os.ReadFile(filepath.Join(at, name))
+			n, _ := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+			return n
+		}
+		stat := map[string]int64{}
+		raw, _ := os.ReadFile(filepath.Join(at, "memory.stat"))
+		for line := range strings.Lines(string(raw)) {
+			name, value, _ := strings.Cut(strings.TrimSpace(line), " ")
+			stat[name], _ = strconv.ParseInt(value, 10, 64)
+		}
+		out := number("memory.swap.current") - stat["swapcached"]
+		if out <= 0 {
+			continue // it all fits already, and CRIU itself takes next to nothing
+		}
+		most, needs := number("memory.max"), stat["anon"]+stat["shmem"]+stat["kernel"]-stat["slab_reclaimable"]+out+4<<20
+		if most > 0 && needs > most {
+			enough := needs>>20 + 1
+			how := fmt.Sprintf("docker update --memory %dm --memory-swap %dm %s", enough, max(enough, (most+number("memory.swap.max"))>>20), c.Name)
+			if at != filepath.Join(cgroups, c.Cgroup) {
+				how = "the limit is in " + at
+			}
+			return fmt.Errorf("while %s is copied, all of its memory has to be in memory at once, and %s of it is in swap. That takes %s, and it may have %s. Beyond that the kernel would end it. So give it more first: %s", c.Name, size(out), size(needs), size(most), how)
+		}
+		if free := available(); free > 0 && out > free*3/4 {
+			return fmt.Errorf("while %s is copied, all of its memory has to be in memory at once, and %s of it is in swap. This host has only %s free", c.Name, size(out), size(free))
+		}
+	}
+	return nil
+}
+
+var cgroups = "/sys/fs/cgroup"
+
+// available is how much memory this host can give without swapping, or 0.
+func available() (kib int64) {
+	raw, _ := os.ReadFile("/proc/meminfo")
+	_, after, _ := strings.Cut(string(raw), "MemAvailable:")
+	fmt.Sscan(after, &kib)
+	return kib << 10
+}
+
+// roomier lets the container have more memory in the machine, if what it may have here is too little there. What a process still has in common
+// with the one that it was forked from is there once here, and once for each of them there: that is what it holds more. And CRIU, which makes the
+// processes, does so within the same limit.
+func roomier(spec []byte, holds, more int64, processes int) ([]byte, error) {
 	var c map[string]any
 	d := json.NewDecoder(bytes.NewReader(spec))
 	d.UseNumber()
@@ -200,12 +252,17 @@ func withoutSwap(spec []byte, holds int64) ([]byte, error) {
 	linux, _ := c["linux"].(map[string]any)
 	resources, _ := linux["resources"].(map[string]any)
 	memory, _ := resources["memory"].(map[string]any)
-	limit, _ := strconv.ParseInt(fmt.Sprint(memory["limit"]), 10, 64)
+	most, _ := strconv.ParseInt(fmt.Sprint(memory["limit"]), 10, 64)
 	both, _ := strconv.ParseInt(fmt.Sprint(memory["swap"]), 10, 64) // -1: as much as there is
-	if limit <= 0 || holds <= limit || both >= 0 && both <= limit {
+	room := 4<<20 + int64(processes)<<20/2
+	if most <= 0 || holds+room <= most {
 		return spec, nil
 	}
-	memory["limit"] = both
+	most += more + room
+	memory["limit"] = most
+	if both > 0 {
+		memory["swap"] = max(both, most)
+	}
 	return json.Marshal(c)
 }
 
@@ -624,7 +681,7 @@ func (c *container) readLinks(ctx context.Context) error {
 // processes lists the container's processes by its cgroup, which holds also those that docker exec or a health check added.
 func (c *container) processes() ([]int, error) {
 	var pids []int
-	err := filepath.WalkDir(filepath.Join("/sys/fs/cgroup", c.Cgroup), func(path string, d os.DirEntry, err error) error {
+	err := filepath.WalkDir(filepath.Join(cgroups, c.Cgroup), func(path string, d os.DirEntry, err error) error {
 		if err != nil || d.Name() != "cgroup.procs" {
 			return err
 		}
@@ -658,6 +715,14 @@ func (c *container) tied() error {
 const ghosts = 1 << 30
 
 func tied(pid int) error {
+	if exe, err := os.Open(fmt.Sprintf("/proc/%d/exe", pid)); err == nil {
+		head := make([]byte, 5) // of an ELF file. The last one says for how many bits it is
+		io.ReadFull(exe, head)
+		exe.Close()
+		if string(head) == "\x7fELF\x01" {
+			return fmt.Errorf("process %d is a 32-bit program. The kernel of a virtax machine lacks what CRIU needs to let such a one go on (its vDSO)", pid)
+		}
+	}
 	at := fmt.Sprintf("/proc/%d/fd/", pid)
 	list, _ := os.ReadDir(at) // or it has ended meanwhile
 	for _, d := range list {

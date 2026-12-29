@@ -434,43 +434,66 @@ for line in s.makefile():
     sh("docker rm -f alarms")
 
 
-def swapped():
-    # It holds more than it may have in memory, and the rest is on this host's disk. A machine has no place there, so it gets room for all of it.
+def refused():
+    # What cannot move without harm to the original is refused before anything is done to it. This one holds more than it may have in memory, and the
+    # rest is in swap. CRIU has to have all of it in memory at once, and the kernel would end the original for that.
     if not open("/proc/swaps").read().count("\n") > 1:
         sh("fallocate -l 1G /swap-for-this && chmod 600 /swap-for-this && mkswap /swap-for-this && swapon /swap-for-this")
     program = """
-import hashlib, os, socket
-all = [os.urandom(1 << 20) for _ in range(90)]
+import hashlib, os, socket, sys, time
+all = [os.urandom(1 << 20) for _ in range(int(sys.argv[1]))]
+for _ in range(int(sys.argv[2])):
+    if not os.fork(): time.sleep(9999)
 c = socket.create_server(('', 7000)).accept()[0]
 for line in c.makefile():
     c.sendall(f"{os.uname().release} {hashlib.sha1(b''.join(hashlib.sha1(x).digest() for x in all)).hexdigest()} {open('/sys/fs/cgroup/memory.max').read()}".encode())
 """
-    sh("docker rm -f swapped", check=False)
-    subprocess.run(["docker", "run", "-d", "--name", "swapped", "--memory", "64m", "--memory-swap", "256m", "python:3.13-alpine", "python", "-uc", program], check=True, stdout=subprocess.DEVNULL)
-    c = None
-    for _ in range(60):
-        time.sleep(0.5)
-        try:
-            c = socket.create_connection((inspect("swapped", ".NetworkSettings.Networks.bridge.IPAddress"), 7000), 2)
-            break
-        except OSError:
-            pass
-    if not c:
-        return check(False, f"the program with swap does not even run here: {sh('docker logs swapped 2>&1; docker inspect -f {{.State}} swapped', check=False)[-300:]}")
-    c.settimeout(60)
+
+    def start(name, image, *words):
+        sh(f"docker rm -f {name}", check=False)
+        subprocess.run(["docker", "run", "-d", "--name", name, *words[0], image, "python", "-uc", program, *words[1:]], check=True, stdout=subprocess.DEVNULL)
+        for _ in range(60):
+            time.sleep(0.5)
+            try:
+                c = socket.create_connection((inspect(name, ".NetworkSettings.Networks.bridge.IPAddress"), 7000), 2)
+                c.settimeout(60)
+                return c
+            except OSError:
+                pass
+        raise SystemExit(f"{name} does not even run here: " + sh(f"docker logs {name} 2>&1; docker inspect -f '{{{{.State}}}}' {name}", check=False)[-300:])
 
     def ask():
         c.sendall(b"look\n")
         return c.recv(200).decode().split()
 
+    c = start("swapped", "python:3.13-alpine", ["--memory", "64m", "--memory-swap", "256m"], "90", "0")
     before = ask()
     out = int(sh(f"cat /sys/fs/cgroup/system.slice/docker-{inspect('swapped', '.Id')}.scope/memory.swap.current")) >> 20
+    for words in ["--rehearse"], []:
+        r = run("move", "swapped", *words)
+        check(out > 20 and r.returncode == 1 and "docker update --memory" in r.said[-1] and ask() == before, f"a container with {out} MiB in swap that has to fit into 64 does not {'rehearse' if words else 'move'}, and goes on: {r.said[-1]}")
+    how = r.said[-1][r.said[-1].index("docker update"):]
+    sh(how)
     r = run("move", "swapped")
-    after = ask() if r.returncode == 0 else [host, "", ""]
-    check(out > 20 and before[2] == str(64 << 20) and after[0] != host and after[1] == before[1] and after[2] == str(256 << 20),
-          f"a container with {out} MiB in swap moves, and all of it is right: it may have {int(after[2] or 0) >> 20} MiB of memory there, and had 64 MiB and 192 of swap {r.said[-3:] if r.returncode else ''}")
+    after = ask() if r.returncode == 0 else [host, "", "0"]
+    check(after[0] != host and after[1] == before[1], f"after {how} it moves, and all of its memory is right {r.said[-3:] if r.returncode else ''}")
+    gone()
+
+    # Processes that were forked have much in common, and in the machine each has it for itself. That is more than the container may have here.
+    c = start("swapped", "python:3.13-alpine", ["--memory", "100m", "--memory-swap", "100m"], "5", "24")
+    before = ask()
+    r = run("move", "swapped")
+    after = ask() if r.returncode == 0 else [host, "", "0"]
+    check(after[0] != host and after[1] == before[1] and int(after[2]) > 100 << 20, f"25 processes with a limit of 100 MiB move, and may have {int(after[2]) >> 20} there {r.said[-3:] if r.returncode else ''}")
     gone()
     sh("docker rm -f swapped")
+
+    # The kernel of a machine does not run these.
+    c = start("bits", "i386/python:3.13-alpine", [], "1", "0")
+    before = ask()
+    r = run("move", "bits", "--rehearse")
+    check(r.returncode == 1 and "32-bit" in r.said[-1] and ask() == before, f"a 32-bit program does not move, and goes on: {r.said[-1]}")
+    sh("docker rm -f bits")
 
 
 def way_back():
@@ -560,7 +583,7 @@ def old_copy():
 
 sh("docker network create shop; docker rm -f ledger slow squatter", check=False)
 outside()
-for part in failing_steps, cut_network, machine_gone, lost_machine, silent_virtax, slow_answer, mptcp, kernel_files, sleepers, alarms, swapped, way_back, forget_asks, old_copy:
+for part in failing_steps, cut_network, machine_gone, lost_machine, silent_virtax, slow_answer, mptcp, kernel_files, sleepers, alarms, refused, way_back, forget_asks, old_copy:
     if a.only in part.__name__:
         part()
 sh("docker rm -f ledger; docker network rm shop; docker volume rm ledger-files", check=False)

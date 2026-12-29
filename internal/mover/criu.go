@@ -29,6 +29,9 @@ func (c *container) images(round int) string { return filepath.Join(c.scratch(),
 // running and note which pages it writes from then on.
 func (m *move) dump(ctx context.Context, round int, last bool) (ckpt.Dumped, error) {
 	c, dir := m.c, m.c.images(round)
+	if err := c.fits(); err != nil {
+		return ckpt.Dumped{}, err
+	}
 	ctx, cut := context.WithCancelCause(ctx)
 	defer cut(nil)
 	if err := os.MkdirAll(dir, 0o700); err != nil {

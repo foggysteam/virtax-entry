@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -206,26 +207,104 @@ func tidy(t *testing.T, text string) string {
 	return string(raw)
 }
 
-// What did not fit into memory was on the old host's disk. A machine has none for that, so there it gets as much memory as it had of both.
-func TestWithoutSwap(t *testing.T) {
-	const file = `{"linux":{"resources":{"memory":{"limit":%s,"swap":%s}}}}`
-	for _, c := range []struct {
-		limit, swap string
-		holds       int64
-		want        string
+// A container whose memory does not fit under its limit without swap would be ended by the kernel while CRIU copies it.
+func TestFits(t *testing.T) {
+	defer func(was string) { cgroups = was }(cgroups)
+	cgroups = t.TempDir()
+	c := &container{Name: "tight", Cgroup: "/some.slice/one.scope"}
+	set := func(at string, files map[string]string) {
+		os.MkdirAll(filepath.Join(cgroups, at), 0o755)
+		for name, text := range files {
+			if err := os.WriteFile(filepath.Join(cgroups, at, name), []byte(text), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	const mib = 1 << 20
+	set(c.Cgroup, map[string]string{"cgroup.procs": "1\n", "memory.max": "max\n", "memory.swap.max": "max\n", "memory.swap.current": "0\n", "memory.stat": ""})
+	for _, x := range []struct {
+		most, above            string
+		anon, file, swap, both int64
+		good                   bool
 	}{
-		{"100", "200", 90, "100"}, {"100", "200", 150, "200"}, {"100", "-1", 150, "-1"}, {"100", "100", 150, "100"}, {"100", "0", 150, "100"}, {"-1", "-1", 150, "-1"},
-		{"9223372036854771712", "9223372036854771712", 150, "9223372036854771712"},
+		{"max", "max", 5000, 0, 100, 0, true},
+		{"100", "max", 80, 20, 0, 0, true},
+		{"100", "max", 98, 1, 0, 0, true},   // there is nothing that has to come back
+		{"100", "max", 80, 0, 10, 0, true},  // it can come back
+		{"100", "max", 80, 0, 30, 0, false}, // it cannot
+		{"100", "max", 80, 0, 30, 25, true}, // most of it is in memory too
+		{"max", "100", 80, 0, 30, 0, false}, // the group above has the limit
+		{"200", "100", 60, 0, 10, 0, true},
 	} {
-		got, err := withoutSwap(fmt.Appendf(nil, file, c.limit, c.swap), c.holds)
-		if want := fmt.Sprintf(file, c.want, c.swap); err != nil || string(got) != want {
-			t.Errorf("it holds %d: %s, and not %s: %v", c.holds, got, want, err)
+		bytes := func(s string) string {
+			if n, err := strconv.Atoi(s); err == nil {
+				return strconv.Itoa(n * mib)
+			}
+			return s
+		}
+		files := map[string]string{"memory.max": bytes(x.most), "memory.swap.current": strconv.FormatInt(x.swap*mib, 10),
+			"memory.stat": fmt.Sprintf("anon %d\nfile %d\nkernel %d\nshmem 0\nswapcached %d\nslab_reclaimable %d\n", x.anon*mib, x.file*mib, 3*mib, x.both*mib, 2*mib)}
+		set(c.Cgroup, files)
+		files["memory.max"] = bytes(x.above)
+		set("some.slice", files)
+		if err := c.fits(); (err == nil) != x.good {
+			t.Errorf("%+v: %v", x, err)
+		} else if err != nil {
+			t.Log(err)
+		}
+	}
+}
+
+// What processes have in common here, each has for itself in the machine. That must not be more than it may have there.
+func TestRoomier(t *testing.T) {
+	const file = `{"linux":{"resources":{"memory":{"limit":%d,"swap":%d}}}}`
+	const mib = 1 << 20
+	for _, c := range []struct{ most, both, holds, more, want, swap int64 }{
+		{200, 400, 100, 50, 200, 400}, // there is room
+		{200, 400, 260, 90, 295, 400},
+		{200, 200, 260, 90, 295, 295},
+		{200, -1, 260, 90, 295, -1},
+		{200, 0, 199, 0, 205, 0},
+		{-1, -1, 260, 90, -1, -1},
+	} {
+		in := func(n int64) int64 {
+			if n > 0 {
+				return n * mib
+			}
+			return n
+		}
+		got, err := roomier(fmt.Appendf(nil, file, in(c.most), in(c.both)), c.holds*mib, c.more*mib, 2)
+		if want := fmt.Sprintf(file, in(c.want), in(c.swap)); err != nil || string(got) != want {
+			t.Errorf("%+v\ngot  %s\nwant %s\n%v", c, got, want, err)
 		}
 	}
 	for _, none := range []string{`{}`, `{"linux":{"resources":{}}}`} {
-		if got, err := withoutSwap([]byte(none), 150); err != nil || string(got) != none {
+		if got, err := roomier([]byte(none), 150, 50, 2); err != nil || string(got) != none {
 			t.Errorf("%s: %v", got, err)
 		}
+	}
+}
+
+// A 32-bit program is known by its file.
+func TestOf32Bits(t *testing.T) {
+	if err := tied(os.Getpid()); err != nil {
+		t.Error(err)
+	}
+	// The smallest one that there can be: it waits in pause().
+	small := []byte("\x7fELF\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x03\x00\x01\x00\x00\x00\x54\x80\x04\x08\x34\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x34\x00\x20\x00\x01\x00\x00\x00\x00\x00\x00\x00" +
+		"\x01\x00\x00\x00\x00\x00\x00\x00\x00\x80\x04\x08\x00\x80\x04\x08\x60\x00\x00\x00\x60\x00\x00\x00\x05\x00\x00\x00\x00\x10\x00\x00" + "\xb8\x1d\x00\x00\x00\xcd\x80\xeb\xf7\x00\x00\x00")
+	path := filepath.Join(t.TempDir(), "small")
+	if err := os.WriteFile(path, small, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(path)
+	if err := cmd.Start(); err != nil {
+		t.Skip("this kernel does not run them: ", err)
+	}
+	defer cmd.Wait()
+	defer cmd.Process.Kill()
+	if err := tied(cmd.Process.Pid); err == nil || !strings.Contains(err.Error(), "32-bit") {
+		t.Error("it is not known: ", err)
 	}
 }
 
