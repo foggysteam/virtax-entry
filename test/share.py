@@ -100,7 +100,7 @@ began = time.monotonic()
 os.kill(move.pid, signal.SIGCONT)
 said = move.communicate()[1].strip().splitlines()[-1]
 took = time.monotonic() - began
-check(move.returncode == 1 and "too little room" in said and f"on {small}" in said and took < 60 and not left(), f"the move ends before {small} is full, after {took:.0f} s, and nothing is left of it: {said} {left()}")
+check(move.returncode == 1 and "too little room" in said and f"on {small}" in said and took < 60 and not left(), f"the move ends by itself {took:.0f} s after it could go on, and nothing is left of it: {said} {left()}")
 goes_on(world)
 
 # The same container, and the other worker.
