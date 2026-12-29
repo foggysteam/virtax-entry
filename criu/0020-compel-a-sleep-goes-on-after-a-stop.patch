@@ -12,7 +12,7 @@ once more: it may wait for nothing but this signal. So the kernel gets these cal
 the state that it knows, just before the task is let go, and decides that itself.
 
 diff --git a/compel/arch/x86/src/lib/infect.c b/compel/arch/x86/src/lib/infect.c
-index dca24cc..e9b0b6d 100644
+index dca24cc..c74572b 100644
 --- a/compel/arch/x86/src/lib/infect.c
 +++ b/compel/arch/x86/src/lib/infect.c
 @@ -37,6 +37,26 @@
@@ -42,7 +42,7 @@ index dca24cc..e9b0b6d 100644
  #ifndef NT_PRSTATUS
  #define NT_PRSTATUS 1 /* Contains copy of prstatus struct */
  #endif
-@@ -398,10 +418,93 @@ static int corrupt_extregs(pid_t pid)
+@@ -398,10 +418,94 @@ static int corrupt_extregs(pid_t pid)
  	return 0;
  }
  
@@ -62,7 +62,7 @@ index dca24cc..e9b0b6d 100644
 +static long call_to_repeat(user_regs_struct_t *regs)
 +{
 +	unsigned long nr, di, si, dx, r10;
-+	bool lost;
++	bool lost, time;
 +
 +	if (!user_regs_native(regs))
 +		return -1;
@@ -73,13 +73,14 @@ index dca24cc..e9b0b6d 100644
 +	dx = regs->native.dx;
 +	r10 = regs->native.r10;
 +	lost = nr == __NR_restart_syscall;
++	time = dx >> 32 && !(dx >> 47); /* an address, and no number below zero */
 +
 +	/* nanosleep(time, left) */
 +	if ((lost && di == si && di >> 32) || (nr == __NR_nanosleep && (di == si || !si)))
 +		return __NR_nanosleep;
 +
 +	/* clock_nanosleep(clock, flags, time, left) */
-+	if ((lost && di < 16 && !si && dx >> 32 && (dx == r10 || !r10)) || (nr == __NR_clock_nanosleep && (dx == r10 || !r10)))
++	if ((lost && di < 16 && !si && time && (dx == r10 || !r10)) || (nr == __NR_clock_nanosleep && (dx == r10 || !r10)))
 +		return __NR_clock_nanosleep;
 +
 +	/* poll(fds, how many, timeout). A futex(address, op, value, timeout) looks alike if op is FUTEX_WAIT or FUTEX_WAIT_BITSET */
@@ -87,7 +88,7 @@ index dca24cc..e9b0b6d 100644
 +		return __NR_poll;
 +
 +	/* poll(NULL, 0, timeout), which is one more way to sleep. A clock_nanosleep has a pointer there, and no program begins below 4 MiB */
-+	if (lost && !di && !si && (dx < 0x400000 || (int)dx == -1))
++	if (lost && !di && !si && (dx < 0x400000 || dx == 0xffffffff || dx >> 47))
 +		return __NR_poll;
 +
 +	return -1;
@@ -136,7 +137,7 @@ index dca24cc..e9b0b6d 100644
  
  	pr_info("Dumping general registers for %d in %s mode\n", pid, user_regs_native(regs) ? "native" : "compat");
  
-@@ -416,6 +519,12 @@ int compel_get_task_regs(pid_t pid, user_regs_struct_t *regs, user_fpregs_struct
+@@ -416,6 +520,12 @@ int compel_get_task_regs(pid_t pid, user_regs_struct_t *regs, user_fpregs_struct
  			set_user_reg(regs, ip, get_user_reg(regs, ip) - 2);
  			break;
  		case -ERESTART_RESTARTBLOCK:
