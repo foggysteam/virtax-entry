@@ -47,7 +47,7 @@ if a.half == "cut":
     while open(f"/proc/{move.pid}/stat").read().rsplit(")", 1)[1].split()[0] != "T":
         if move.poll() is not None:
             sys.exit(f"the move ended before it came to {a.at}: {open(said.name).read()}")
-        if time.monotonic() - began > 400:
+        if time.monotonic() - began > 900:  # on a server that is a virtual one inside a virtual one, minutes are normal
             pressure = "".join(f"{x}: {open('/proc/pressure/' + x).readline()}" for x in ("cpu", "io", "memory"))
             move.send_signal(signal.SIGQUIT)  # Go says then what each part of it is waiting for
             move.wait()
