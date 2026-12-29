@@ -192,7 +192,7 @@ func Original(ctx context.Context, name string, sure bool, say func(string, ...a
 		if j.Container.Name != name {
 			continue
 		}
-		stopped := j.Boot != bootID() // by a restart of this host
+		stopped := j.Boot != bootID() || j.Step == "taken back" // by a restart of this host, or this was called before and cut off
 		if j.Step != "done" {
 			if err = Recover(ctx, dir, say); err != nil {
 				if err = believe(ctx, dir, sure, err, say); err == nil {
@@ -218,7 +218,7 @@ func Original(ctx context.Context, name string, sure bool, say func(string, ...a
 			return nil
 		}
 		if !stopped {
-			say("%s: the original goes on, but it has ended by itself since, with exit code %d", name, i.State.ExitCode)
+			say("%s: the original goes on, but it has ended by itself since, with exit code %d. To run it again: docker start %s", name, i.State.ExitCode, name)
 			return nil
 		}
 		say("%s: the original is started, whatever its restart policy says", name)
