@@ -55,14 +55,17 @@ if sys.argv[1] == "power":
     print(f"      that was the first rehearsal, and took {time.monotonic() - began:.0f} s", flush=True)
     for at in sys.argv[2:] or ["pause:after", "copy:after", "restore:after", "commit:before", "commit:after", "release:before", "release:after"]:
         before = boot()
-        r = old(f"python3 -u test/powercut.py cut {at}")
+        lost, at = at.startswith("lost:"), at.removeprefix("lost:")
+        r = old(f"python3 -u test/powercut.py cut {at} --policy {'no' if lost else 'unless-stopped'}")
         said(r)
         if "The power goes now" not in r.stdout:
             check(False, f"the power did not go at {at}")
             said(old("out/transplant recover; out/transplant status; vx cluster pool; vx machine list; dmesg | tail -5"))
             continue
         again(before)
-        r = old("python3 -u test/powercut.py judge")
+        r = old(f"python3 -u test/powercut.py judge{' --lost' if lost else ''}")
+        if lost:
+            said(r)
         check(r.returncode == 0, r.stdout.strip().splitlines()[-1] if r.stdout.strip() else r.stderr[-500:])
         if r.returncode:
             said(r)

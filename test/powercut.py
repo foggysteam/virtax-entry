@@ -1,6 +1,7 @@
 # The old host loses its power in the middle of a move. Two halves, with the power cut between them. Runs as root on the old host.
 #   powercut.py cut STEP:before|after [--transplant PATH] -- FLAGS FOR transplant move     the machine is gone after this
-#   powercut.py judge                                                                      after it has started again
+#   powercut.py judge [--lost]                                                             after it has started again
+# With --lost nobody reaches the machine's agent any more, and then the machine is stopped for good: "recover NAME --original" is what is left.
 # The program appends to a file and makes sure that it is on the disk before it answers. So every answer has to be found later
 # in the files of whoever goes on. The answers are kept on the disk too, by a client that makes sure of each before the next.
 import argparse, json, os, signal, subprocess, sys, time
@@ -11,6 +12,8 @@ here = os.path.dirname(os.path.abspath(__file__))
 p = argparse.ArgumentParser()
 p.add_argument("half", choices=["cut", "judge"])
 p.add_argument("at", nargs="?", default="commit:after")
+p.add_argument("--policy", default="unless-stopped", help="when Docker starts the program again")
+p.add_argument("--lost", action="store_true")
 p.add_argument("--transplant", default=os.path.join(here, "..", "out", "transplant"))
 p.add_argument("flags", nargs="*")
 a = p.parse_args()
@@ -37,7 +40,7 @@ for n in range(1, 10**9):
 
 if a.half == "cut":
     sh("docker rm -fv paper paper-client; docker volume rm paper; docker network create paper; docker volume create paper", check=False)
-    sh(f'docker run -d --name paper --network paper --restart unless-stopped -v paper:/data python:3.13-alpine python -uc "{PROGRAM}"')
+    sh(f'docker run -d --name paper --network paper --restart {a.policy} -v paper:/data python:3.13-alpine python -uc "{PROGRAM}"')
     time.sleep(1)
     sh(f'docker run -d --name paper-client --network paper -v /var/tmp:/kept python:3.13-alpine python -uc "{CLIENT}" /kept/powercut.answers')
     time.sleep(1)
@@ -55,7 +58,7 @@ if a.half == "cut":
         time.sleep(0.01)
     s = json.loads(sh(f"{a.transplant} status"))[0]
     with open(KEPT, "w") as f:
-        json.dump({"at": a.at, "owner": s["Owner"], "released": s["Copy"]["Released"], "machine": s["MachineID"], "kernel": os.uname().release}, f)
+        json.dump({"at": a.at, "owner": s["Owner"], "released": s["Copy"]["Released"], "machine": s["MachineID"], "kernel": os.uname().release, "policy": a.policy}, f)
         f.flush()
         os.fsync(f.fileno())
     print(f"halted at {a.at}: {s['Owner']} has the connection, the copy {'was' if s['Copy']['Released'] else 'was not'} released. The power goes now", flush=True)
@@ -64,12 +67,39 @@ if a.half == "cut":
 
 was = json.load(open(KEPT))
 answered = int((open("/var/tmp/powercut.answers").read().split() or ["0"])[0])
+state = lambda: sh("docker inspect -f '{{.State.Running}} {{.HostConfig.RestartPolicy.Name}}' paper")
+
+if a.lost:
+    wrong = []
+    agent, port = json.loads(sh("cat /var/lib/transplant/*/journal.json"))["Machine"]["Agent"].rsplit(":", 1)
+    sh(f"nft 'add table inet cut; add chain inet cut o {{ type filter hook output priority -400; }}; add rule inet cut o ip daddr {agent} tcp dport {port} drop'")
+
+    def ends(words, good, has, what):
+        r = subprocess.run([a.transplant, "recover", *words], capture_output=True, text=True)
+        now = state()
+        print(f"{what}: {r.stderr.strip()} [{now}]", flush=True)
+        if (r.returncode == 0) != good or has not in r.stderr or now.startswith("true") != good:
+            wrong.append(what)
+
+    ends([], False, "paper --original", "nobody can say whether it has moved")
+    ends(["paper", "--original"], False, "vx machine stop", "somebody says that the machine will never run again, and virtax says that it runs")
+    sh(f"vx machine stop {was['machine']} --force --wait")
+    ends(["paper", "--original"], True, "is started", "the machine is stopped for good, and somebody says so")
+    sh("nft delete table inet cut")
+    lines = [int(x) for x in sh("docker run --rm -v paper:/data python:3.13-alpine cat /data/log").split()]
+    if len(lines) < 20 or lines != list(range(1, len(lines) + 1)):
+        wrong.append(f"the file of the original has {len(lines)} lines, the last ones are {lines[-3:]}")
+    if state().split()[1:] != [was["policy"]] or was["machine"] in sh("vx machine list --json"):
+        wrong.append(f"not all is as it was: {state()}")
+    print(f"{'FAIL' if wrong else 'PASS'}  the power went at {was['at']}, and then the machine was lost: the original goes on only when somebody says so and virtax does not know better {wrong or ''}")
+    sys.exit(1 if wrong else 0)
+
 began = time.monotonic()
 while (r := subprocess.run([a.transplant, "recover"], capture_output=True, text=True)).returncode and time.monotonic() - began < 240:
     time.sleep(5)  # as transplant watch does. If virtax is on this server too, it needs a while
 print(r.stderr.strip() + f"  ({time.monotonic() - began:.0f} s)")
 wrong = [] if r.returncode == 0 else ["recover failed"]
-state = sh("docker inspect -f '{{.State.Running}} {{.HostConfig.RestartPolicy.Name}}' paper")
+state = state()
 machines = [m["id"] for m in json.loads(sh("vx machine list --json")).get("machines", [])]
 if was["released"]:
     log = sh(f"vx machine exec --no-terminal {was['machine']} -- sh -c 'cat /var/lib/transplant/binds/*/log'")
@@ -77,7 +107,7 @@ if was["released"]:
         wrong.append("the original runs beside the copy")
 else:
     log = sh("docker run --rm -v paper:/data python:3.13-alpine cat /data/log")
-    if state != "true unless-stopped":
+    if state != f"true {was['policy']}":
         wrong.append(f"the original does not run: {state}")
     if was["machine"] in machines:
         wrong.append("the machine is left over")
