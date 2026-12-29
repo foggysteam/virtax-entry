@@ -559,7 +559,8 @@ func whoHas(ctx context.Context, address string) string {
 // of the machine, so points are removed by this label only, which no machine has.
 const passing = "transplant-passing="
 
-// remove ends everything that has a label, or only things of some kinds.
+// remove ends everything that has a label, or only things of some kinds. A virtax that takes a question or an order and never answers must not
+// hold up the one who asks: there may be other containers that wait for him.
 func remove(ctx context.Context, label string, kinds ...string) error {
 	if strings.HasPrefix(label, passing) {
 		kinds = []string{"point"}
@@ -567,20 +568,30 @@ func remove(ctx context.Context, label string, kinds ...string) error {
 		kinds = []string{"port", "machine", "disk"}
 	}
 	var errs []error
+	order := func(what ...string) {
+		ctx, enough := context.WithTimeout(ctx, time.Minute)
+		defer enough()
+		errs = append(errs, vx(ctx, nil, what...))
+	}
 	for _, kind := range kinds {
-		all, err := list(ctx, kind, label)
+		soon, enough := context.WithTimeout(ctx, silence)
+		all, err := list(soon, kind, label)
+		enough()
 		errs = append(errs, err)
+		if errors.Is(soon.Err(), context.DeadlineExceeded) {
+			return errors.Join(errs...)
+		}
 		for _, x := range all {
 			switch kind {
 			case "port":
-				errs = append(errs, vx(ctx, nil, "port", "release", x.ID))
+				order("port", "release", x.ID)
 			case "machine":
 				if err := stop(ctx, x.ID); err != nil {
 					return errors.Join(append(errs, err)...) // and its disks are still in use
 				}
-				errs = append(errs, vx(ctx, nil, "machine", "remove", x.ID))
+				order("machine", "remove", x.ID)
 			case "disk", "point":
-				errs = append(errs, vx(ctx, nil, kind, "remove", x.ID))
+				order(kind, "remove", x.ID)
 			}
 		}
 	}

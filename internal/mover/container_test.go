@@ -3,6 +3,7 @@ package mover
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -203,6 +204,29 @@ func tidy(t *testing.T, text string) string {
 	}
 	raw, _ := json.Marshal(v)
 	return string(raw)
+}
+
+// What did not fit into memory was on the old host's disk. A machine has none for that, so there it gets as much memory as it had of both.
+func TestWithoutSwap(t *testing.T) {
+	const file = `{"linux":{"resources":{"memory":{"limit":%s,"swap":%s}}}}`
+	for _, c := range []struct {
+		limit, swap string
+		holds       int64
+		want        string
+	}{
+		{"100", "200", 90, "100"}, {"100", "200", 150, "200"}, {"100", "-1", 150, "-1"}, {"100", "100", 150, "100"}, {"100", "0", 150, "100"}, {"-1", "-1", 150, "-1"},
+		{"9223372036854771712", "9223372036854771712", 150, "9223372036854771712"},
+	} {
+		got, err := withoutSwap(fmt.Appendf(nil, file, c.limit, c.swap), c.holds)
+		if want := fmt.Sprintf(file, c.want, c.swap); err != nil || string(got) != want {
+			t.Errorf("it holds %d: %s, and not %s: %v", c.holds, got, want, err)
+		}
+	}
+	for _, none := range []string{`{}`, `{"linux":{"resources":{}}}`} {
+		if got, err := withoutSwap([]byte(none), 150); err != nil || string(got) != none {
+			t.Errorf("%s: %v", got, err)
+		}
+	}
 }
 
 // Each process counts with all that it has, also with what the kernel has only once for several.

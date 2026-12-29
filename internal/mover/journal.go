@@ -35,6 +35,7 @@ type journal struct {
 	Leaving leaving          `json:",omitempty"` // it is about to need this host no more
 	Ended   []tcp.Connection `json:",omitempty"` // those by way of this host that end with that
 	Rest    time.Duration    `json:",omitempty"` // it is to sleep whenever it had nothing to do for so long
+	Lost    bool             `json:",omitempty"` // somebody has said that its machine will never run again
 	Shut    bool             `json:",omitempty"` // its machine was told to keep out who comes straight there, and may still do it
 
 	runs  time.Time // since when the original goes on, after undo
@@ -257,9 +258,14 @@ func (x machine) down(ctx context.Context) bool {
 	return now == "stopped" || err != nil && x.gone(ctx)
 }
 
+// silence is after how long a virtax that has taken a question will not answer it any more. vx itself would wait for ever.
+var silence = 20 * time.Second
+
 // phase is what virtax says of the machine: running, stopped, or moving. While virtax takes one from server to server, it calls it stopped for
 // a moment, and that is no reason to give it up.
 func (x machine) phase(ctx context.Context) (string, error) {
+	ctx, enough := context.WithTimeout(ctx, silence)
+	defer enough()
 	var now struct{ Phase, Moving string }
 	err := vx(ctx, &now, "machine", "get", x.ID)
 	if now.Moving != "" {
@@ -274,6 +280,8 @@ func (x machine) gone(ctx context.Context) bool {
 	if x.ID == "" || x.Name == "" {
 		return false
 	}
+	ctx, enough := context.WithTimeout(ctx, silence)
+	defer enough()
 	const missing = 3 // how vx ends then (cli/src/failure.rs)
 	var ended *exec.ExitError
 	return errors.As(vx(ctx, nil, "machine", "update", x.ID, "--name", x.Name), &ended) && ended.ExitCode() == missing

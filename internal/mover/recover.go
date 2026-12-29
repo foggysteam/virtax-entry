@@ -18,13 +18,16 @@ import (
 	"transplant/internal/wire"
 )
 
+// patience is for how long forward asks a machine that does not answer.
+var patience = 15 * time.Second
+
 // forward finishes a move after the commit. It may be repeated.
 func (j *journal) forward(ctx context.Context) error {
 	c := &j.Container
 	if err := c.lead(ctx); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, patience)
 	defer cancel()
 	var err error
 	for {
@@ -192,7 +195,7 @@ func Original(ctx context.Context, name string, sure bool, say func(string, ...a
 		if j.Container.Name != name {
 			continue
 		}
-		stopped := j.Boot != bootID() || j.Step == "taken back" // by a restart of this host, or this was called before and cut off
+		stopped := j.Boot != bootID() || j.Lost // by a restart of this host, or this was called before and cut off
 		if j.Step != "done" {
 			if err = Recover(ctx, dir, say); err != nil {
 				if err = believe(ctx, dir, sure, err, say); err == nil {
@@ -257,7 +260,7 @@ func believe(ctx context.Context, dir string, sure bool, stuck error, say func(s
 		return fmt.Errorf("machine %s answers, so it is not lost: transplant recover. Until now: %w", x.Name, stuck)
 	}
 	say("%s: machine %s is given up. If the copy in it has done anything, that is lost", j.Container.Name, x.Name)
-	j.Step = "taken back"
+	j.Step, j.Lost = "taken back", true
 	if err := j.write(); err != nil || !who.left() {
 		return err
 	}

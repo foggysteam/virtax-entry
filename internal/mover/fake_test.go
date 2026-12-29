@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -68,6 +69,11 @@ func (s fakeVirtax) breaks(commands ...string) {
 	os.WriteFile(filepath.Join(s.dir, "broken"), []byte(strings.Join(commands, "\n")), 0o600)
 }
 
+// hangs lets it take these questions and never answer.
+func (s fakeVirtax) hangs(commands ...string) {
+	os.WriteFile(filepath.Join(s.dir, "silent"), []byte(strings.Join(commands, "\n")), 0o600)
+}
+
 func (s fakeVirtax) asked() string {
 	raw, _ := os.ReadFile(filepath.Join(s.dir, "asked"))
 	return string(raw)
@@ -81,6 +87,12 @@ func (s fakeVirtax) answer(args []string) error {
 		return err
 	}
 	defer log.Close()
+	silent, _ := os.ReadFile(filepath.Join(s.dir, "silent"))
+	for _, b := range strings.Split(string(silent), "\n") {
+		if b != "" && strings.Contains(command, b) {
+			time.Sleep(time.Minute)
+		}
+	}
 	unix.Flock(int(log.Fd()), unix.LOCK_EX) // one after the other
 	fmt.Fprintln(log, command)
 	broken, _ := os.ReadFile(filepath.Join(s.dir, "broken"))

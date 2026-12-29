@@ -516,8 +516,11 @@ func TestMachineStartedAgainBeforeRelease(t *testing.T) {
 // very end. Or both servers were one, and lost their power. Only virtax can say that there is no such machine any more, and one that does
 // not answer has not said so. Then somebody has to say it who knows.
 func TestNobodyLeftToAsk(t *testing.T) {
-	const none, silent, stopped, running, moving = "virtax has no such machine", "virtax does not answer", "it has stopped", "it runs", "virtax takes it to another server"
-	for _, way := range []string{none, silent, stopped, running, moving} {
+	const none, silent, hangs = "virtax has no such machine", "virtax does not answer", "virtax takes the question and never answers"
+	const stopped, running, moving = "it has stopped", "it runs", "virtax takes it to another server"
+	defer func(was time.Duration) { silence = was }(silence)
+	silence = 500 * time.Millisecond
+	for _, way := range []string{none, silent, hangs, stopped, running, moving} {
 		for _, policy := range []string{"unless-stopped", "no"} {
 			t.Run(way+", "+policy, func(t *testing.T) {
 				d := newDocker(t, false)
@@ -534,6 +537,8 @@ func TestNobodyLeftToAsk(t *testing.T) {
 					v.keep(nil)
 				case silent:
 					v.breaks("machine")
+				case hangs:
+					v.hangs("machine")
 				case stopped, moving:
 					there["machine"][0].Phase = "stopped"
 					if way == moving {
@@ -541,6 +546,7 @@ func TestNobodyLeftToAsk(t *testing.T) {
 					}
 					v.keep(there)
 				}
+				began := time.Now()
 				err := Recover(ctx, c.dir(), t.Logf)
 				if sure := way == none; sure != (err == nil) || !sure && !strings.Contains(err.Error(), "transplant recover tried --original") {
 					t.Fatal(err)
@@ -550,7 +556,7 @@ func TestNobodyLeftToAsk(t *testing.T) {
 					return // by itself, and as its restart policy says
 				}
 				err = Original(ctx, "tried", false, t.Logf)
-				if way == silent {
+				if way == silent || way == hangs {
 					if err == nil || !strings.Contains(err.Error(), "--original --yes") || d.running() {
 						t.Errorf("virtax cannot say it, and that the original runs is %v: %v", d.running(), err)
 					}
@@ -564,6 +570,9 @@ func TestNobodyLeftToAsk(t *testing.T) {
 				} else if err != nil || still == nil || !d.running() {
 					t.Errorf("the journal is there: %v, and that the original runs is %v: %v", still == nil, d.running(), err)
 				}
+				if took := time.Since(began); took > 20*time.Second {
+					t.Errorf("it took %v", took)
+				}
 			})
 		}
 	}
@@ -572,6 +581,8 @@ func TestNobodyLeftToAsk(t *testing.T) {
 // The copy was heard, and then its machine is lost before the move is complete. By itself the original does not go on, because clients know
 // more than it does. If somebody says that this machine will never run again, it does.
 func TestOriginalOfALostMachine(t *testing.T) {
+	defer func(was time.Duration) { patience = was }(patience)
+	patience = 2 * time.Second
 	d := newDocker(t, false)
 	j, v, a := committed(t, d)
 	ctx, c := t.Context(), &j.Container
@@ -589,6 +600,11 @@ func TestOriginalOfALostMachine(t *testing.T) {
 	there := v.there()
 	there["machine"][0].Phase = "stopped"
 	v.keep(there)
+	delete(a.says, "status")
+	if err := Original(ctx, "tried", false, t.Logf); err == nil || !strings.Contains(err.Error(), "answers, so it is not lost") || c.gate(t) != moved || d.running() {
+		t.Errorf("the machine itself answers, whatever virtax says. The gate says %q, and that the original runs is %v: %v", c.gate(t), d.running(), err)
+	}
+	a.says["status"] = errors.New("it is lost")
 	if err := Recover(ctx, c.dir(), t.Logf); err == nil || !strings.Contains(err.Error(), "transplant recover tried --original") || c.gate(t) != moved || d.running() {
 		t.Errorf("nobody has said that it may. The gate says %q, and that the original runs is %v: %v", c.gate(t), d.running(), err)
 	}
@@ -597,20 +613,28 @@ func TestOriginalOfALostMachine(t *testing.T) {
 	}
 }
 
-// The move had not gone far, and the original has ended by itself since, as a job does that is done. It is not done twice.
+// The original goes on after a move that failed, early or late, and has ended by itself since, as a job does that is done. It is not done twice.
+// But if somebody had given its machine up, and that was cut off, it has not gone on yet.
 func TestOriginalThatHasEnded(t *testing.T) {
-	d := newDocker(t, false)
-	j, _, _ := hasMoved(t, "virtax-try")
-	ctx, c := t.Context(), &j.Container
-	c.Restart.Name, j.Step, j.Boot = "no", "copy", bootID()
-	if err := j.write(); err != nil {
-		t.Fatal(err)
-	}
-	if err := Original(ctx, "tried", false, t.Logf); err != nil || d.running() {
-		t.Errorf("that the original runs again is %v: %v", d.running(), err)
-	}
-	if _, err := os.Stat(c.dir()); err == nil {
-		t.Error("the move is still there")
+	for _, step := range []string{"copy", "taken back", "given up"} {
+		t.Run(step, func(t *testing.T) {
+			d := newDocker(t, false)
+			j, _, _ := hasMoved(t, "virtax-try")
+			ctx, c := t.Context(), &j.Container
+			c.Restart.Name, j.Step, j.Boot = "no", step, bootID()
+			if step == "given up" {
+				j.Step, j.Lost = "taken back", true
+			}
+			if err := j.write(); err != nil {
+				t.Fatal(err)
+			}
+			if err := Original(ctx, "tried", false, t.Logf); err != nil || d.running() != j.Lost {
+				t.Errorf("that the original runs again is %v: %v", d.running(), err)
+			}
+			if _, err := os.Stat(c.dir()); err == nil {
+				t.Error("the move is still there")
+			}
+		})
 	}
 }
 

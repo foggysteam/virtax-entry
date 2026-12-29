@@ -184,7 +184,29 @@ func examine(ctx context.Context, name string, copyShared bool) (*container, err
 		c.Shared += max(0, all-swapped)
 	}
 	c.Memory = c.Shared + max(own, alone) + swapped
-	return c, nil
+	c.Spec, err = withoutSwap(c.Spec, c.Memory+c.Memory/16)
+	return c, err
+}
+
+// withoutSwap is for a machine, which has no disk to swap to. If what the container holds does not fit into the memory that it may have, a part
+// of it was on this host's disk. In the machine all of it is in memory, so there it may have as much memory as it may have of both here.
+func withoutSwap(spec []byte, holds int64) ([]byte, error) {
+	var c map[string]any
+	d := json.NewDecoder(bytes.NewReader(spec))
+	d.UseNumber()
+	if err := d.Decode(&c); err != nil {
+		return nil, err
+	}
+	linux, _ := c["linux"].(map[string]any)
+	resources, _ := linux["resources"].(map[string]any)
+	memory, _ := resources["memory"].(map[string]any)
+	limit, _ := strconv.ParseInt(fmt.Sprint(memory["limit"]), 10, 64)
+	both, _ := strconv.ParseInt(fmt.Sprint(memory["swap"]), 10, 64) // -1: as much as there is
+	if limit <= 0 || holds <= limit || both >= 0 && both <= limit {
+		return spec, nil
+	}
+	memory["limit"] = both
+	return json.Marshal(c)
 }
 
 // anonymous is how much memory processes have for themselves, each counted on its own. What a process still has in common with the one that it

@@ -108,12 +108,16 @@ func ranges(ctx context.Context) ([]addressRange, error) {
 	return slices.DeleteFunc(all.Ranges, func(r addressRange) bool { return r.Use != "ports" || len(r.Blocks) == 0 }), err
 }
 
-func vx(ctx context.Context, into any, args ...string) error {
+func vx(ctx context.Context, into any, args ...string) (err error) {
 	if into == nil {
-		_, err := run.Out(ctx, "vx", args...)
-		return err
+		_, err = run.Out(ctx, "vx", args...)
+	} else {
+		err = run.JSON(ctx, into, "vx", append([]string{args[0], args[1], "--json"}, args[2:]...)...)
 	}
-	return run.JSON(ctx, into, "vx", append([]string{args[0], args[1], "--json"}, args[2:]...)...)
+	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("virtax did not answer in time: %w", err)
+	}
+	return err
 }
 
 type named struct {
