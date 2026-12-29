@@ -2,6 +2,7 @@ package mover
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -20,10 +21,15 @@ import (
 // another. A command that a third one names does not work.
 type fakeVirtax struct{ dir string }
 
+var errMissing = errors.New("there is no such thing")
+
 func TestMain(m *testing.M) {
 	if dir := os.Getenv("FAKE_VIRTAX"); dir != "" && filepath.Base(os.Args[0]) == "vx" {
 		if err := (fakeVirtax{dir}).answer(os.Args[1:]); err != nil {
 			fmt.Fprintln(os.Stderr, "vx:", err)
+			if errors.Is(err, errMissing) {
+				os.Exit(3)
+			}
 			os.Exit(1)
 		}
 		os.Exit(0)
@@ -136,7 +142,7 @@ func (s fakeVirtax) answer(args []string) error {
 		return json.NewEncoder(os.Stdout).Encode(x)
 	case "get", "remove", "stop", "release", "update":
 		if at < 0 {
-			return fmt.Errorf("there is no %s %s", kind, args[2])
+			return fmt.Errorf("%w: %s %s", errMissing, kind, args[2])
 		}
 		if args[1] == "get" {
 			return json.NewEncoder(os.Stdout).Encode(struct {
@@ -144,7 +150,9 @@ func (s fakeVirtax) answer(args []string) error {
 				At string `json:"address"`
 			}{there[kind][at], "198.18.0.2"})
 		} else if args[1] == "update" {
-			there[kind][at].Labels = labels
+			if len(labels) > 0 {
+				there[kind][at].Labels = labels
+			}
 			s.keep(there)
 		} else if args[1] != "stop" {
 			there[kind] = slices.Delete(there[kind], at, at+1)

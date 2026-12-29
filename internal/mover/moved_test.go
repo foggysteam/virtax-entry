@@ -64,6 +64,9 @@ func newDocker(t *testing.T, runs bool) *fakeDocker {
 		case strings.HasSuffix(path, "/stop"):
 			d.runs = false
 			w.WriteHeader(204)
+		case strings.HasSuffix(path, "/start"):
+			d.runs = true
+			w.WriteHeader(204)
 		case strings.HasPrefix(path, "/containers/eee"):
 			networks := map[string]any{"tried_default": map[string]any{}}
 			if d.off {
@@ -506,6 +509,99 @@ func TestMachineStartedAgainBeforeRelease(t *testing.T) {
 	}
 	if who := j.Container.gate(t); who != "" || !d.running() {
 		t.Errorf("the gate says %q, and that the original runs is %v", who, d.running())
+	}
+}
+
+// The journal says "commit", the gate is gone, and so is the machine: the move had failed, and whoever cleaned up after it was killed at the
+// very end. Or both servers were one, and lost their power. Only virtax can say that there is no such machine any more, and one that does
+// not answer has not said so. Then somebody has to say it who knows.
+func TestNobodyLeftToAsk(t *testing.T) {
+	for _, way := range []string{"virtax has no such machine", "virtax does not answer", "a server of virtax knows little yet"} {
+		t.Run(way, func(t *testing.T) {
+			d := newDocker(t, false)
+			j, v, _ := hasMoved(t, "virtax-try")
+			ctx, c := t.Context(), &j.Container
+			j.Step, j.Machine.Agent = "commit", "127.0.0.1:1" // where nobody listens
+			c.Restart.Name = "unless-stopped"
+			if err := j.write(); err != nil {
+				t.Fatal(err)
+			}
+			switch way {
+			case "virtax has no such machine":
+				v.keep(nil)
+			case "virtax does not answer":
+				v.keep(nil)
+				v.breaks("machine")
+			}
+			err := Recover(ctx, c.dir(), t.Logf)
+			if sure := way == "virtax has no such machine"; sure != (err == nil) || !sure && !strings.Contains(err.Error(), "transplant recover tried --original") {
+				t.Fatal(err)
+			} else if !sure {
+				if d.running() {
+					t.Fatal("the original goes on, and nobody has said that it may")
+				}
+				if err := Original(ctx, "tried", t.Logf); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := os.Stat(c.dir()); err == nil || !d.running() {
+				t.Errorf("the journal is there: %v, and that the original runs is %v", err == nil, d.running())
+			}
+		})
+	}
+}
+
+// Somebody says that the original is to go on, but the machine can say that the copy was released, or the gate cannot be read, and may say
+// it. Then that counts.
+func TestOriginalButItHasMoved(t *testing.T) {
+	d := newDocker(t, false)
+	j, _, _ := hasMoved(t, "virtax-try")
+	j.Step = "commit"
+	if err := j.write(); err != nil {
+		t.Fatal(err)
+	}
+	path := os.Getenv("PATH")
+	t.Setenv("PATH", os.Getenv("FAKE_VIRTAX")) // where there is no nft
+	if err := Original(t.Context(), "tried", t.Logf); err == nil {
+		t.Error("nobody can read the gate, and it goes on")
+	}
+	if now, err := readJournal(j.Container.dir()); err != nil || now.Step != "commit" {
+		t.Errorf("the journal says %q now: %v", now.Step, err)
+	}
+	t.Setenv("PATH", path)
+	if err := Original(t.Context(), "tried", t.Logf); err != nil {
+		t.Error(err)
+	}
+	if who := j.Container.gate(t); who != moved || d.running() {
+		t.Errorf("the gate says %q, and that the original runs is %v", who, d.running())
+	}
+	if err := Original(t.Context(), "another", t.Logf); err == nil {
+		t.Error("there is no such move, and nobody says so")
+	}
+}
+
+// The restore failed, so the disk says "commit" and the mover knows better. When the machine is removed, the disk has to know it too.
+func TestSettledBeforeTheMachineGoes(t *testing.T) {
+	newDocker(t, true)
+	j, v, _ := hasMoved(t, "virtax-try")
+	c := &j.Container
+	j.Step, j.Boot = "commit", bootID()
+	if err := j.write(); err != nil {
+		t.Fatal(err)
+	}
+	j.Step, j.ahead = "restore", true
+	seen := filepath.Join(t.TempDir(), "journal")
+	real, _ := os.Readlink(filepath.Join(v.dir, "vx"))
+	os.Mkdir(filepath.Join(v.dir, "real"), 0o700)
+	if err := errors.Join(os.Remove(filepath.Join(v.dir, "vx")), os.Symlink(real, filepath.Join(v.dir, "real", "vx")),
+		os.WriteFile(filepath.Join(v.dir, "vx"), []byte("#!/bin/sh\ncase \"$*\" in \"machine stop\"*|\"machine remove\"*) cp '"+filepath.Join(c.dir(), "journal.json")+"' '"+seen+"';; esac\nexec "+filepath.Join(v.dir, "real", "vx")+" \"$@\"\n"), 0o755)); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.undo(t.Context(), t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := os.ReadFile(seen); err != nil || !strings.Contains(string(raw), "\"taken back\"") {
+		t.Errorf("when the machine went, the journal said: %v %s", err, raw)
 	}
 }
 

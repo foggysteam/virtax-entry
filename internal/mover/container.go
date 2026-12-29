@@ -589,8 +589,8 @@ func (c *container) processes() ([]int, error) {
 	return pids, err
 }
 
-// tied looks for what a program can have open that CRIU does not know. It would only say so when all else is copied and the program
-// stands still. Docker's own seccomp profile forbids all three, so this needs a container that is less locked up than usual.
+// tied looks for what a program can have open that CRIU does not know, or does not take. It would only say so when all else is copied and
+// the program stands still. Docker's own seccomp profile forbids the first three, so they need a container that is less locked up than usual.
 func (c *container) tied() error {
 	pids, err := c.processes()
 	if err != nil {
@@ -604,13 +604,22 @@ func (c *container) tied() error {
 	return nil
 }
 
+// ghosts is how large a file may be that a program has open although it was deleted.
+const ghosts = 1 << 30
+
 func tied(pid int) error {
 	at := fmt.Sprintf("/proc/%d/fd/", pid)
 	list, _ := os.ReadDir(at) // or it has ended meanwhile
 	for _, d := range list {
-		switch what, _ := os.Readlink(at + d.Name()); what {
+		what, _ := os.Readlink(at + d.Name())
+		switch what {
 		case "anon_inode:[io_uring]", "anon_inode:[userfaultfd]", "anon_inode:[perf_event]":
 			return fmt.Errorf("process %d uses %s of this host's kernel, and what is in there cannot be carried over", pid, strings.Trim(what[len("anon_inode:"):], "[]"))
+		}
+		var st unix.Stat_t
+		if file, deleted := strings.CutSuffix(what, " (deleted)"); deleted && !strings.HasPrefix(what, "/memfd:") && unix.Stat(at+d.Name(), &st) == nil &&
+			st.Mode&unix.S_IFMT == unix.S_IFREG && st.Nlink == 0 && st.Blocks*512 > ghosts {
+			return fmt.Errorf("process %d still has %s open, which was deleted and holds %s. That goes across while the program stands still, and no more than %s of it", pid, file, size(st.Blocks*512), size(ghosts))
 		}
 	}
 	return nil

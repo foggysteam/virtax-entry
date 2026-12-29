@@ -56,7 +56,7 @@ func (m *move) dump(ctx context.Context, round int, last bool) (ckpt.Dumped, err
 	args = append(args, "--tree", strconv.Itoa(c.PID), "--images-dir", dir, "--log-file", "dump.log", "-v2",
 		"--track-mem", "--page-server", "--ps-socket", "3",
 		"--freeze-cgroup", "/sys/fs/cgroup"+c.Cgroup, "--manage-cgroups=soft",
-		"--tcp-established", "--ext-unix-sk", "--file-locks", "--shell-job", "--ghost-limit", "1G",
+		"--tcp-established", "--ext-unix-sk", "--file-locks", "--shell-job", "--ghost-limit", strconv.Itoa(ghosts),
 		// The gate is shut, so CRIU has nothing to lock. What it does not lock, a crash cannot leave locked.
 		"--network-lock", "skip",
 		"--root", c.Sources[0], "--external", fmt.Sprintf("net[%d]:extRootNetNS", ns.Ino))

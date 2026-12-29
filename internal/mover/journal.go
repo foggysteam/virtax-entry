@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -36,7 +37,8 @@ type journal struct {
 	Rest    time.Duration    `json:",omitempty"` // it is to sleep whenever it had nothing to do for so long
 	Shut    bool             `json:",omitempty"` // its machine was told to keep out who comes straight there, and may still do it
 
-	runs time.Time // since when the original goes on, after undo
+	runs  time.Time // since when the original goes on, after undo
+	ahead bool      // the disk may say "commit" already, although this move has not come that far
 }
 
 // Started says when a process started, in the kernel's words, or nothing if there is none. With the number it makes sure
@@ -63,6 +65,8 @@ func Started(pid int) string {
 	return f[19]
 }
 
+var errUnknown = errors.New("the gate on this host is gone")
+
 // owner says who has the connection. The gate knows. But a firewall that is loaded anew takes the gate away, and so does a
 // restart of this host. Then the journal has to say it, and between its last two entries only the copy itself can. Once a move is
 // done, the original never gets it back, whatever the gate looks like.
@@ -78,7 +82,10 @@ func (j *journal) owner(ctx context.Context) (owner, error) {
 		// The copy says nothing before it was released, whatever became of the gate. So if it was not, nobody ever heard it.
 		var s wire.Status
 		if err := j.Machine.client().Call(ctx, "status", struct{}{}, &s); err != nil {
-			return "", fmt.Errorf("the gate on this host is gone, and only the machine %s at %s can say whether %s has moved, but it does not answer: %w", j.Machine.Name, j.Machine.Address, j.Container.Name, err)
+			if j.Machine.gone(ctx) { // then the original is all there is
+				return original, nil
+			}
+			return "", fmt.Errorf("%[5]w: only the machine %[1]s at %[2]s can say whether %[3]s has moved, and it does not answer: %[4]w. If it is stopped, start it. If it will never run again: transplant recover %[3]s --original", j.Machine.Name, j.Machine.Address, j.Container.Name, err, errUnknown)
 		}
 		if s.Released && s.Move == j.Machine.Mark {
 			return moved, nil
@@ -241,10 +248,27 @@ func (j *journal) neverSpoke(ctx context.Context) bool {
 	return !j.Container.heard(ctx)
 }
 
-// down says whether virtax says that the machine has stopped.
+// down says whether virtax says that the machine has stopped, or that there is none.
 func (x machine) down(ctx context.Context) bool {
+	if x.ID == "" {
+		return false
+	}
 	var now struct{ Phase string }
-	return x.ID != "" && vx(ctx, &now, "machine", "get", x.ID) == nil && now.Phase == "stopped"
+	if vx(ctx, &now, "machine", "get", x.ID) != nil {
+		return x.gone(ctx)
+	}
+	return now.Phase == "stopped"
+}
+
+// gone says whether virtax has no such machine any more. A question is answered by one server, out of what that one knows so far, and just
+// after its start this may be little. What is to change is decided by the whole cluster, so this asks for a change that changes nothing.
+func (x machine) gone(ctx context.Context) bool {
+	if x.ID == "" || x.Name == "" {
+		return false
+	}
+	const missing = 3 // how vx ends then (cli/src/failure.rs)
+	var ended *exec.ExitError
+	return errors.As(vx(ctx, nil, "machine", "update", x.ID, "--name", x.Name), &ended) && ended.ExitCode() == missing
 }
 
 // whileUp ends what waits for the machine's agent as soon as the machine has stopped. Without that, whoever asks it only

@@ -39,7 +39,7 @@ sudo iptables -t nat -A POSTROUTING -s $net.0/24 ! -o servers -j MASQUERADE
 
 if [ -z "${ALONE:-}" ]; then
 # The shared disk: a file that takes only the room it needs.
-truncate -s 192G pool.img
+truncate -s ${SHARED:-192}G pool.img
 sudo modprobe nvmet-tcp 2>/dev/null || { sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)" >/dev/null; sudo modprobe nvmet-tcp; }
 sudo bash -euc '
   mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config

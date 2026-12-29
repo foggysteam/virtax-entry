@@ -4,6 +4,7 @@
 #   outage.py shop       a stack of docker compose, one of three moved, goes through what happens to a stack, two restarts among it
 #   outage.py off        a container leaves it, and then it is switched off for good
 #   outage.py alone      virtax is on it as well (ALONE=1 test/cluster-up.sh), and all of it starts again, twice
+# The first one goes there too, and then virtax and its machines lose their power with it.
 import json, os, shlex, signal, subprocess, sys, time
 
 from moves import Asker, drop, sh
@@ -43,7 +44,8 @@ def said(r):
 
 subprocess.run(["scp", "-q", "-r", *SSH, os.path.join(here, "..", "out"), here, f"ubuntu@{OLD}:"], check=True)
 subprocess.run(["ssh", *SSH, f"ubuntu@{OLD}", "sudo sh -c 'mkdir -p /root/transplant; rm -rf /root/transplant/*; mv out test /root/transplant/; chown -R root: /root/transplant'"], check=True)
-print("the old host: " + old(f"echo $(uname -r), Docker $(docker version -f '{{{{.Server.Version}}}}'), {'and all of virtax:' if sys.argv[1] == 'alone' else 'and of virtax only'} $(vx version | head -1)").stdout.strip(), flush=True)
+ALONE = "VIRTAX_API" not in os.environ
+print("the old host: " + old(f"echo $(uname -r), Docker $(docker version -f '{{{{.Server.Version}}}}'), {'and all of virtax:' if ALONE else 'and of virtax only'} $(vx version | head -1)").stdout.strip(), flush=True)
 
 if sys.argv[1] == "power":
     for at in sys.argv[2:] or ["pause:after", "copy:after", "restore:after", "commit:before", "commit:after", "release:before", "release:after"]:
@@ -59,8 +61,7 @@ if sys.argv[1] == "power":
         if r.returncode:
             said(r)
         old("out/transplant forget paper --yes")
-        for m in json.loads(sh("vx machine list --json")).get("machines", []):
-            drop(m["id"])
+        old("for m in $(vx machine list --json | jq -r '.machines[].id'); do vx machine stop $m --force --wait; vx machine remove $m --disks all; done; sleep 2")
 
 parts = {"restart": ("services", "asleep", "judge"), "shop": ("first", "second", "last"), "alone": ("first", "second", "last")}.get(sys.argv[1], ())
 if sys.argv[1] == "shop":

@@ -130,11 +130,27 @@ func (j *journal) undo(ctx context.Context, say func(string, ...any)) error {
 			}
 		}
 	}
+	j.settle(say)
 	if err := j.Machine.giveUp(ctx); err != nil {
 		say("machine %s: %v", j.Machine.Name, err)
 	}
 	os.RemoveAll(c.scratch())
+	if j.Mover == os.Getpid() {
+		die("undo", "after")
+	}
 	return c.remove()
+}
+
+// settle writes down that the original goes on, if the journal on the disk may still say "commit". Whoever reads that when the gate is gone
+// asks the machine, and that is about to be removed. It is only for that case, so a full disk is no reason to stop.
+func (j *journal) settle(say func(string, ...any)) {
+	if j.Step != "commit" && !j.ahead {
+		return
+	}
+	j.Step, j.ahead = "taken back", false
+	if err := j.write(); err != nil {
+		say("%s: the journal cannot be written: %v", j.Container.Name, err)
+	}
 }
 
 // resume lets the original run. A pause that was on its way to Docker when the mover died can still arrive, so it looks twice.
@@ -162,6 +178,36 @@ func (j *journal) resume(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// Original ends a move of which nobody can say any more how far it had come, because its machine will never run again. The one who calls
+// this knows that. Then the original goes on. If anybody still can say it, that counts, and not the caller.
+func Original(ctx context.Context, name string, say func(string, ...any)) error {
+	for _, dir := range Journals() {
+		j, err := readJournal(dir)
+		if err != nil {
+			return err
+		}
+		if j.Container.Name != name {
+			continue
+		}
+		held, err := lock(dir, 10*time.Second)
+		if err != nil {
+			return err
+		}
+		if j, err = readJournal(dir); err == nil && j.Step == "commit" {
+			if _, unsure := j.owner(ctx); errors.Is(unsure, errUnknown) {
+				j.Step = "taken back"
+				err = j.write()
+			}
+		}
+		held.Close()
+		if err != nil {
+			return err
+		}
+		return Recover(ctx, dir, say)
+	}
+	return fmt.Errorf("no move of %s is known", name)
 }
 
 // Recover ends a move whose mover was killed: forward if it was committed, back if not. dir is where its journal is.
@@ -378,6 +424,7 @@ func (j *journal) afterRestart(ctx context.Context, who owner, say func(string, 
 			}
 		}
 	}
+	j.settle(say)
 	if err := j.Machine.giveUp(ctx); err != nil {
 		say("machine %s: %v", j.Machine.Name, err)
 	}

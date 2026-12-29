@@ -139,6 +139,8 @@ def trial(world, how, when, guard=True, late=False):
         env["TRANSPLANT_WORKER"] = "1"
     if how == "step":
         env["TRANSPLANT_DIE"] = when
+        if when.startswith("undo"):
+            env["TRANSPLANT_FAIL"] = "restore"
     if late:
         env["TRANSPLANT_HALT"] = "commit:before"
     log = open("/tmp/chaos.log", "w")
@@ -252,7 +254,8 @@ trial.count, plan = 0, []
 if a.steps:
     plan += [("step", f"{s}:{w}", g) for s in STEPS for w in ("before", "after") for g in (True, False)]
     # When CRIU has stopped the container, and asks whether the disk is done. And when all is over, but for the end of the process.
-    plan += [("step", s, g) for s in ("memory:stopped", "done:after") for g in (True, False)]
+    # And when the restore has failed, and all is cleaned up but for the journal, which had said already that a commit may have been.
+    plan += [("step", s, g) for s in ("memory:stopped", "done:after", "undo:after") for g in (True, False)]
 hows = ["worker", "mover and guard", "criu", "mid-dump", "mid-round", "all of it", "stop", "stop in a round", "stop in the last copy", "stop all of it", "the machine", "the agent"]
 hows = [h for h in hows if h.startswith(a.only)]
 world = World(workers=a.workers)

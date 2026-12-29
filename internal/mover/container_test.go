@@ -60,6 +60,31 @@ func TestTied(t *testing.T) {
 	}
 }
 
+// A deleted file that a program still has open goes across during the pause, and CRIU takes no large ones.
+func TestTiedToADeletedFile(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "large")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := unix.Fallocate(int(f.Fd()), 0, 0, ghosts+1<<20); err != nil {
+		t.Skip("no room for a large file here: ", err)
+	}
+	if err := tied(os.Getpid()); err != nil {
+		t.Error("it is not deleted:", err)
+	}
+	os.Remove(f.Name())
+	if err := tied(os.Getpid()); err == nil || !strings.Contains(err.Error(), f.Name()+" open, which was deleted") {
+		t.Errorf("a large file that was deleted: %v", err)
+	}
+	if err := f.Truncate(1 << 20); err != nil {
+		t.Fatal(err)
+	}
+	if err := tied(os.Getpid()); err != nil {
+		t.Error("a small one goes:", err)
+	}
+}
+
 // A container that can write next to a directory that is mounted into it can put a link to something of the host there.
 func TestOpenTakesOnlyWhatTheContainerSees(t *testing.T) {
 	dir := t.TempDir()

@@ -197,6 +197,11 @@ func (m *move) landingDisk(ctx context.Context, network string) (_ string, err e
 			return d.ID, nil
 		}
 	}
+	if l, ok := roomFor(ctx, ""); ok {
+		if err := l.takes(gib, "the disk that machines start from"); err != nil {
+			return "", err
+		}
+	}
 	m.Say("making the disk that machines start from, once")
 	label := "transplant-disk=" + newToken()[:16]
 	note := filepath.Join(journals, "disk", "unfinished")
@@ -263,27 +268,28 @@ func (m *move) landingDisk(ctx context.Context, network string) (_ string, err e
 
 var errSlow = errors.New("virtax did not copy a disk within two minutes. Is its storage pool full? vx node list --json shows poolFree")
 
-// room says how much the container's files take, and makes sure that virtax's storage has as much. What is in memory here is so
-// there too. What the program writes meanwhile comes on top, and nobody knows how much that is: see watch.
-func (m *move) room(ctx context.Context) (used int64, err error) {
-	var stored int64
+// takes says how much room the container's files need, and how much of that in virtax's storage. What is in memory here is so there too.
+// What the program writes meanwhile comes on top, and nobody knows how much that is: see watch.
+func (m *move) takes() (all, stored int64) {
 	for i, source := range m.c.Sources {
 		n := diskUsed(source)
-		used += n
+		all += n
 		if m.c.Trees[i].Memory == 0 {
 			stored += n
 		}
 	}
-	var p pool
-	if vx(ctx, &p, "cluster", "pool") != nil { // it cannot say how full it is, and that stops nobody
-		return used, nil
-	}
-	return used, p.takes(uint64(stored)+spare, "the files of this container")
+	return all, stored
 }
 
 func (m *move) makeMachine(ctx context.Context) error {
-	used, err := m.room(ctx)
-	if err != nil {
+	used, stored := m.takes()
+	room := func(machine string) error {
+		if l, ok := roomFor(ctx, machine); ok {
+			return l.takes(uint64(stored)+spare, "the files of this container")
+		}
+		return nil
+	}
+	if err := room(""); err != nil {
 		return err
 	}
 	network, block, err := m.network(ctx)
@@ -359,6 +365,10 @@ func (m *move) makeMachine(ctx context.Context) error {
 		return err
 	}
 	if err := x.started(ctx); err != nil {
+		return err
+	}
+	// Only now it is known which worker it is on. virtax chooses that by processors and memory, and not by the room for files.
+	if err := room(x.ID); err != nil {
 		return err
 	}
 	ctx, done := context.WithTimeout(ctx, 30*time.Second)

@@ -41,7 +41,7 @@ jobs:
           (docker build -q -o out . > build.log 2>&1 || tail -20 build.log; ls -l out) &
           (for i in python:3.13-alpine postgres:18-alpine redis:8-alpine node:24-alpine; do docker pull -q $i; done) &
           sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends openssh-server jq nftables >/dev/null
-          case "${{ inputs.virtax }}" in cluster) bash test/cluster-up.sh;; outage) OLD=1 bash test/cluster-up.sh;; alone) ALONE=1 bash test/cluster-up.sh;; *) WAIT=120 POOL=${{ contains(inputs.run, 'large.py') && 40 || 12 }} bash test/virtax-up.sh;; esac; wait; df -h / | tail -1
+          case "${{ inputs.virtax }}" in cluster) SHARED=${{ contains(inputs.run, 'share.py') && 72 || 192 }} bash test/cluster-up.sh;; outage) OLD=1 bash test/cluster-up.sh;; alone) ALONE=1 bash test/cluster-up.sh;; *) WAIT=120 POOL=${{ contains(inputs.run, 'large.py') && 40 || 12 }} bash test/virtax-up.sh;; esac; wait; df -h / | tail -1
       - name: run
         shell: bash
         env:

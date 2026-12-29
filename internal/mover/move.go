@@ -355,26 +355,26 @@ func (m *move) run(ctx context.Context) error {
 			return err
 		}
 		flush(10 * time.Second)
+		// From here on it is unwanted that Docker starts the original again by itself, for example with this host.
+		if !c.OneTime {
+			if err := setRestart(ctx, c.ID, restartPolicy{Name: "no"}); err != nil {
+				return err
+			}
+		}
+		if n := len(m.r.Rounds); n > 0 { // the last copy will be about as large as the one before, and needs room too
+			return m.agent.Call(ctx, "spend", wire.Warm{Bytes: int64(m.r.Rounds[n-1].Pages)*page*5/4 + 16<<20}, nil)
+		}
 		return nil
 	}); err != nil {
 		return err
 	}
 
-	// From here on it is unwanted that Docker starts the original again by itself, for example with this host.
-	if !c.OneTime {
-		if err := setRestart(ctx, c.ID, restartPolicy{Name: "no"}); err != nil {
-			return err
-		}
+	enough() // from here on there is a limit to all of it
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
 	}
-
 	limited, cancel := context.WithTimeoutCause(ctx, m.HeldAtMost, fmt.Errorf("it stood still for %s, the most that was allowed", m.HeldAtMost))
 	defer cancel()
-	if n := len(m.r.Rounds); n > 0 { // the last copy will be about as large as the one before, and needs room too
-		if err := m.agent.Call(limited, "spend", wire.Warm{Bytes: int64(m.r.Rounds[n-1].Pages)*page*5/4 + 16<<20}, nil); err != nil {
-			return err
-		}
-	}
-	enough() // from here on there is a limit to all of it
 	m.agent.Reach = 0
 	if err = m.step("hold", func() error { return c.holdNew(limited) }); err != nil {
 		return err
@@ -418,6 +418,7 @@ func (m *move) run(ctx context.Context) error {
 		written, began := make(chan error, 1), time.Now()
 		next := *m.j
 		next.Step = "commit"
+		m.j.ahead = !m.Rehearse && !m.Fork
 		go func() {
 			if m.Rehearse || m.Fork { // nothing is committed
 				written <- nil
@@ -537,14 +538,18 @@ func (m *move) watch(ctx context.Context) (watched context.Context, stop func())
 		}
 	})
 	all.Go(func() {
-		for last := uint64(0); asking.Err() == nil; {
-			var p pool
-			if vx(asking, &p, "cluster", "pool") == nil {
-				free, _ := p.free()
-				if err := p.lasts(max(last, free) - free); err != nil {
+		var last left
+		for seen := time.Now(); asking.Err() == nil; {
+			began := time.Now()
+			if now, ok := roomFor(asking, m.j.Machine.ID); ok {
+				lost := uint64(0)
+				if last.known && last.worker == now.worker { // virtax may not have answered for a while, and then this is more than goes from look to look
+					lost = until(last.free-min(now.free, last.free), began.Sub(seen), time.Since(began)+time.Second)
+				}
+				if err := now.lasts(lost); err != nil && asking.Err() == nil {
 					dead(err)
 				}
-				last = free
+				last, seen = now, began
 			}
 			select {
 			case <-asking.Done():

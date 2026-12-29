@@ -62,8 +62,10 @@ if a.half == "cut":
 
 was = json.load(open(KEPT))
 answered = int((open("/var/tmp/powercut.answers").read().split() or ["0"])[0])
-r = subprocess.run([a.transplant, "recover"], capture_output=True, text=True)
-print(r.stderr.strip())
+began = time.monotonic()
+while (r := subprocess.run([a.transplant, "recover"], capture_output=True, text=True)).returncode and time.monotonic() - began < 240:
+    time.sleep(5)  # as transplant watch does. If virtax is on this server too, it needs a while
+print(r.stderr.strip() + f"  ({time.monotonic() - began:.0f} s)")
 wrong = [] if r.returncode == 0 else ["recover failed"]
 state = sh("docker inspect -f '{{.State.Running}} {{.HostConfig.RestartPolicy.Name}}' paper")
 machines = [m["id"] for m in json.loads(sh("vx machine list --json")).get("machines", [])]

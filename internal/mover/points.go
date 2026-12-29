@@ -29,6 +29,7 @@ import (
 // thing is a machine, a disk, a point or a port, as vx tells it.
 type thing struct {
 	ID, Name, Phase, Made, Address, Range, Protocol string
+	On                                              string // the worker of a machine, if it is on one
 	Ready                                           bool
 	Port                                            int
 	Labels                                          map[string]string
@@ -361,10 +362,15 @@ func carryOn(ctx context.Context, p *thing, name, address string, egress []strin
 	return x, nil
 }
 
-// pool is virtax's storage. It keeps some of it, at most a quarter, for what is new.
+// pool is what virtax says about the storage of all its workers.
 type pool struct {
-	Volumes []struct{ Size, Used uint64 }
-	Reserve uint64
+	Volumes []struct {
+		Size, Used, Handed uint64
+		By                 []struct {
+			Node         string
+			Handed, Used uint64
+		}
+	}
 }
 
 var (
@@ -374,57 +380,125 @@ var (
 
 const gib = 1 << 30
 
-func (p pool) free() (free uint64, known bool) {
-	var size, used uint64
-	for _, v := range p.Volumes {
-		size, used = size+v.Size, used+v.Used
-	}
-	return size - min(used, size), size > 0
+// left is the storage that the machines of one worker can still have, and how much of that virtax keeps for what is new. Once no more is
+// free than it keeps, the writes of a disk that is there already wait.
+type left struct {
+	worker     string
+	free, kept uint64
+	known      bool // whether virtax has said anything about a pool
 }
 
-// takes says whether the pool can hold this much more, and what is wrong if not.
-func (p pool) takes(more uint64, what string) error {
-	free, known := p.free()
-	if !known || more+p.Reserve < free {
+// at reckons as virtax does (place_for and kept in worker/bin/src/state.rs). A worker has what it was handed of the pool, and what nobody
+// was handed yet. What other workers have left is of no use to it. 5% are kept, but at least 64 GiB, and at most a quarter.
+func (p pool) at(worker string) left {
+	var size, all, used uint64
+	for _, v := range p.Volumes {
+		size += v.Size
+		all += v.Size - min(v.Handed, v.Size)
+		if len(v.By) == 0 {
+			used += v.Used
+		}
+		for _, by := range v.By {
+			if by.Node == worker {
+				all, used = all+by.Handed, used+by.Used
+			}
+		}
+	}
+	return left{worker, all - min(used, all), min(max(all/20, 64*gib), all/4), size > 0}
+}
+
+// best is the worker with the most room. It is for a machine that is on none yet. One that was handed nothing is not named.
+func (p pool) best() left {
+	best := p.at("")
+	for _, v := range p.Volumes {
+		for _, by := range v.By {
+			if l := p.at(by.Node); l.free-min(l.kept, l.free) > best.free-min(best.kept, best.free) {
+				best = l
+			}
+		}
+	}
+	return best
+}
+
+func (l left) on() string {
+	if l.worker == "" {
+		return ""
+	}
+	return " for the machines on " + l.worker
+}
+
+// takes says whether there is room for this much more, and what is wrong if not.
+func (l left) takes(more uint64, what string) error {
+	if !l.known || more+l.kept < l.free {
 		return nil
 	}
-	return fmt.Errorf("%w: %.1f GiB are free, %s may take %.1f GiB, and once no more than %.1f GiB are left, everything that machines write waits. vx cluster pool shows it",
-		errFull, float64(free)/gib, what, float64(more)/gib, float64(p.Reserve)/gib)
+	return fmt.Errorf("%w: %.1f GiB are free%s, %s may take %.1f GiB, and once no more than %.1f GiB are left, everything that machines write waits. vx cluster pool shows it",
+		errFull, float64(l.free)/gib, l.on(), what, float64(more)/gib, float64(l.kept)/gib)
 }
 
 // spare is what a move leaves of the pool, so that it can still end, and take its machine away again.
 const spare = gib / 4
 
-// lasts says whether the pool will still have room when somebody looks again. Since the last look it lost this much.
-func (p pool) lasts(lost uint64) error {
-	free, known := p.free()
-	if !known || p.Reserve+spare+2*lost < free {
+// lasts says whether there will still be room when somebody looks again, if it goes on losing as much as this until then.
+func (l left) lasts(lost uint64) error {
+	if !l.known || l.kept+spare+2*lost < l.free {
 		return nil
 	}
-	return fmt.Errorf("%w: only %.1f GiB are free, and once no more than %.1f GiB are left, everything that machines write waits. So this ends before that. vx cluster pool shows it",
-		errFull, float64(free)/gib, float64(p.Reserve)/gib)
+	return fmt.Errorf("%w: only %.1f GiB are free%s, and once no more than %.1f GiB are left, everything that machines write waits. So this ends before that. vx cluster pool shows it",
+		errFull, float64(l.free)/gib, l.on(), float64(l.kept)/gib)
 }
 
-// room makes sure that the memory of the container's machine can be written down. That may use what virtax keeps for what is
-// new, but the writes of a disk that is there already may not. They would wait then, without an end and without an error, and
-// with them this container and its neighbours. A virtax that cannot say how full it is does not stop anybody. Until the file
-// is closed, nobody else on this host begins with that, because two could each find room for one.
-func (j *journal) room(ctx context.Context, wait time.Duration) (*holding, error) {
+// until says how much will go in the time to come, if so much went in the time before.
+func until(lost uint64, before, next time.Duration) uint64 {
+	return uint64(float64(lost) * next.Seconds() / max(before, time.Second).Seconds())
+}
+
+// roomFor asks virtax how much storage a machine can still have, or without a machine, how much there is at best. A virtax that cannot say
+// it, or does not answer, stops nobody.
+func roomFor(ctx context.Context, machine string) (left, bool) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	var p pool
+	if vx(ctx, &p, "cluster", "pool") != nil {
+		return left{}, false
+	}
+	if machine == "" {
+		return p.best(), true
+	}
+	var x thing
+	if vx(ctx, &x, "machine", "get", machine) != nil {
+		return left{}, false
+	}
+	if x.On == "" { // it sleeps, and wakes wherever there is room
+		return p.best(), true
+	}
+	return p.at(x.On), true
+}
+
+// toWrite makes sure that the memory of a machine can be written down. That may use what virtax keeps for what is new, but the writes of
+// a disk that is there already may not. They would wait then, without an end and without an error, and with them this container and its
+// neighbours. Until the file is closed, nobody else on this host begins with that, because two could each find room for one.
+func toWrite(ctx context.Context, machine string, wait time.Duration) (*holding, error) {
 	alone, err := claim(filepath.Join(journals, "pool"), wait)
 	if errors.Is(err, unix.EWOULDBLOCK) {
 		return nil, errWriting
 	} else if err != nil {
 		return nil, err
 	}
-	var p pool
+	limited, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	var x struct{ Shape struct{ Memory uint64 } }
-	if vx(ctx, &p, "cluster", "pool") == nil && vx(ctx, &x, "machine", "get", j.Machine.ID) == nil {
-		if err := p.takes(x.Shape.Memory, "the memory of this machine"); err != nil {
+	if l, ok := roomFor(ctx, machine); ok && vx(limited, &x, "machine", "get", machine) == nil {
+		if err := l.takes(x.Shape.Memory, "the memory of this machine"); err != nil {
 			alone.Close()
 			return nil, err
 		}
 	}
 	return alone, nil
+}
+
+func (j *journal) room(ctx context.Context, wait time.Duration) (*holding, error) {
+	return toWrite(ctx, j.Machine.ID, wait)
 }
 
 // calm waits until the container's machine answers at once again, for half a second on end, and says how long that took and whether
@@ -687,12 +761,18 @@ func outOfDocker(ctx context.Context, o Options, count int) ([]Fork, error) {
 		return forks, err
 	}
 	defer abandon(ctx, label)
+	alone, err := toWrite(ctx, r.Fork.Machine, 30*time.Second)
+	if err != nil {
+		return forks, fmt.Errorf("only the first fork was made: %w", err)
+	}
+	defer alone.Close()
 	if err := vx(ctx, &p, "machine", "capture", r.Fork.Machine, "--name", "for-a-fork", "--label", of(r.container.ID), "--label", label); err != nil {
 		return forks, err
 	}
-	if err := vx(ctx, nil, "point", "wait", p.ID); err != nil {
+	if err := (&Point{ID: p.ID, Name: "of the first fork"}).written(ctx, 10*time.Minute); err != nil {
 		return forks, err
 	}
+	alone.Close()
 	more, err := copies(ctx, r.container, r.by, &p, names[1:], o)
 	return append(forks, more...), err
 }
