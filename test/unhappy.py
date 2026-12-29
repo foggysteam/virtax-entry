@@ -125,11 +125,14 @@ def lost_machine():
     agent, port = x["Agent"].rsplit(":", 1)
     sh(f"nft 'add table inet cut; add chain inet cut o {{ type filter hook output priority -400; }}; add rule inet cut o ip daddr {agent} tcp dport {port} drop'")
     os.kill(pid, signal.SIGKILL)
-    said = guard.communicate()[1].strip().splitlines()
+    time.sleep(20)
+    goes_on = guard.poll() is None  # it would try for ten minutes. Here nobody waits for that
+    guard.kill()
+    guard.communicate()
     r = run("recover", "ledger", "--original")
     last = world.end()
-    check(r.returncode and "vx machine stop" in r.said[-1] and not last["wrong"] and last["last"] != host and inspect("ledger", ".State.Paused") == "true" and status()[0]["MachineID"] == x["ID"],
-          f"nobody reaches the machine's agent, but virtax says that it runs: the original does not go on, whoever asks for it. The copy does: {last['answered']} requests, none lost {last['wrong'] or ''} {said[-1:]} {r.said[-1:]}")
+    check(goes_on and r.returncode and "vx machine stop" in r.said[-1] and not last["wrong"] and last["last"] != host and inspect("ledger", ".State.Paused") == "true" and status()[0]["MachineID"] == x["ID"],
+          f"nobody reaches the machine's agent, but virtax says that it runs: the original does not go on, whoever asks for it. The copy does: {last['answered']} requests, none lost {last['wrong'] or ''} {goes_on} {r.said[-1:]}")
     sh(f"vx machine stop {x['ID']} --force --wait")
     r = run("recover")
     check(r.returncode and "--original" in r.said[-1] and inspect("ledger", ".State.Paused") == "true", f"the machine has stopped for good: the original waits until somebody says so {r.said[-1:]}")
