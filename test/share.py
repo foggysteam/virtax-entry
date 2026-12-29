@@ -18,8 +18,8 @@ def check(good, text):
         wrong.append(text)
 
 
-def vx(command):
-    return json.loads(sh(f"vx {command} --json"))
+def vx(command, runs=""):
+    return json.loads(sh(f"vx {command} --json {runs}"))
 
 
 def room(worker):
@@ -49,7 +49,7 @@ def fill(name, leave):
     """A machine on the small worker that writes until so many GiB are left there."""
     disk = vx(f"disk from-image docker.io/library/python:3.13-alpine --name {name}")["id"]
     sh(f"vx disk wait {disk}")
-    machine = vx(f"machine create {disk} --name {name} --wait -- sleep infinity")
+    machine = vx(f"machine create {disk} --name {name} --wait", "-- sleep infinity")
     if vx(f"machine get {machine['id']}")["on"] != small:
         raise SystemExit(f"{name} is on the wrong worker")
     for _ in range(20):  # in steps, because its file system writes for itself too
