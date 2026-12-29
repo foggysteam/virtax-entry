@@ -35,7 +35,7 @@ virtax can copy a running machine and put it away, memory and all. transplant gi
 <table>
 <tr><td align="right"><b>0.51&nbsp;s</b></td><td>That long a Postgres stood still, with 300 payments a second coming in. Docker and virtax were on one server here. <a href="https://github.com/foggysteam/virtax-entry/actions/runs/52391194100">All 21,484 payments</a> were there afterwards, each of them once.</td></tr>
 <tr><td align="right"><b>40</b></td><td><a href="docs/measurements.md#which-programs">Images from Docker Hub</a> move as they are, MySQL, MongoDB and ClickHouse among them.</td></tr>
-<tr><td align="right"><b>343</b></td><td>Times it was <a href="docs/measurements.md#killed-at-every-moment">killed or stopped on purpose</a> in the middle of its work. Each time exactly one copy went on.</td></tr>
+<tr><td align="right"><b>347</b></td><td>Times it was <a href="docs/measurements.md#killed-at-every-moment">killed or stopped on purpose</a> in the middle of its work. Each time exactly one copy went on.</td></tr>
 <tr><td align="right"><b>21</b></td><td><a href="criu/">Patches to CRIU</a>, the program that writes processes down and makes them again, were needed for this.</td></tr>
 </table>
 
