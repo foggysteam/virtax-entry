@@ -96,20 +96,22 @@ def cut_network():
 
 
 def machine_gone():
-    # The program may end in the machine right after the commit, and the machine with it. Nobody has heard the copy yet, so the original goes on.
-    world = World()
-    guard = subprocess.Popen([a.transplant, "move", "ledger"], env=os.environ | {"TRANSPLANT_HALT": "commit:after"}, stderr=subprocess.PIPE, text=True)
-    pid = halted(guard)
-    sh(f"vx machine stop {status()[0]['MachineID']} --force --wait")
-    os.kill(pid, signal.SIGCONT)
-    began = time.monotonic()
-    said = guard.communicate()[1].strip().splitlines()
-    took = time.monotonic() - began
-    time.sleep(1)
-    last = world.end()
-    check(not last["wrong"] and last["last"] == host and took < 5 and not leftovers(),
-          f"the machine stops right after the commit: the original goes on, {last['answered']} requests, none lost, longest wait {last['longest_ms']} ms, over after {took:.1f} s: {said[-1:]} {leftovers()}")
-    gone()
+    # The machine ends. In a round when CRIU has just stopped the program, at the start of the pause, and right after the commit, when nobody
+    # has heard the copy yet. Each time the original goes on, and soon: nobody waits until a connection to a dead machine gives up.
+    for at in "memory:stopped", "copy:before", "commit:after":
+        world = World()
+        guard = subprocess.Popen([a.transplant, "move", "ledger"], env=os.environ | {"TRANSPLANT_HALT": at}, stderr=subprocess.PIPE, text=True)
+        pid = halted(guard)
+        sh(f"vx machine stop {status()[0]['MachineID']} --force --wait")
+        os.kill(pid, signal.SIGCONT)
+        began = time.monotonic()
+        said = guard.communicate()[1].strip().splitlines()
+        took = time.monotonic() - began
+        time.sleep(1)
+        last = world.end()
+        check(not last["wrong"] and last["last"] == host and took < 5 and last["longest_ms"] < 3000 and not leftovers(),
+              f"the machine stops at {at}: the original goes on, {last['answered']} requests, none lost, longest wait {last['longest_ms']} ms, over after {took:.1f} s: {said[-1:]} {leftovers()}")
+        gone()
 
 
 def slow_answer():

@@ -1,6 +1,7 @@
 package mover
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -111,7 +112,7 @@ func (m *move) dump(ctx context.Context, round int, last bool) (ckpt.Dumped, err
 			stopped <- err
 			// Before CRIU lets them go on, it asks the machine what it has of the round before, and waits for the answer.
 			most := min(m.HeldAtMost, 4*time.Second+time.Duration(float64(m.needs())/gib*float64(time.Second)))
-			for end := time.Now().Add(most); err == nil && ctx.Err() == nil && traced(c.PID); time.Sleep(20 * time.Millisecond) {
+			for end := time.Now().Add(most); err == nil && ctx.Err() == nil && c.held(); time.Sleep(20 * time.Millisecond) {
 				if time.Now().After(end) {
 					cut(fmt.Errorf("a copy of its memory while it runs held it still for more than %s", most.Round(100*time.Millisecond)))
 				}
@@ -241,7 +242,14 @@ var errUnaccepted = errors.New("clients have connected that the container does n
 
 var errStrangers = errors.New("processes that did not come from the container's first one, such as a docker exec or a health check, keep running in it")
 
-// traced says whether somebody holds a process as a debugger does, and so CRIU too.
+// held says whether CRIU holds the program. It freezes all of it, then holds each process as a debugger does, and only then thaws it. So
+// whoever looks in this order finds one or the other.
+func (c *container) held() bool {
+	frozen, _ := os.ReadFile("/sys/fs/cgroup" + c.Cgroup + "/cgroup.freeze")
+	return string(bytes.TrimSpace(frozen)) == "1" || traced(c.PID)
+}
+
+// traced says whether somebody holds a process as a debugger does.
 func traced(pid int) bool {
 	raw, _ := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
 	_, by, found := strings.Cut(string(raw), "\nTracerPid:\t")
