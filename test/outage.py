@@ -48,12 +48,18 @@ ALONE = "VIRTAX_API" not in os.environ
 print("the old host: " + old(f"echo $(uname -r), Docker $(docker version -f '{{{{.Server.Version}}}}'), {'and all of virtax:' if ALONE else 'and of virtax only'} $(vx version | head -1)").stdout.strip(), flush=True)
 
 if sys.argv[1] == "power":
+    # The first move on a server makes the disk that all machines start from. That downloads a system, and has nothing to do with this.
+    began = time.monotonic()
+    r = old("docker run -d --name first python:3.13-alpine sleep infinity && out/transplant move first --rehearse; docker rm -f first")
+    said(r)
+    print(f"      that was the first rehearsal, and took {time.monotonic() - began:.0f} s", flush=True)
     for at in sys.argv[2:] or ["pause:after", "copy:after", "restore:after", "commit:before", "commit:after", "release:before", "release:after"]:
         before = boot()
         r = old(f"python3 -u test/powercut.py cut {at}")
         said(r)
         if "The power goes now" not in r.stdout:
             check(False, f"the power did not go at {at}")
+            said(old("out/transplant recover; out/transplant status; vx cluster pool; vx machine list; dmesg | tail -5"))
             continue
         again(before)
         r = old("python3 -u test/powercut.py judge")

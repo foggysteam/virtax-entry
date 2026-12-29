@@ -3,7 +3,7 @@
 #   powercut.py judge                                                                      after it has started again
 # The program appends to a file and makes sure that it is on the disk before it answers. So every answer has to be found later
 # in the files of whoever goes on. The answers are kept on the disk too, by a client that makes sure of each before the next.
-import argparse, json, os, subprocess, sys, time
+import argparse, json, os, signal, subprocess, sys, time
 
 from moves import sh
 
@@ -48,8 +48,10 @@ if a.half == "cut":
         if move.poll() is not None:
             sys.exit(f"the move ended before it came to {a.at}: {open(said.name).read()}")
         if time.monotonic() - began > 400:
-            move.kill()
-            sys.exit(f"the move does not come to {a.at}: {open(said.name).read()}")
+            pressure = "".join(f"{x}: {open('/proc/pressure/' + x).readline()}" for x in ("cpu", "io", "memory"))
+            move.send_signal(signal.SIGQUIT)  # Go says then what each part of it is waiting for
+            move.wait()
+            sys.exit(f"the move does not come to {a.at}: {open(said.name).read()}\n{pressure}")
         time.sleep(0.01)
     s = json.loads(sh(f"{a.transplant} status"))[0]
     with open(KEPT, "w") as f:
