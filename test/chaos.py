@@ -11,6 +11,7 @@ p.add_argument("--steps", action="store_true", help="die once before and once af
 p.add_argument("--random", type=int, default=0, help="this many kills at random moments")
 p.add_argument("--late", type=int, default=0, help="this many kills at random moments between the commit and the end, a few hundredths of a second that --random hardly ever hits")
 p.add_argument("--only", default="", help="of the ways to end a move at random, only those that begin so")
+p.add_argument("--near", action="store_true", help="the random moments are all shortly before the pause, or in it")
 p.add_argument("--seed", type=int, default=int(time.time()))
 p.add_argument("--workers", type=int, default=6)
 p.add_argument("--transplant", default=os.path.join(here, "..", "out", "transplant"))
@@ -143,10 +144,11 @@ def trial(world, how, when, guard=True, late=False):
             env["TRANSPLANT_FAIL"] = "restore"
     if late:
         env["TRANSPLANT_HALT"] = "commit:before"
-    log = open("/tmp/chaos.log", "w")
+    log = open("/tmp/chaos.log", "a")
+    log.truncate(0)
     world.say("mark")
     program = sh(f"docker inspect -f '{{{{.State.Pid}}}}' {NAME}")
-    move = subprocess.Popen([a.transplant, "move", NAME, *a.flags], env=env, stdout=log, stderr=log)
+    move, began = subprocess.Popen([a.transplant, "move", NAME, *a.flags], env=env, stdout=log, stderr=log), time.monotonic()
     trial.hit, trial.where = True, ""
     trial.gone = trial.lost = trial.mended = False
     trial.held = trial.new = 0
@@ -188,8 +190,10 @@ def trial(world, how, when, guard=True, late=False):
         elif how == "all of it":
             trial.hit = kill("transplant move|criu (pre-)?dump|nft -f|ip -batch") > 0
         elif how == "the machine":
-            there = machine()
+            there, asked = machine(), time.monotonic()
             trial.hit = bool(there) and subprocess.run(["vx", "machine", "stop", "--force", there], capture_output=True).returncode == 0
+            log.write(f"        (the test had asked virtax to stop the machine {asked - began:.2f} s after the start of the move, and that took {time.monotonic() - asked:.2f} s)\n")
+            log.flush()
         elif how == "the agent":
             there = machine()
             trial.hit = bool(there) and "hit" in subprocess.run(["vx", "machine", "exec", there, "--no-terminal", "--", "sh", "-c", "pkill -9 -f '[t]ransplant agent' && echo hit"], capture_output=True, text=True).stdout
@@ -290,9 +294,11 @@ if a.random:
         raise SystemExit("the rehearsal failed: " + r.stderr)
     took = {s["name"]: s["ms"] / 1000 for s in json.loads(r.stdout)["steps"]}
     span = sum(took.values())
+    first = max(span - sum(took[s] for s in ("hold", "pause", "close", "copy", "restore")) - 1.5, 0) if a.near else 0
     for i in range(a.random):
         how = hows[i % len(hows)]
-        plan.append((how, rng.uniform(0, took["copy"] * 0.8 if how in ("mid-dump", "stop in the last copy") else 0.03 if how in ("mid-round", "stop in a round") else span * 1.02), True))
+        inside = took["copy"] * 0.8 if how in ("mid-dump", "stop in the last copy") else 0.03 if how in ("mid-round", "stop in a round") else 0
+        plan.append((how, rng.uniform(0, inside) if inside else rng.uniform(first, span * 1.02), True))
 rng.shuffle(plan)
 tally, hits, late_hits, failed, lost_machines, died, waits, requests = collections.Counter(), collections.Counter(), collections.Counter(), 0, 0, 0, [], 0
 for i, (how, when, guard, *late) in enumerate(plan):
@@ -309,6 +315,8 @@ for i, (how, when, guard, *late) in enumerate(plan):
     if wrong:
         failed += 1
         print("        " + open("/tmp/chaos.log").read().replace("\n", "\n        "))
+    if waits[-1] > 3000 and not wrong:
+        print("         that was long:\n        " + open("/tmp/chaos.log").read().replace("\n", "\n        "))
     if trial.lost:
         died += 1
         print("         kill -9 hit CRIU in the moment when it enters the program, which ended the program. Docker has started it again")
