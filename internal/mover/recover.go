@@ -242,11 +242,11 @@ func believe(ctx context.Context, dir string, stuck error, say func(string, ...a
 		return fmt.Errorf("virtax says that machine %[1]s is %[2]s. So it may still say whether %[3]s has moved, and it may have what clients were told since then. If it is to be given up all the same, stop it before: vx machine stop %[4]s --force. Without that: %[5]w", x.Name, now, j.Container.Name, x.ID, stuck)
 	}
 	say("%s: machine %s is given up. If the copy in it has done anything, that is lost", j.Container.Name, x.Name)
-	if who.left() {
-		return j.Container.takeBack(ctx, true)
-	}
 	j.Step = "taken back"
-	return j.write()
+	if err := j.write(); err != nil || !who.left() {
+		return err
+	}
+	return j.Container.takeBack(ctx, true) // until then the gate counts, and this can be done again
 }
 
 // Recover ends a move whose mover was killed: forward if it was committed, back if not. dir is where its journal is.
@@ -322,7 +322,11 @@ func Recover(ctx context.Context, dir string, say func(string, ...any)) error {
 		return j.afterRestart(ctx, who, say)
 	}
 	if !who.left() {
-		say("%s: it had not moved yet. The original goes on", c.Name)
+		if j.Step == "taken back" {
+			say("%s: the original goes on", c.Name)
+		} else {
+			say("%s: it had not moved yet. The original goes on", c.Name)
+		}
 		return j.undo(ctx, say)
 	}
 	if j.Step == "done" {

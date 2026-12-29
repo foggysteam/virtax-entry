@@ -2,7 +2,7 @@
 # cut, a client that waits for a slow answer, a way back that was a mistake, and somebody who works on the old copy in Docker.
 # Runs as root on the old host.
 #   unhappy.py [--only WORD] [--transplant PATH]
-import argparse, json, os, signal, socket, subprocess, sys, threading, time
+import argparse, glob, json, os, signal, socket, subprocess, sys, threading, time
 
 from moves import Asker, World, drop, here, outside, patient, sh
 
@@ -144,14 +144,22 @@ def silent_virtax():
     # The mover is killed while the program stands still, and at that moment virtax takes questions and answers none. What the mover had asked
     # must not hold up the one who comes after it.
     world = World()
-    guard = subprocess.Popen([a.transplant, "move", "ledger"], env=os.environ | {"TRANSPLANT_HALT": "hold:after"}, stderr=subprocess.PIPE, text=True)
+    guard = subprocess.Popen([a.transplant, "move", "ledger"], env=os.environ | {"TRANSPLANT_HALT": "copy:before"}, stderr=subprocess.PIPE, text=True)
     pid = halted(guard)
-    frozen = f"/sys/fs/cgroup{open('/proc/' + inspect('ledger', '.State.Pid') + '/cgroup').read().strip().split('::')[1]}/cgroup.freeze"
     sh("systemctl kill -s STOP virtax-control")
+
+    def asks():
+        for path in glob.glob(f"/proc/{pid}/task/*/children"):
+            try:
+                if any(open(f"/proc/{child}/comm").read() == "vx\n" for child in open(path).read().split()):
+                    return True
+            except OSError:
+                pass
+
     os.kill(pid, signal.SIGCONT)
     end = time.monotonic() + 5
-    while not (hit := open(frozen).read().strip() == "1" and sh(f"pgrep -P {pid} -x vx", check=False)) and time.monotonic() < end and guard.poll() is None:
-        time.sleep(0.002)
+    while not (hit := asks()) and time.monotonic() < end and guard.poll() is None:
+        pass
     os.kill(pid, signal.SIGKILL)
     time.sleep(9)
     sh("systemctl kill -s CONT virtax-control")
