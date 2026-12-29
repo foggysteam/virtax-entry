@@ -149,6 +149,12 @@ func (m *move) dump(ctx context.Context, round int, last bool) (ckpt.Dumped, err
 		out, _ := os.ReadFile(said.Name())
 		if ctx.Err() != nil {
 			err = context.Cause(ctx)
+		} else if strings.Contains(string(out), "EOF reading page-server") { // the other side has ended, and knows why
+			soon, enough := context.WithTimeout(ctx, 5*time.Second)
+			if why := m.agent.Call(soon, "pages-done", wire.Pages{Round: round}, nil); why != nil {
+				err = fmt.Errorf("%w: in the machine: %w", err, why)
+			}
+			enough()
 		}
 		return ckpt.Dumped{}, fmt.Errorf("criu %s: %w: %s%s", args[0], err, out, logged(filepath.Join(dir, "dump.log")))
 	}

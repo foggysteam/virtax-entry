@@ -1,7 +1,7 @@
 # How long a large Postgres stands still: its shared buffers are filled, and a shop pays into it 300 times a second. Every
 # number is a real move. The books have to balance afterwards. Runs as root on the old host.
 #   large.py [--sizes 1,2,4] [--writes] [--clients 20] [--away 0] [--transplant PATH] -- FLAGS FOR transplant move
-import argparse, glob, json, os, re, subprocess, sys, threading, time
+import argparse, glob, json, os, re, socket, subprocess, sys, threading, time
 
 from moves import drop, sh
 
@@ -22,12 +22,17 @@ def farther():
     for _ in range(1200):
         for path in glob.glob("/var/lib/transplant/*/journal.json"):
             try:
-                at = json.load(open(path))["Machine"]["Address"]
+                x = json.load(open(path))["Machine"]
+                at, agent = x["Address"], x["Agent"].rsplit(":", 1)
+                socket.create_connection(agent, 5).close()
             except (OSError, ValueError, KeyError):
                 continue
             if at:
                 farther.device = re.search(r" dev (\S+)", sh(f"ip -o route get {at}"))[1]
-                print(sh(f"tc qdisc replace dev {farther.device} root netem delay {a.away}ms limit 100000 2>&1; ping -c 3 -q {at} | tail -1", check=False), flush=True)
+                said = sh(f"tc qdisc replace dev {farther.device} root netem delay {a.away}ms limit 100000 2>&1; tc qdisc show dev {farther.device}", check=False)
+                began = time.monotonic()
+                socket.create_connection(agent, 5).close()
+                print(f"{said}: a connection to the machine takes {(time.monotonic() - began) * 1000:.1f} ms", flush=True)
                 return
         time.sleep(0.1)
 
