@@ -57,6 +57,7 @@ type container struct {
 	OneTime  bool                // docker run --rm
 	Memory   int64               // what its processes hold, each counted alone, without the files the kernel keeps for them
 	Shared   int64               // the part of it that they share
+	Making   int64               // what CRIU takes beside them in the machine while it makes them there
 }
 
 func (c *container) short() string { return c.ID[:12] }
@@ -186,7 +187,8 @@ func examine(ctx context.Context, name string, copyShared bool) (*container, err
 		c.Shared += max(0, out-swapped)
 	}
 	c.Memory = c.Shared + max(own, alone) + swapped
-	if c.Spec, err = roomier(c.Spec, c.Memory, max(0, alone-own)+max(0, swapped-out), len(pids)); err != nil {
+	c.Making = toMake(len(pids), mappings(pids))
+	if c.Spec, err = roomier(c.Spec, c.Memory, max(0, alone-own)+max(0, swapped-out), c.Making); err != nil {
 		return nil, err
 	}
 	return c, c.fits()
@@ -240,9 +242,9 @@ func available() (kib int64) {
 }
 
 // roomier lets the container have more memory in the machine, if what it may have here is too little there. What a process still has in common
-// with the one that it was forked from is there once here, and once for each of them there: that is what it holds more. And CRIU, which makes the
-// processes, does so within the same limit.
-func roomier(spec []byte, holds, more int64, processes int) ([]byte, error) {
+// with the one that it was forked from is there once here, and once for each of them there: that is what it holds more. And CRIU does its making
+// within the same limit.
+func roomier(spec []byte, holds, more, making int64) ([]byte, error) {
 	var c map[string]any
 	d := json.NewDecoder(bytes.NewReader(spec))
 	d.UseNumber()
@@ -254,7 +256,7 @@ func roomier(spec []byte, holds, more int64, processes int) ([]byte, error) {
 	memory, _ := resources["memory"].(map[string]any)
 	most, _ := strconv.ParseInt(fmt.Sprint(memory["limit"]), 10, 64)
 	both, _ := strconv.ParseInt(fmt.Sprint(memory["swap"]), 10, 64) // -1: as much as there is
-	room := 4<<20 + int64(processes)<<20/2
+	room := 4<<20 + making
 	if most <= 0 || holds+room <= most {
 		return spec, nil
 	}
@@ -280,6 +282,22 @@ func anonymous(pids []int) (here, swapped int64) {
 		}
 	}
 	return here, swapped
+}
+
+// toMake is how much memory CRIU takes at most while it makes so many processes that have so many mappings together. Each begins as a copy of
+// CRIU, which knows of all processes and all mappings, and all are there before the first one becomes what it was. So for each it is more, the
+// more there are. This is measured, not derived, and has a quarter to spare.
+func toMake(processes, mappings int) int64 {
+	return int64(processes) * (1<<20 + int64(processes)*4<<10 + int64(mappings)*40)
+}
+
+// mappings counts the parts of the processes' address spaces.
+func mappings(pids []int) (n int) {
+	for _, pid := range pids {
+		raw, _ := os.ReadFile(fmt.Sprintf("/proc/%d/maps", pid))
+		n += bytes.Count(raw, []byte("\n"))
+	}
+	return n
 }
 
 func tcpPort(name string) int {

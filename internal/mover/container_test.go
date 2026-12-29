@@ -273,15 +273,29 @@ func TestRoomier(t *testing.T) {
 			}
 			return n
 		}
-		got, err := roomier(fmt.Appendf(nil, file, in(c.most), in(c.both)), c.holds*mib, c.more*mib, 2)
+		got, err := roomier(fmt.Appendf(nil, file, in(c.most), in(c.both)), c.holds*mib, c.more*mib, mib)
 		if want := fmt.Sprintf(file, in(c.want), in(c.swap)); err != nil || string(got) != want {
 			t.Errorf("%+v\ngot  %s\nwant %s\n%v", c, got, want, err)
 		}
 	}
 	for _, none := range []string{`{}`, `{"linux":{"resources":{}}}`} {
-		if got, err := roomier([]byte(none), 150, 50, 2); err != nil || string(got) != none {
+		if got, err := roomier([]byte(none), 150, 50, 1); err != nil || string(got) != none {
 			t.Errorf("%s: %v", got, err)
 		}
+	}
+}
+
+// What CRIU took in the machine while it made the processes of Postgres with 60 to 290 clients, and of a shell with 300 to 1200 sleeps.
+func TestMaking(t *testing.T) {
+	for _, c := range []struct{ processes, mappings, took int }{
+		{69, 10021, 86}, {129, 18700, 192}, {259, 37900, 655}, {299, 43768, 879}, {301, 5420, 452}, {601, 10820, 1597}, {1201, 21620, 6138},
+	} {
+		if got := int(toMake(c.processes, c.mappings) >> 20); got < c.took*6/5 || got > c.took*8/5 {
+			t.Errorf("%d processes: %d MiB, and it took %d", c.processes, got, c.took)
+		}
+	}
+	if n := mappings([]int{os.Getpid(), os.Getpid()}); n < 20 {
+		t.Errorf("this program has %d mappings, counted twice", n)
 	}
 }
 

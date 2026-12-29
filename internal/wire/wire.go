@@ -134,6 +134,7 @@ type Restore struct {
 	Stdio   []string // what the container's first three descriptors were
 	Unread  []Datagram
 	Waiting []Ends // connections on which the other side spoke last
+	Making  int64  // how much memory CRIU takes beside the processes' own
 }
 
 // Ends are those of a connection.

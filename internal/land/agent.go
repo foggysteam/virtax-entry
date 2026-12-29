@@ -501,7 +501,7 @@ func (a *agent) restore(ctx context.Context, args wire.Restore) (*wire.Restored,
 	words := []string{"--log", at("runc.log"), "restore", "--detach", "--bundle", at("bundle"),
 		"--image-path", dir, "--work-path", at("work"), "--pid-file", pidFile, "--tcp-established", "--ext-unix-sk", "--file-locks",
 		"--manage-cgroups-mode", "soft"}
-	if free, images := meminfo("MemAvailable")+a.warmth.held(), used(at("images")); free < images+images/16+64<<20 {
+	if free, images := meminfo("MemAvailable")+a.warmth.held(), used(at("images")); free < images+images/16+64<<20+args.Making {
 		// There is no room for the checkpoint and the processes at once. So each page is freed when it is copied, which takes longer.
 		words = append(words, "--auto-dedup")
 	}

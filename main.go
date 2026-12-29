@@ -175,7 +175,7 @@ func fork(args []string) error {
 func machineFlags(flags *flag.FlagSet, o *mover.Options) (memory *string) {
 	flags.StringVar(&o.Network, "network", "transplant", "the virtax network the machine joins, made if it does not exist")
 	flags.IntVar(&o.CPUs, "cpus", 2, "the machine's processors")
-	memory = flags.String("memory", "", "the machine's memory, such as 2G (default: a quarter more than the container holds, and 768M)")
+	memory = flags.String("memory", "", "the machine's memory, such as 2G (default: a quarter more than the container holds, 768M, and some for each process)")
 	flags.BoolVar(&o.FullSpeed, "full-speed", false, "copy the files as fast as they go, even if the container has to wait for the disk meanwhile")
 	flags.BoolVar(&o.CopyShared, "copy-shared", false, "copy even if another running container uses the same volume: each then has its own copy")
 	flags.BoolVar(&o.OtherCPU, "other-cpu", false, "copy even if the machine's processor can do less than this host's")

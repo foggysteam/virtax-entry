@@ -262,7 +262,7 @@ func (m *move) run(ctx context.Context) error {
 		if len(host.Lacks) > 0 && !m.OtherCPU {
 			return fmt.Errorf("the machine's processor lacks what this one has: %s. Programs find out when they start, and one that uses it would crash there, perhaps much later. If it does not matter, say --other-cpu", strings.Join(host.Lacks, " "))
 		}
-		if need := c.Memory + c.Memory/16 + 128<<20; host.Memory < need {
+		if need := c.Memory + c.Memory/16 + 128<<20 + c.Making; host.Memory < need {
 			return fmt.Errorf("the container holds %s of memory, and the machine has %s free. It needs %s. Give it more with --memory", size(c.Memory), size(host.Memory), size(need))
 		}
 		return nil
@@ -438,7 +438,7 @@ func (m *move) run(ctx context.Context) error {
 		if err != nil {
 			say("  what its UDP sockets have not read is lost: %v", err)
 		}
-		return errors.Join(m.agent.Call(limited, "restore", wire.Restore{Round: last, Stdio: c.Stdio, Unread: unread, Waiting: waiting}, &back), <-written)
+		return errors.Join(m.agent.Call(limited, "restore", wire.Restore{Round: last, Stdio: c.Stdio, Unread: unread, Waiting: waiting, Making: c.Making}, &back), <-written)
 	})
 	if err != nil {
 		return err
@@ -676,7 +676,7 @@ func processes(n int) string {
 }
 
 // needs is how much memory the processes will take in the machine, with their page tables, and CRIU while it makes them.
-func (m *move) needs() int64 { return m.c.Memory - m.c.Shared + m.c.Memory/64 + 64<<20 }
+func (m *move) needs() int64 { return m.c.Memory - m.c.Shared + m.c.Memory/64 + 64<<20 + m.c.Making }
 
 func (m *move) pause(ctx context.Context) (since time.Time, err error) {
 	if err := m.c.goodMoment(ctx, 10*time.Second); err != nil {
