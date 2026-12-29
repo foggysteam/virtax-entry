@@ -178,21 +178,29 @@ func examine(ctx context.Context, name string, copyShared bool) (*container, err
 			c.Shared = n
 		}
 	}
-	c.Memory = c.Shared + max(own, anonymous(pids))
+	alone, swapped := anonymous(pids)
+	if raw, err := os.ReadFile(filepath.Join("/sys/fs/cgroup", c.Cgroup, "memory.swap.current")); err == nil {
+		all, _ := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+		c.Shared += max(0, all-swapped)
+	}
+	c.Memory = c.Shared + max(own, alone) + swapped
 	return c, nil
 }
 
 // anonymous is how much memory processes have for themselves, each counted on its own. What a process still has in common with the one that it
 // was forked from, the kernel has only once. But each process is copied alone, so it is on its way, and in the machine, once for each.
-func anonymous(pids []int) (bytes int64) {
+// swapped is what more they have that is on this host's disk at the moment. It has to come along as well.
+func anonymous(pids []int) (here, swapped int64) {
 	for _, pid := range pids {
 		raw, _ := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
-		_, after, _ := strings.Cut(string(raw), "\nRssAnon:")
-		var kib int64
-		fmt.Sscan(after, &kib)
-		bytes += kib << 10
+		for name, sum := range map[string]*int64{"\nRssAnon:": &here, "\nVmSwap:": &swapped} {
+			_, after, _ := strings.Cut(string(raw), name)
+			var kib int64
+			fmt.Sscan(after, &kib)
+			*sum += kib << 10
+		}
 	}
-	return bytes
+	return here, swapped
 }
 
 func tcpPort(name string) int {

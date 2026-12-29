@@ -6,11 +6,16 @@ would have gone on by restart_syscall, but forgets the call when we leave the ta
 sigreturn. The sleep of busybox ends then, so a container in which it is the first
 process ended. Now the call is made once more, a sleep with the time that is left.
 
+If a signal with a handler comes while the task is held, or before it runs, it has to get
+its EINTR all the same, and also in a pause, select or sigsuspend, that were always made
+once more: it may wait for nothing but this signal. So the kernel gets these calls back in
+the state that it knows, just before the task is let go, and decides that itself.
+
 diff --git a/compel/arch/x86/src/lib/infect.c b/compel/arch/x86/src/lib/infect.c
-index dca24cc..b575ab2 100644
+index dca24cc..e9b0b6d 100644
 --- a/compel/arch/x86/src/lib/infect.c
 +++ b/compel/arch/x86/src/lib/infect.c
-@@ -37,6 +37,14 @@
+@@ -37,6 +37,26 @@
  #define ARCH_SHSTK_SHSTK	(1ULL << 0)
  #endif
  
@@ -18,14 +23,26 @@ index dca24cc..b575ab2 100644
 +#ifndef __NR_poll
 +#define __NR_poll 7
 +#endif
++#ifndef __NR_select
++#define __NR_select 23
++#endif
++#ifndef __NR_pause
++#define __NR_pause 34
++#endif
++#ifndef __NR_rt_sigsuspend
++#define __NR_rt_sigsuspend 130
++#endif
 +#ifndef __NR_clock_nanosleep
 +#define __NR_clock_nanosleep 230
++#endif
++#ifndef __NR_pselect6
++#define __NR_pselect6 270
 +#endif
 +
  #ifndef NT_PRSTATUS
  #define NT_PRSTATUS 1 /* Contains copy of prstatus struct */
  #endif
-@@ -398,6 +406,49 @@ static int corrupt_extregs(pid_t pid)
+@@ -398,10 +418,93 @@ static int corrupt_extregs(pid_t pid)
  	return 0;
  }
  
@@ -62,28 +79,132 @@ index dca24cc..b575ab2 100644
 +		return __NR_nanosleep;
 +
 +	/* clock_nanosleep(clock, flags, time, left) */
-+	if ((lost && di < 16 && !si && dx == r10 && dx >> 32) || (nr == __NR_clock_nanosleep && (dx == r10 || !r10)))
++	if ((lost && di < 16 && !si && dx >> 32 && (dx == r10 || !r10)) || (nr == __NR_clock_nanosleep && (dx == r10 || !r10)))
 +		return __NR_clock_nanosleep;
 +
 +	/* poll(fds, how many, timeout). A futex(address, op, value, timeout) looks alike if op is FUTEX_WAIT or FUTEX_WAIT_BITSET */
 +	if ((lost && di >> 32 && si && si < 4096 && (si & 127) != 0 && (si & 127) != 9) || nr == __NR_poll)
 +		return __NR_poll;
 +
++	/* poll(NULL, 0, timeout), which is one more way to sleep. A clock_nanosleep has a pointer there, and no program begins below 4 MiB */
++	if (lost && !di && !si && (dx < 0x400000 || (int)dx == -1))
++		return __NR_poll;
++
 +	return -1;
++}
++
++/*
++ * The task is about to go on, and its first step may be to make a call again. If a signal with a handler has come while it was held, or comes
++ * before it runs, that must not happen: it may wait for nothing but this signal, and has to get its EINTR. Only the kernel can see to that. So
++ * the calls that end with EINTR after any handler are given back to it in the state that it knows. It makes them again if there is no signal.
++ */
++void compel_give_back_call(pid_t pid)
++{
++	user_regs_struct_t regs;
++
++	if (ptrace_get_regs(pid, &regs) || !user_regs_native(&regs))
++		return;
++
++	switch (regs.native.ax) {
++	case __NR_poll:
++	case __NR_ppoll:
++	case __NR_select:
++	case __NR_pselect6:
++	case __NR_pause:
++	case __NR_rt_sigsuspend:
++	case __NR_nanosleep:
++	case __NR_clock_nanosleep:
++		break;
++	default:
++		return;
++	}
++	if ((ptrace(PTRACE_PEEKDATA, pid, (void *)regs.native.ip, NULL) & 0xffff) != 0x050f) /* syscall */
++		return;
++
++	regs.native.orig_ax = regs.native.ax;
++	regs.native.ax = -ERESTARTNOHAND;
++	regs.native.ip += 2;
++	if (ptrace_set_regs(pid, &regs))
++		pr_perror("Can't give the call of %d back", pid);
 +}
 +
  int compel_get_task_regs(pid_t pid, user_regs_struct_t *regs, user_fpregs_struct_t *xs, save_regs_t save,
  			 void *arg, unsigned long flags)
  {
-@@ -416,6 +467,11 @@ int compel_get_task_regs(pid_t pid, user_regs_struct_t *regs, user_fpregs_struct
+ 	int ret = -1;
++	long nr;
+ 
+ 	pr_info("Dumping general registers for %d in %s mode\n", pid, user_regs_native(regs) ? "native" : "compat");
+ 
+@@ -416,6 +519,12 @@ int compel_get_task_regs(pid_t pid, user_regs_struct_t *regs, user_fpregs_struct
  			set_user_reg(regs, ip, get_user_reg(regs, ip) - 2);
  			break;
  		case -ERESTART_RESTARTBLOCK:
-+			if (call_to_repeat(regs) >= 0) {
-+				set_user_reg(regs, ax, call_to_repeat(regs));
++			nr = call_to_repeat(regs);
++			if (nr >= 0) {
++				set_user_reg(regs, ax, nr);
 +				set_user_reg(regs, ip, get_user_reg(regs, ip) - 2);
 +				break;
 +			}
  			pr_warn("Will restore %d with interrupted system call\n", pid);
  			set_user_reg(regs, ax, -EINTR);
  			break;
+diff --git a/compel/include/uapi/infect.h b/compel/include/uapi/infect.h
+index 8b8e636..d979446 100644
+--- a/compel/include/uapi/infect.h
++++ b/compel/include/uapi/infect.h
+@@ -47,6 +47,13 @@ extern int __must_check compel_stop_task(int pid);
+ extern int __must_check compel_parse_stop_signo(int pid);
+ extern int compel_resume_task(pid_t pid, int orig_state, int state);
+ extern int compel_resume_task_sig(pid_t pid, int orig_state, int state, int stop_signo);
++#ifdef __x86_64__
++extern void compel_give_back_call(pid_t pid);
++#else
++static inline void compel_give_back_call(pid_t pid)
++{
++}
++#endif
+ 
+ struct parasite_ctl;
+ struct parasite_thread_ctl;
+diff --git a/compel/src/lib/infect.c b/compel/src/lib/infect.c
+index f2be3f7..b3e0f96 100644
+--- a/compel/src/lib/infect.c
++++ b/compel/src/lib/infect.c
+@@ -422,6 +422,7 @@ int compel_resume_task_sig(pid_t pid, int orig_st, int st, int stop_signo)
+ 		ret = -1;
+ 	}
+ 
++	compel_give_back_call(pid);
+ 	if (ptrace(PTRACE_DETACH, pid, NULL, NULL)) {
+ 		pr_perror("Unable to detach from %d", pid);
+ 		return -1;
+diff --git a/criu/cr-restore.c b/criu/cr-restore.c
+index 8ad4ad6..9aa9005 100644
+--- a/criu/cr-restore.c
++++ b/criu/cr-restore.c
+@@ -1980,6 +1980,7 @@ static int finalize_restore_detach(void)
+ 				pr_perror("Restoring regs for %d failed", pid);
+ 				return -1;
+ 			}
++			compel_give_back_call(pid);
+ 			if (ptrace(PTRACE_DETACH, pid, NULL, 0)) {
+ 				pr_perror("Unable to detach %d", pid);
+ 				return -1;
+diff --git a/criu/seize.c b/criu/seize.c
+index 01611b9..fbeb156 100644
+--- a/criu/seize.c
++++ b/criu/seize.c
+@@ -857,9 +857,11 @@ static void unseize_task_and_threads(const struct pstree_item *item, int st)
+ 	if (st == TASK_DEAD)
+ 		return;
+ 
+-	for (i = 1; i < item->nr_threads; i++)
++	for (i = 1; i < item->nr_threads; i++) {
++		compel_give_back_call(item->threads[i].real);
+ 		if (ptrace(PTRACE_DETACH, item->threads[i].real, NULL, NULL))
+ 			pr_perror("Unable to detach from %d", item->threads[i].real);
++	}
+ }
+ 
+ static void pstree_wait(struct pstree_item *root_item)

@@ -549,7 +549,13 @@ func TestNobodyLeftToAsk(t *testing.T) {
 				} else if sure {
 					return // by itself, and as its restart policy says
 				}
-				err = Original(ctx, "tried", t.Logf)
+				err = Original(ctx, "tried", false, t.Logf)
+				if way == silent {
+					if err == nil || !strings.Contains(err.Error(), "--original --yes") || d.running() {
+						t.Errorf("virtax cannot say it, and that the original runs is %v: %v", d.running(), err)
+					}
+					err = Original(ctx, "tried", true, t.Logf)
+				}
 				_, still := os.Stat(c.dir())
 				if way == running || way == moving {
 					if err == nil || !strings.Contains(err.Error(), "vx machine stop mch_1 --force") || still != nil || d.running() || len(v.there()["machine"]) != 1 {
@@ -577,7 +583,7 @@ func TestOriginalOfALostMachine(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.says["release"], a.says["status"] = errors.New("it is lost"), errors.New("it is lost")
-	if err := Original(ctx, "tried", t.Logf); err == nil || !strings.Contains(err.Error(), "vx machine stop mch_1 --force") || c.gate(t) != moved || d.running() {
+	if err := Original(ctx, "tried", false, t.Logf); err == nil || !strings.Contains(err.Error(), "vx machine stop mch_1 --force") || c.gate(t) != moved || d.running() {
 		t.Errorf("virtax says that the machine runs. The gate says %q, and that the original runs is %v: %v", c.gate(t), d.running(), err)
 	}
 	there := v.there()
@@ -586,8 +592,25 @@ func TestOriginalOfALostMachine(t *testing.T) {
 	if err := Recover(ctx, c.dir(), t.Logf); err == nil || !strings.Contains(err.Error(), "transplant recover tried --original") || c.gate(t) != moved || d.running() {
 		t.Errorf("nobody has said that it may. The gate says %q, and that the original runs is %v: %v", c.gate(t), d.running(), err)
 	}
-	if err := Original(ctx, "tried", t.Logf); err != nil || c.gate(t) != "" || !d.running() {
+	if err := Original(ctx, "tried", false, t.Logf); err != nil || c.gate(t) != "" || !d.running() {
 		t.Errorf("the gate says %q, and that the original runs is %v: %v", c.gate(t), d.running(), err)
+	}
+}
+
+// The move had not gone far, and the original has ended by itself since, as a job does that is done. It is not done twice.
+func TestOriginalThatHasEnded(t *testing.T) {
+	d := newDocker(t, false)
+	j, _, _ := hasMoved(t, "virtax-try")
+	ctx, c := t.Context(), &j.Container
+	c.Restart.Name, j.Step, j.Boot = "no", "copy", bootID()
+	if err := j.write(); err != nil {
+		t.Fatal(err)
+	}
+	if err := Original(ctx, "tried", false, t.Logf); err != nil || d.running() {
+		t.Errorf("that the original runs again is %v: %v", d.running(), err)
+	}
+	if _, err := os.Stat(c.dir()); err == nil {
+		t.Error("the move is still there")
 	}
 }
 
@@ -602,7 +625,7 @@ func TestOriginalButItHasMoved(t *testing.T) {
 	}
 	path := os.Getenv("PATH")
 	t.Setenv("PATH", os.Getenv("FAKE_VIRTAX")) // where there is no nft
-	if err := Original(t.Context(), "tried", t.Logf); err == nil {
+	if err := Original(t.Context(), "tried", false, t.Logf); err == nil {
 		t.Error("nobody can read the gate, and it goes on")
 	}
 	if now, err := readJournal(j.Container.dir()); err != nil || now.Step != "commit" {
@@ -610,14 +633,14 @@ func TestOriginalButItHasMoved(t *testing.T) {
 	}
 	t.Setenv("PATH", path)
 	for range 2 { // the first one ends the move, and the second finds that it has ended
-		if err := Original(t.Context(), "tried", t.Logf); err == nil || !strings.Contains(err.Error(), "has moved, and goes on in machine") {
+		if err := Original(t.Context(), "tried", false, t.Logf); err == nil || !strings.Contains(err.Error(), "has moved, and goes on in machine") {
 			t.Errorf("the copy goes on, and it says %v", err)
 		}
 	}
 	if who := j.Container.gate(t); who != moved || d.running() {
 		t.Errorf("the gate says %q, and that the original runs is %v", who, d.running())
 	}
-	if err := Original(t.Context(), "another", t.Logf); err == nil {
+	if err := Original(t.Context(), "another", false, t.Logf); err == nil {
 		t.Error("there is no such move, and nobody says so")
 	}
 }

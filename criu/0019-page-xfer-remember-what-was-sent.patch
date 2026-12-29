@@ -4,13 +4,19 @@ A dump asked the page server for each task whether it has the task's pages of th
 before, and waited for the answer while all tasks were held. With 300 tasks and a server
 20 ms away that is 6 seconds in each round, and if the server is gone, as long as it
 takes to find that out. But the round before came from here. So a note among the images
-says what was sent, and nothing is asked any more.
+says what was sent, and nothing is asked any more. A look at the connection at the same
+place still ends the dump when somebody has shut it down.
 
 diff --git a/criu/page-xfer.c b/criu/page-xfer.c
-index 84fa5fa..0a92a1a 100644
+index 84fa5fa..0f1db5b 100644
 --- a/criu/page-xfer.c
 +++ b/criu/page-xfer.c
-@@ -350,11 +350,59 @@ static void close_server_xfer(struct page_xfer *xfer)
+@@ -1,3 +1,4 @@
++#include <poll.h>
+ #include <sys/socket.h>
+ #include <netinet/in.h>
+ #include <arpa/inet.h>
+@@ -350,11 +351,69 @@ static void close_server_xfer(struct page_xfer *xfer)
  	xfer->sk = -1;
  }
  
@@ -42,8 +48,18 @@ index 84fa5fa..0a92a1a 100644
 +
 +static int sent_before(int fd_type, unsigned long img_id)
 +{
++	struct pollfd server = { .fd = page_server_sk, .events = POLLRDHUP };
 +	char name[64];
 +	int pfd, ret;
++
++	/*
++	 * This is also where a dump finds out that it is to end. Whoever wants the tasks let go shuts the connection down, and nothing
++	 * else looks at that while they are held.
++	 */
++	if (poll(&server, 1, 0) > 0 && server.revents & (POLLRDHUP | POLLHUP | POLLERR)) {
++		pr_err("The connection to the page server has ended\n");
++		return -1;
++	}
 +
 +	if (open_parent(get_service_fd(IMG_FD_OFF), &pfd))
 +		return -1;
@@ -72,7 +88,7 @@ index 84fa5fa..0a92a1a 100644
  	};
  
  	xfer->sk = page_server_sk;
-@@ -373,9 +421,11 @@ static int open_page_server_xfer(struct page_xfer *xfer, int fd_type, unsigned l
+@@ -373,9 +432,11 @@ static int open_page_server_xfer(struct page_xfer *xfer, int fd_type, unsigned l
  	/* Push the command NOW */
  	tcp_nodelay(xfer->sk, true);
  
@@ -86,7 +102,7 @@ index 84fa5fa..0a92a1a 100644
  
  	if (has_parent)
  		xfer->parent = (void *)1; /* This is required for generate_iovs() */
-@@ -1502,30 +1552,10 @@ static int page_server_check_parent(int sk, struct page_server_iov *pi)
+@@ -1502,30 +1563,10 @@ static int page_server_check_parent(int sk, struct page_server_iov *pi)
  	return 0;
  }
  

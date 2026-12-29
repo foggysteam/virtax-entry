@@ -183,7 +183,7 @@ func (j *journal) resume(ctx context.Context) error {
 // Original ends a move that nobody can end any more, because its machine will never run again. The one who calls this knows that. Then the
 // original goes on, with what it had when it was stopped. If the move can still end as others do, or virtax says that the machine is not
 // down, that counts, and not the caller.
-func Original(ctx context.Context, name string, say func(string, ...any)) error {
+func Original(ctx context.Context, name string, sure bool, say func(string, ...any)) error {
 	for _, dir := range Journals() {
 		j, err := readJournal(dir)
 		if err != nil {
@@ -192,10 +192,11 @@ func Original(ctx context.Context, name string, say func(string, ...any)) error 
 		if j.Container.Name != name {
 			continue
 		}
+		stopped := j.Boot != bootID() // by a restart of this host
 		if j.Step != "done" {
 			if err = Recover(ctx, dir, say); err != nil {
-				if err = believe(ctx, dir, err, say); err == nil {
-					err = Recover(ctx, dir, say)
+				if err = believe(ctx, dir, sure, err, say); err == nil {
+					err, stopped = Recover(ctx, dir, say), true
 				}
 			}
 			if err != nil {
@@ -216,14 +217,19 @@ func Original(ctx context.Context, name string, say func(string, ...any)) error 
 		if i.State.Running {
 			return nil
 		}
+		if !stopped {
+			say("%s: the original goes on, but it has ended by itself since, with exit code %d", name, i.State.ExitCode)
+			return nil
+		}
 		say("%s: the original is started, whatever its restart policy says", name)
 		return engine(ctx, "POST", "/containers/"+j.Container.ID+"/start", nil, nil)
 	}
 	return fmt.Errorf("no move of %s is known", name)
 }
 
-// believe takes somebody's word that the machine of a move will never run again. stuck is why the move could not end without that.
-func believe(ctx context.Context, dir string, stuck error, say func(string, ...any)) error {
+// believe takes somebody's word that the machine of a move will never run again. stuck is why the move could not end without that. virtax may
+// know better, and so may the machine itself. If virtax cannot be asked, that has to be sure.
+func believe(ctx context.Context, dir string, sure bool, stuck error, say func(string, ...any)) error {
 	held, err := lock(dir, 10*time.Second)
 	if err != nil {
 		return errors.Join(stuck, err)
@@ -238,8 +244,17 @@ func believe(ctx context.Context, dir string, stuck error, say func(string, ...a
 		return stuck // for another reason
 	}
 	x := j.Machine
-	if now, err := x.phase(ctx); err == nil && now != "stopped" {
+	now, err := x.phase(ctx)
+	if err == nil && now != "stopped" {
 		return fmt.Errorf("virtax says that machine %[1]s is %[2]s. So it may still say whether %[3]s has moved, and it may have what clients were told since then. If it is to be given up all the same, stop it before: vx machine stop %[4]s --force. Without that: %[5]w", x.Name, now, j.Container.Name, x.ID, stuck)
+	}
+	if err != nil && !sure && !x.gone(ctx) {
+		return fmt.Errorf("virtax cannot say whether machine %[1]s runs: %[2]w. If it does, it may have what clients were told, and that would be lost. If you know that it does not, and never will again: transplant recover %[3]s --original --yes. Without that: %[4]w", x.Name, err, j.Container.Name, stuck)
+	}
+	soon, enough := context.WithTimeout(ctx, 3*time.Second)
+	defer enough()
+	if x.client().Call(soon, "status", struct{}{}, new(wire.Status)) == nil {
+		return fmt.Errorf("machine %s answers, so it is not lost: transplant recover. Until now: %w", x.Name, stuck)
 	}
 	say("%s: machine %s is given up. If the copy in it has done anything, that is lost", j.Container.Name, x.Name)
 	j.Step = "taken back"

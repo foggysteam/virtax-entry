@@ -348,6 +348,65 @@ for line in s.makefile():
     sh("docker rm -f only naps")
 
 
+def alarms():
+    # Many programs wait for ever, each in one of the ways to do so, and only an alarm wakes them, every quarter of a second. If one of them is
+    # lost, because it rang while the program was held or copied, that program waits for good. And nothing else may wake them.
+    program = """
+import ctypes, mmap, os, signal, socket, struct
+c, kinds, each = ctypes.CDLL(None), ['poll', 'poll-none', 'sleep', 'clock', 'select', 'pause'], 5
+class T(ctypes.Structure): _fields_ = [('s', ctypes.c_long), ('ns', ctypes.c_long)]
+class P(ctypes.Structure): _fields_ = [('fd', ctypes.c_int), ('events', ctypes.c_short), ('revents', ctypes.c_short)]
+class I(ctypes.Structure): _fields_ = [('again', T), ('first', T)]
+seen = mmap.mmap(-1, 16 * len(kinds) * each)
+def waits(at, kind):
+    rang, nothing, t, soon = [0], P(os.pipe()[0], 1, 0), T(1000, 0), I(T(0, 0), T(0, 200000 + 3000 * at))
+    def ring(*_): rang[0] += 1
+    signal.signal(signal.SIGALRM, ring)
+    p, q, r = ctypes.byref(nothing), ctypes.byref(t), ctypes.byref(soon)
+    call = {'poll': lambda: c.poll(p, 1, -1), 'poll-none': lambda: c.poll(None, 0, -1), 'sleep': lambda: c.sleep(1000), 'clock': lambda: c.clock_nanosleep(1, 0, q, q),
+            'select': lambda: c.select(0, None, None, None, None), 'pause': c.pause}[kind]
+    turns = unasked = 0
+    while True:
+        t.s, before = 1000, rang[0]
+        c.setitimer(0, r, None); call()
+        turns += 1; unasked += rang[0] == before
+        struct.pack_into('qq', seen, 16 * at, turns, unasked)
+for at in range(len(kinds) * each):
+    if not os.fork(): waits(at, kinds[at // each])
+s = socket.create_server(('', 7000)).accept()[0]
+for line in s.makefile():
+    s.sendall((os.uname().release + ' ' + ' '.join(f"{kinds[i // each]}:{t}:{u}" for i, (t, u) in enumerate(struct.iter_unpack('qq', seen))) + '\\n').encode())
+"""
+    sh("docker rm -f alarms", check=False)
+    subprocess.run(["docker", "run", "-d", "--name", "alarms", "python:3.13-alpine", "python", "-uc", program], check=True, stdout=subprocess.DEVNULL)
+    time.sleep(2)
+    c = socket.create_connection((inspect("alarms", ".NetworkSettings.Networks.bridge.IPAddress"), 7000), 20)
+
+    def look():
+        c.sendall(b"look\n")
+        kernel, *all = c.makefile().readline().split()
+        return kernel, [(kind, int(turns), int(unasked)) for kind, turns, unasked in (x.split(":") for x in all)]
+
+    def well(what, moved):
+        kernel, one = look()
+        time.sleep(1.5)
+        _, two = look()
+        hang = [a[0] for a, b in zip(one, two) if a[1] == b[1]]
+        early = [f"{kind} {unasked} times" for kind, _, unasked in two if unasked]
+        check(len(two) == 30 and (kernel != host) == moved and not hang and not early, f"{what}, all {len(two)} programs that wait for an alarm get theirs. Of {sum(x[1] for x in two)}, {len(hang)} hang {hang or ''}, and nothing else woke them {early or ''}")
+
+    well("before the move", False)
+    for n in range(1, 5):
+        r = run("move", "alarms", "--rehearse")
+        r.returncode and check(False, f"it does not rehearse: {r.said[-3:]}")
+        well(f"after rehearsal {n}", False)
+    r = run("move", "alarms")
+    r.returncode and check(False, f"it does not move: {r.said[-3:]}")
+    well("after the move", True)
+    gone()
+    sh("docker rm -f alarms")
+
+
 def way_back():
     # Somebody writes all the time while it goes back. Whatever was confirmed until then has to be in the point before.
     world = World(workers=1)
@@ -435,7 +494,7 @@ def old_copy():
 
 sh("docker network create shop; docker rm -f ledger slow squatter", check=False)
 outside()
-for part in failing_steps, cut_network, machine_gone, lost_machine, silent_virtax, slow_answer, mptcp, kernel_files, sleepers, way_back, forget_asks, old_copy:
+for part in failing_steps, cut_network, machine_gone, lost_machine, silent_virtax, slow_answer, mptcp, kernel_files, sleepers, alarms, way_back, forget_asks, old_copy:
     if a.only in part.__name__:
         part()
 sh("docker rm -f ledger; docker network rm shop; docker volume rm ledger-files", check=False)

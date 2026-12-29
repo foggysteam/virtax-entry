@@ -309,15 +309,16 @@ func print(v any) {
 func recovers(args []string) error {
 	flags := flag.NewFlagSet("recover", flag.ExitOnError)
 	original := flags.Bool("original", false, "the machine of NAME will never run again, so the move of NAME cannot end as others do. The original goes on, with what it had when it was stopped")
-	words, err := parse(flags, args, 0, 1, "[NAME --original]")
+	sure := flags.Bool("yes", false, "with --original: also if virtax cannot say whether that machine runs")
+	words, err := parse(flags, args, 0, 1, "[NAME --original [--yes]]")
 	if err != nil {
 		return err
 	}
-	if *original != (words[0] != "") {
-		return errors.New("usage: transplant recover, or transplant recover NAME --original")
+	if *original != (words[0] != "") || *sure && !*original {
+		return errors.New("usage: transplant recover, or transplant recover NAME --original [--yes]")
 	}
 	if *original {
-		return mover.Original(context.Background(), words[0], say(time.Now()))
+		return mover.Original(context.Background(), words[0], *sure, say(time.Now()))
 	}
 	return recoverAll()
 }

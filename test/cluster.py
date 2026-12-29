@@ -56,17 +56,19 @@ secret, well.asked = began["secret"], 1
 # While transplant copies the memory, virtax takes the new machine from one worker to the other. For a moment it calls the machine stopped then.
 # The move may go on or be given up, but not because of that.
 mover = subprocess.Popen([a.transplant, "move", "ledger", "--json"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-said, taken = [], ""
+said, taken, elsewhere = [], "", False
 for line in mover.stderr:
     said.append(line.strip())
     if "  files: " in line:
         x = json.load(open(glob.glob("/var/lib/transplant/*/journal.json")[0]))["Machine"]["ID"]
         source, began = on(x), time.monotonic()
         out = sh(f"vx machine move {x} --to {next(w for w in workers if w != source)} --wait 2>&1", check=False)
+        elsewhere = on(x) not in (None, source)
         taken = f"from {source} to {on(x)} in {time.monotonic() - began:.1f} s"
+        elsewhere or print(out, flush=True)
 moved = mover.stdout.read()
 rounds = sum("memory, round" in s for s in said)
-check(taken and "has stopped" not in "".join(said), f"virtax took the machine {taken} while its memory came, {rounds} rounds: the move {'went through' if mover.wait() == 0 else 'was given up'} {said[-3:]}")
+check(elsewhere and "has stopped" not in "".join(said), f"virtax took the machine {taken} while its memory came, {rounds} rounds: the move {'went through' if mover.wait() == 0 else 'was given up'} {said[-3:]}")
 well(world, "     its clients")
 moved = json.loads(moved) if mover.returncode == 0 else transplant("move ledger --json")
 at = moved["machine"]

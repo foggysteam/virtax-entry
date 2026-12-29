@@ -145,7 +145,11 @@ func (m *move) dump(ctx context.Context, round int, last bool) (ckpt.Dumped, err
 		if ctx.Err() != nil {
 			err = context.Cause(ctx)
 		} else if strings.Contains(out, "page-server") || strings.Contains(out, "page server") { // the other side has ended, and knows why
-			soon, enough := context.WithTimeout(ctx, 5*time.Second)
+			patience := 5 * time.Second
+			if last {
+				patience = 300 * time.Millisecond // the original still stands still, and what the machine says is only for the message
+			}
+			soon, enough := context.WithTimeout(ctx, patience)
 			if why := m.agent.Call(soon, "pages-done", wire.Pages{Round: round}, nil); errors.Is(why, unix.ECONNREFUSED) {
 				err = fmt.Errorf("%w: what receives it in the machine has ended, probably because the machine has too little memory. Give it more with --memory", err)
 			} else if why != nil {
@@ -167,6 +171,7 @@ func (m *move) dump(ctx context.Context, round int, last bool) (ckpt.Dumped, err
 }
 
 // holds is the longest that a round may hold a program that needs so much memory and has so many processes. Nothing in it waits for the machine.
+// When that is over the connection is cut, and CRIU sees it before it takes the next process.
 func holds(memory int64, processes int) time.Duration {
 	return 4*time.Second + time.Duration(float64(memory)/gib*float64(time.Second)) + time.Duration(processes)*10*time.Millisecond
 }
