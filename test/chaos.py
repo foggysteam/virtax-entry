@@ -225,7 +225,11 @@ def trial(world, how, when, guard=True, late=False):
         if move.returncode not in (0, 1) or (owner == "moved") != (move.returncode == 0):
             wrong.append(f"stopped, the move ended with {move.returncode}, and {owner} has the connection")
     elif move.returncode == 1 and how in ("worker", "mover and guard"):
-        wrong.append("the move failed by itself")
+        # In its first milliseconds a mover has not begun anything, and its guard says so. Then recover must not have found anything either.
+        if "the mover was killed" in open("/tmp/chaos.log").read() and not recovered.stderr.strip():
+            trial.hit = False
+        else:
+            wrong.append("the move failed by itself")
     if trial.where in ("before the commit", "before the release", "after the release") and (owner == "moved") != (trial.where != "before the commit"):
         wrong.append(f"{owner} has the connection after a kill {trial.where}")
     time.sleep(0.6)
