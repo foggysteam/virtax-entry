@@ -29,7 +29,7 @@ def ask():
         time.sleep(0.01)
 
 
-asking = threading.Thread(target=ask)
+asking = threading.Thread(target=ask, daemon=True)
 asking.start()
 time.sleep(1)
 if a.interrupt:
