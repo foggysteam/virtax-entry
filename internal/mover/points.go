@@ -29,7 +29,7 @@ import (
 // thing is a machine, a disk, a point or a port, as vx tells it.
 type thing struct {
 	ID, Name, Phase, Made, Address, Range, Protocol string
-	On                                              string // the worker of a machine, if it is on one
+	On, Moving                                      string // the worker of a machine, if it is on one, and the one that it goes to
 	Ready                                           bool
 	Port                                            int
 	Labels                                          map[string]string

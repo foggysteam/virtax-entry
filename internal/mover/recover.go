@@ -42,7 +42,7 @@ func (j *journal) forward(ctx context.Context) error {
 			return fmt.Errorf("%w: %w", errNeverSpoke, err)
 		}
 		if ctx.Err() != nil {
-			return fmt.Errorf("the copy was heard, or may have been, so the original cannot go on for it. If machine %s is stopped, start it: %w", j.Machine.Name, err)
+			return fmt.Errorf("the copy was heard, or may have been, so the original does not go on for it. If machine %[1]s is stopped, start it. If it will never run again: transplant recover %[2]s --original. Then %[2]s goes on with what it had when it was stopped: %[3]w", j.Machine.Name, c.Name, err)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
@@ -180,8 +180,9 @@ func (j *journal) resume(ctx context.Context) error {
 	return nil
 }
 
-// Original ends a move of which nobody can say any more how far it had come, because its machine will never run again. The one who calls
-// this knows that. Then the original goes on. If anybody still can say it, that counts, and not the caller.
+// Original ends a move that nobody can end any more, because its machine will never run again. The one who calls this knows that. Then the
+// original goes on, with what it had when it was stopped. If the move can still end as others do, or virtax says that the machine is not
+// down, that counts, and not the caller.
 func Original(ctx context.Context, name string, say func(string, ...any)) error {
 	for _, dir := range Journals() {
 		j, err := readJournal(dir)
@@ -191,23 +192,61 @@ func Original(ctx context.Context, name string, say func(string, ...any)) error 
 		if j.Container.Name != name {
 			continue
 		}
-		held, err := lock(dir, 10*time.Second)
-		if err != nil {
-			return err
-		}
-		if j, err = readJournal(dir); err == nil && j.Step == "commit" {
-			if _, unsure := j.owner(ctx); errors.Is(unsure, errUnknown) {
-				j.Step = "taken back"
-				err = j.write()
+		if j.Step != "done" {
+			if err = Recover(ctx, dir, say); err != nil {
+				if err = believe(ctx, dir, err, say); err == nil {
+					err = Recover(ctx, dir, say)
+				}
+			}
+			if err != nil {
+				return err
 			}
 		}
-		held.Close()
-		if err != nil {
+		if now, err := readJournal(dir); err == nil && now.Step == "done" {
+			return fmt.Errorf("%s has moved, and goes on in machine %s. Its original does not", name, now.Machine.Name)
+		} else if err == nil {
+			return fmt.Errorf("a move of %s is under way", name)
+		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		return Recover(ctx, dir, say)
+		i, err := inspect(ctx, j.Container.ID)
+		if err != nil {
+			return fmt.Errorf("the original of %s: %w", name, err)
+		}
+		if i.State.Running {
+			return nil
+		}
+		say("%s: the original is started, whatever its restart policy says", name)
+		return engine(ctx, "POST", "/containers/"+j.Container.ID+"/start", nil, nil)
 	}
 	return fmt.Errorf("no move of %s is known", name)
+}
+
+// believe takes somebody's word that the machine of a move will never run again. stuck is why the move could not end without that.
+func believe(ctx context.Context, dir string, stuck error, say func(string, ...any)) error {
+	held, err := lock(dir, 10*time.Second)
+	if err != nil {
+		return errors.Join(stuck, err)
+	}
+	defer held.Close()
+	j, err := readJournal(dir)
+	if err != nil {
+		return errors.Join(stuck, err)
+	}
+	who, err := j.owner(ctx)
+	if unsure := errors.Is(err, errUnknown); !unsure && (err != nil || !who.left()) || j.Step == "done" {
+		return stuck // for another reason
+	}
+	x := j.Machine
+	if now, err := x.phase(ctx); err == nil && now != "stopped" {
+		return fmt.Errorf("virtax says that machine %[1]s is %[2]s. So it may still say whether %[3]s has moved, and it may have what clients were told since then. If it is to be given up all the same, stop it before: vx machine stop %[4]s --force. Without that: %[5]w", x.Name, now, j.Container.Name, x.ID, stuck)
+	}
+	say("%s: machine %s is given up. If the copy in it has done anything, that is lost", j.Container.Name, x.Name)
+	if who.left() {
+		return j.Container.takeBack(ctx, true)
+	}
+	j.Step = "taken back"
+	return j.write()
 }
 
 // Recover ends a move whose mover was killed: forward if it was committed, back if not. dir is where its journal is.
@@ -251,6 +290,9 @@ func Recover(ctx context.Context, dir string, say func(string, ...any)) error {
 	if err != nil {
 		for _, pid := range holders(dir) {
 			cut(pid, j.Machine.Agent)
+			if asks(pid) {
+				unix.Kill(pid, unix.SIGKILL)
+			}
 		}
 		held, err = lock(dir, 15*time.Second)
 	}
@@ -289,7 +331,7 @@ func Recover(ctx context.Context, dir string, say func(string, ...any)) error {
 	say("%s: stopped after the commit. The copy goes on", c.Name)
 	if err := j.forward(ctx); errors.Is(err, errNeverSpoke) {
 		say("%s: %v. The original goes on", c.Name, err)
-		if err := c.takeBack(ctx); err != nil {
+		if err := c.takeBack(ctx, false); err != nil {
 			return err
 		}
 		return j.undo(ctx, say)
@@ -302,6 +344,14 @@ func Recover(ctx context.Context, dir string, say func(string, ...any)) error {
 		return err
 	}
 	return j.tend(ctx, say) // the gate may be gone, if the firewall was loaded anew
+}
+
+// asks says whether a process is a question to virtax about a machine, as whileUp asks them. When its mover is dead, nobody needs the answer,
+// and it can take long to come.
+func asks(pid int) bool {
+	raw, _ := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	words := strings.Split(string(raw), "\x00")
+	return len(words) > 3 && filepath.Base(words[0]) == "vx" && words[1] == "machine" && (words[2] == "get" || words[2] == "update" && slices.Contains(words, "--name"))
 }
 
 // tend is for a move that is done: this host leads to the machine, and a sleep or a way back that was cut off ends.

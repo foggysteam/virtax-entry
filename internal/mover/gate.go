@@ -507,8 +507,9 @@ func (c *container) heard(ctx context.Context) bool {
 }
 
 // takeBack ends the ownership of a copy that never spoke, but does not give it to the original yet: undo does. The copy is shut out in
-// the same moment, because its machine may start it at any time. If it was quicker than that, it keeps the connection.
-func (c *container) takeBack(ctx context.Context) error {
+// the same moment, because its machine may start it at any time. If it was quicker than that, it keeps the connection, unless this is to be
+// done anyway.
+func (c *container) takeBack(ctx context.Context, anyway bool) error {
 	shut, open := "", ""
 	for i, l := range c.Links {
 		shut += c.drop("new", l.Tunnel, i)
@@ -518,7 +519,7 @@ func (c *container) takeBack(ctx context.Context) error {
 	if err := nft(ctx, fmt.Sprintf(change, c.table(), moved, nobody)+shut); err != nil {
 		return err
 	}
-	if !c.heard(ctx) {
+	if anyway || !c.heard(ctx) {
 		return nil
 	}
 	return errors.Join(errors.New("the copy has spoken after all, and goes on. Run: transplant recover"), nft(ctx, fmt.Sprintf(change, c.table(), nobody, moved)+open))

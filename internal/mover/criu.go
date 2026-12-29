@@ -85,6 +85,14 @@ func (m *move) dump(ctx context.Context, round int, last bool) (ckpt.Dumped, err
 	cmd.WaitDelay = 15 * time.Second // then it is killed after all. The program must not stand still for ever
 	cmd.ExtraFiles = []*os.File{socket}
 	stopped := make(chan error, 1)
+	// How long a round may hold the program. Before CRIU lets it go on, it asks the machine for each process what that has of the round before,
+	// and waits for each answer.
+	pids, _ := c.processes()
+	var trip time.Duration
+	if info, err := unix.GetsockoptTCPInfo(int(socket.Fd()), unix.IPPROTO_TCP, unix.TCP_INFO); err == nil {
+		trip = time.Duration(info.Rtt) * time.Microsecond
+	}
+	most := min(m.HeldAtMost, holds(m.needs(), len(pids), trip))
 	if last {
 		stopped <- nil // since long, and pause has seen to it
 	} else {
@@ -110,11 +118,9 @@ func (m *move) dump(ctx context.Context, round int, last bool) (ckpt.Dumped, err
 				_, err = ours.Write(word)
 			}
 			stopped <- err
-			// Before CRIU lets them go on, it asks the machine what it has of the round before, and waits for the answer.
-			most := min(m.HeldAtMost, 4*time.Second+time.Duration(float64(m.needs())/gib*float64(time.Second)))
 			for end := time.Now().Add(most); err == nil && ctx.Err() == nil && c.held(); time.Sleep(20 * time.Millisecond) {
 				if time.Now().After(end) {
-					cut(fmt.Errorf("a copy of its memory while it runs held it still for more than %s", most.Round(100*time.Millisecond)))
+					cut(fmt.Errorf("a copy of its memory while it runs held it still for more than %s. It has %d processes, and the way to the machine and back takes %s. With --no-precopy all of it is copied while it stands still", most.Round(100*time.Millisecond), len(pids), trip.Round(100*time.Microsecond)))
 				}
 			}
 		}()
@@ -155,6 +161,11 @@ func (m *move) dump(ctx context.Context, round int, last bool) (ckpt.Dumped, err
 		os.Remove(name)
 	}
 	return ckpt.Stats(dir)
+}
+
+// holds is the longest that a round may hold a program that needs so much memory, has so many processes, and is so far from its machine.
+func holds(memory int64, processes int, trip time.Duration) time.Duration {
+	return 4*time.Second + time.Duration(float64(memory)/gib*float64(time.Second)) + 2*time.Duration(processes)*trip
 }
 
 // cut ends a CRIU that has lost its mover, in the way that dump does.

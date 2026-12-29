@@ -85,7 +85,7 @@ func (j *journal) owner(ctx context.Context) (owner, error) {
 			if j.Machine.gone(ctx) { // then the original is all there is
 				return original, nil
 			}
-			return "", fmt.Errorf("%[5]w: only the machine %[1]s at %[2]s can say whether %[3]s has moved, and it does not answer: %[4]w. If it is stopped, start it. If it will never run again: transplant recover %[3]s --original", j.Machine.Name, j.Machine.Address, j.Container.Name, err, errUnknown)
+			return "", fmt.Errorf("%[5]w: only the machine %[1]s at %[2]s can say whether %[3]s has moved, and it does not answer: %[4]w. If it is stopped, start it. If it will never run again: transplant recover %[3]s --original. Then %[3]s goes on with what it had when it was stopped", j.Machine.Name, j.Machine.Address, j.Container.Name, err, errUnknown)
 		}
 		if s.Released && s.Move == j.Machine.Mark {
 			return moved, nil
@@ -253,11 +253,19 @@ func (x machine) down(ctx context.Context) bool {
 	if x.ID == "" {
 		return false
 	}
-	var now struct{ Phase string }
-	if vx(ctx, &now, "machine", "get", x.ID) != nil {
-		return x.gone(ctx)
+	now, err := x.phase(ctx)
+	return now == "stopped" || err != nil && x.gone(ctx)
+}
+
+// phase is what virtax says of the machine: running, stopped, or moving. While virtax takes one from server to server, it calls it stopped for
+// a moment, and that is no reason to give it up.
+func (x machine) phase(ctx context.Context) (string, error) {
+	var now struct{ Phase, Moving string }
+	err := vx(ctx, &now, "machine", "get", x.ID)
+	if now.Moving != "" {
+		now.Phase = "moving"
 	}
-	return now.Phase == "stopped"
+	return now.Phase, err
 }
 
 // gone says whether virtax has no such machine any more. A question is answered by one server, out of what that one knows so far, and just

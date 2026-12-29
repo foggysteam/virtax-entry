@@ -401,11 +401,11 @@ func TestSpokeAfterAll(t *testing.T) {
 		}
 	}
 	count("1")
-	if err := c.takeBack(ctx); err == nil || c.gate(t) != moved {
+	if err := c.takeBack(ctx, false); err == nil || c.gate(t) != moved {
 		t.Errorf("it was heard, and the gate says %q: %v", c.gate(t), err)
 	}
 	count("0")
-	if err := c.takeBack(ctx); err != nil || c.gate(t) != nobody {
+	if err := c.takeBack(ctx, false); err != nil || c.gate(t) != nobody {
 		t.Errorf("it was not heard, and the gate says %q: %v", c.gate(t), err)
 	}
 	if out, err := run.Out(ctx, "nft", "list", "chain", "netdev", c.table(), "new_in_0"); err != nil || !strings.Contains(out, "policy drop") {
@@ -461,7 +461,7 @@ func TestTakenBackAndCutOff(t *testing.T) {
 				v.keep(map[string][]thing{"machine": {{ID: "mch_1", Phase: "stopped", Labels: map[string]string{"transplant": "themark"}}}})
 				a.says["release"] = errors.New("no way")
 				if killed {
-					if err := c.takeBack(ctx); err != nil {
+					if err := c.takeBack(ctx, false); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -516,38 +516,78 @@ func TestMachineStartedAgainBeforeRelease(t *testing.T) {
 // very end. Or both servers were one, and lost their power. Only virtax can say that there is no such machine any more, and one that does
 // not answer has not said so. Then somebody has to say it who knows.
 func TestNobodyLeftToAsk(t *testing.T) {
-	for _, way := range []string{"virtax has no such machine", "virtax does not answer", "a server of virtax knows little yet"} {
-		t.Run(way, func(t *testing.T) {
-			d := newDocker(t, false)
-			j, v, _ := hasMoved(t, "virtax-try")
-			ctx, c := t.Context(), &j.Container
-			j.Step, j.Machine.Agent = "commit", "127.0.0.1:1" // where nobody listens
-			c.Restart.Name = "unless-stopped"
-			if err := j.write(); err != nil {
-				t.Fatal(err)
-			}
-			switch way {
-			case "virtax has no such machine":
-				v.keep(nil)
-			case "virtax does not answer":
-				v.keep(nil)
-				v.breaks("machine")
-			}
-			err := Recover(ctx, c.dir(), t.Logf)
-			if sure := way == "virtax has no such machine"; sure != (err == nil) || !sure && !strings.Contains(err.Error(), "transplant recover tried --original") {
-				t.Fatal(err)
-			} else if !sure {
-				if d.running() {
-					t.Fatal("the original goes on, and nobody has said that it may")
-				}
-				if err := Original(ctx, "tried", t.Logf); err != nil {
+	const none, silent, stopped, running, moving = "virtax has no such machine", "virtax does not answer", "it has stopped", "it runs", "virtax takes it to another server"
+	for _, way := range []string{none, silent, stopped, running, moving} {
+		for _, policy := range []string{"unless-stopped", "no"} {
+			t.Run(way+", "+policy, func(t *testing.T) {
+				d := newDocker(t, false)
+				j, v, _ := hasMoved(t, "virtax-try")
+				ctx, c := t.Context(), &j.Container
+				j.Step, j.Machine.Agent = "commit", "127.0.0.1:1" // where nobody listens
+				c.Restart.Name = policy
+				if err := j.write(); err != nil {
 					t.Fatal(err)
 				}
-			}
-			if _, err := os.Stat(c.dir()); err == nil || !d.running() {
-				t.Errorf("the journal is there: %v, and that the original runs is %v", err == nil, d.running())
-			}
-		})
+				there := v.there()
+				switch way {
+				case none:
+					v.keep(nil)
+				case silent:
+					v.breaks("machine")
+				case stopped, moving:
+					there["machine"][0].Phase = "stopped"
+					if way == moving {
+						there["machine"][0].Moving = "worker-2"
+					}
+					v.keep(there)
+				}
+				err := Recover(ctx, c.dir(), t.Logf)
+				if sure := way == none; sure != (err == nil) || !sure && !strings.Contains(err.Error(), "transplant recover tried --original") {
+					t.Fatal(err)
+				} else if !sure && d.running() {
+					t.Fatal("the original goes on, and nobody has said that it may")
+				} else if sure {
+					return // by itself, and as its restart policy says
+				}
+				err = Original(ctx, "tried", t.Logf)
+				_, still := os.Stat(c.dir())
+				if way == running || way == moving {
+					if err == nil || !strings.Contains(err.Error(), "vx machine stop mch_1 --force") || still != nil || d.running() || len(v.there()["machine"]) != 1 {
+						t.Errorf("virtax says that the machine is there, and that the original runs is %v: %v", d.running(), err)
+					}
+				} else if err != nil || still == nil || !d.running() {
+					t.Errorf("the journal is there: %v, and that the original runs is %v: %v", still == nil, d.running(), err)
+				}
+			})
+		}
+	}
+}
+
+// The copy was heard, and then its machine is lost before the move is complete. By itself the original does not go on, because clients know
+// more than it does. If somebody says that this machine will never run again, it does.
+func TestOriginalOfALostMachine(t *testing.T) {
+	d := newDocker(t, false)
+	j, v, a := committed(t, d)
+	ctx, c := t.Context(), &j.Container
+	d.Lock()
+	d.runs = false // its processes are not there in this test
+	d.Unlock()
+	c.Restart.Name = "no"
+	if err := errors.Join(j.write(), nft(ctx, "flush chain netdev "+c.table()+" heard_0\nadd rule netdev "+c.table()+" heard_0 counter packets 5 bytes 0\n")); err != nil {
+		t.Fatal(err)
+	}
+	a.says["release"], a.says["status"] = errors.New("it is lost"), errors.New("it is lost")
+	if err := Original(ctx, "tried", t.Logf); err == nil || !strings.Contains(err.Error(), "vx machine stop mch_1 --force") || c.gate(t) != moved || d.running() {
+		t.Errorf("virtax says that the machine runs. The gate says %q, and that the original runs is %v: %v", c.gate(t), d.running(), err)
+	}
+	there := v.there()
+	there["machine"][0].Phase = "stopped"
+	v.keep(there)
+	if err := Recover(ctx, c.dir(), t.Logf); err == nil || !strings.Contains(err.Error(), "transplant recover tried --original") || c.gate(t) != moved || d.running() {
+		t.Errorf("nobody has said that it may. The gate says %q, and that the original runs is %v: %v", c.gate(t), d.running(), err)
+	}
+	if err := Original(ctx, "tried", t.Logf); err != nil || c.gate(t) != "" || !d.running() {
+		t.Errorf("the gate says %q, and that the original runs is %v: %v", c.gate(t), d.running(), err)
 	}
 }
 
@@ -569,14 +609,51 @@ func TestOriginalButItHasMoved(t *testing.T) {
 		t.Errorf("the journal says %q now: %v", now.Step, err)
 	}
 	t.Setenv("PATH", path)
-	if err := Original(t.Context(), "tried", t.Logf); err != nil {
-		t.Error(err)
+	for range 2 { // the first one ends the move, and the second finds that it has ended
+		if err := Original(t.Context(), "tried", t.Logf); err == nil || !strings.Contains(err.Error(), "has moved, and goes on in machine") {
+			t.Errorf("the copy goes on, and it says %v", err)
+		}
 	}
 	if who := j.Container.gate(t); who != moved || d.running() {
 		t.Errorf("the gate says %q, and that the original runs is %v", who, d.running())
 	}
 	if err := Original(t.Context(), "another", t.Logf); err == nil {
 		t.Error("there is no such move, and nobody says so")
+	}
+}
+
+// virtax calls a machine stopped for a moment while it takes it from server to server. That is no dead one.
+func TestDown(t *testing.T) {
+	v := newVirtax(t, map[string][]thing{"machine": {{ID: "mch_1", Name: "one"}}})
+	x := machine{ID: "mch_1", Name: "one"}
+	for _, c := range []struct {
+		phase, moving string
+		down          bool
+	}{{"running", "", false}, {"running", "worker-2", false}, {"stopped", "worker-2", false}, {"stopped", "", true}, {"hibernated", "", false}} {
+		there := v.there()
+		there["machine"][0].Phase, there["machine"][0].Moving = c.phase, c.moving
+		v.keep(there)
+		if x.down(t.Context()) != c.down {
+			t.Errorf("%q, moving to %q: that it is down is %v", c.phase, c.moving, !c.down)
+		}
+	}
+}
+
+func TestHolds(t *testing.T) {
+	for _, c := range []struct {
+		memory    int64
+		processes int
+		trip      time.Duration
+		least     time.Duration // what it may take without anything wrong
+		most      time.Duration
+	}{
+		{100 << 20, 1, 200 * time.Microsecond, time.Second, 5 * time.Second},
+		{4 * gib, 20, 200 * time.Microsecond, 6 * time.Second, 9 * time.Second},
+		{gib, 300, 20 * time.Millisecond, 8 * time.Second, 20 * time.Second},
+	} {
+		if got := holds(c.memory, c.processes, c.trip); got < c.least || got > c.most {
+			t.Errorf("%d MiB, %d processes, %s: %s", c.memory>>20, c.processes, c.trip, got)
+		}
 	}
 }
 

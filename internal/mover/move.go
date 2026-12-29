@@ -205,7 +205,7 @@ func Move(ctx context.Context, o Options) (*Result, error) {
 		return nil, errors.Join(err, herr)
 	}
 	if who == moved && errors.Is(err, errNeverSpoke) {
-		if herr := c.takeBack(context.WithoutCancel(ctx)); herr != nil {
+		if herr := c.takeBack(context.WithoutCancel(ctx), false); herr != nil {
 			return nil, errors.Join(err, herr)
 		}
 		who = nobody
@@ -298,7 +298,7 @@ func (m *move) run(ctx context.Context) error {
 
 	ctx, enough := m.watch(ctx)
 	defer enough()
-	watched := func(name string, do func() error) error {
+	watched := func(ctx context.Context, name string, do func() error) error {
 		return m.step(name, func() error {
 			err := do()
 			if why := context.Cause(ctx); err != nil && why != nil {
@@ -322,7 +322,7 @@ func (m *move) run(ctx context.Context) error {
 			m.files.Pace = p.wait
 		}
 	}
-	err = watched("files", func() error {
+	err = watched(ctx, "files", func() error {
 		if err := m.sendFiles(ctx); err != nil {
 			return err
 		}
@@ -338,7 +338,7 @@ func (m *move) run(ctx context.Context) error {
 
 	last := 0
 	if !m.NoPrecopy {
-		err = watched("memory", func() error {
+		err = watched(ctx, "memory", func() error {
 			last, err = m.sendMemory(ctx)
 			if err != nil {
 				return err
@@ -350,7 +350,7 @@ func (m *move) run(ctx context.Context) error {
 		}
 	}
 	m.files.Pace = nil // what is left is little, and soon the container stands still for it
-	if err = watched("sync", func() error {
+	if err = watched(ctx, "sync", func() error {
 		if err := m.agent.Call(ctx, "sync", struct{}{}, nil); err != nil {
 			return err
 		}
@@ -378,13 +378,13 @@ func (m *move) run(ctx context.Context) error {
 	limited, over := m.j.Machine.whileUp(limited)
 	defer over()
 	m.agent.Reach = 0
-	if err = m.step("hold", func() error { return c.holdNew(limited) }); err != nil {
+	if err = watched(limited, "hold", func() error { return c.holdNew(limited) }); err != nil {
 		return err
 	}
 	m.still = true
 	began := time.Now()
 	for try := 1; ; try++ {
-		if err = m.step("pause", func() error { began, err = m.pause(limited); return err }); err == nil {
+		if err = watched(limited, "pause", func() error { began, err = m.pause(limited); return err }); err == nil {
 			break
 		}
 		// A health check was at work, or the program was slow to accept a connection. Let it finish.
@@ -407,14 +407,14 @@ func (m *move) run(ctx context.Context) error {
 	// The gate closes after the container has stopped, not before. What it had already written still gets out and is
 	// acknowledged. Lost here, it would be sent again only a full second after the restore: a restored connection does not
 	// know yet how fast the other side answers.
-	if err = m.step("close", func() error { return c.closeGate(limited) }); err != nil {
+	if err = watched(limited, "close", func() error { return c.closeGate(limited) }); err != nil {
 		return err
 	}
-	if err = m.step("copy", func() error { return m.copyLast(limited, last) }); err != nil {
+	if err = watched(limited, "copy", func() error { return m.copyLast(limited, last) }); err != nil {
 		return err
 	}
 	var back wire.Restored
-	err = m.step("restore", func() error {
+	err = watched(limited, "restore", func() error {
 		// If this host restarts in the middle of the commit, the original is gone and the copy is all there is. The disk has
 		// to say so before, and can be told now: until the commit, the gate or the machine still says that it has not moved.
 		written, began := make(chan error, 1), time.Now()

@@ -40,7 +40,7 @@ transplant forget NAME --yes      no longer lead its clients to its machine, and
 
 transplant status                 who has each container's connection now
 transplant recover                end what was cut off: forward if it was committed, back if not
-transplant recover NAME --original  if nobody can say that any more, because its machine will never run again
+transplant recover NAME --original  if it cannot end, because its machine will never run again
 transplant watch --install        do that by itself, also after this host has restarted, and wake those that sleep
 
 "transplant move -h" and the like tell the flags. Everything runs as root on the host where the container is.
@@ -305,10 +305,10 @@ func print(v any) {
 	out.Encode(v)
 }
 
-// recovers ends what was cut off. Which way, the gate, the journal or the machine says, and only if none of them can, the one who calls it.
+// recovers ends what was cut off. Which way, the gate, the journal or the machine says, and only if it cannot end so, the one who calls it.
 func recovers(args []string) error {
 	flags := flag.NewFlagSet("recover", flag.ExitOnError)
-	original := flags.Bool("original", false, "the machine of NAME will never run again, so if nobody can say any more whether NAME has moved, the original goes on")
+	original := flags.Bool("original", false, "the machine of NAME will never run again, so the move of NAME cannot end as others do. The original goes on, with what it had when it was stopped")
 	words, err := parse(flags, args, 0, 1, "[NAME --original]")
 	if err != nil {
 		return err
