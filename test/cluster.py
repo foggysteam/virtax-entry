@@ -1,7 +1,8 @@
 # A container that has moved into a virtax cluster of two workers, from a Docker server that is not part of it. There virtax moves
 # it on, from worker to worker, while its clients still come by way of the old host: one connection lasts from Docker to the end.
 # Runs as root on the old host, after test/cluster-up.sh.
-#   cluster.py [--moves 4] [--transplant PATH]
+#   cluster.py [--moves 4] [--forks 0] [--transplant PATH]
+# --forks N: N times more a point, two forks of it on whichever worker, and their first clients.
 import argparse, glob, json, os, shlex, subprocess, sys, time
 
 from moves import Asker, World, drop, sh
@@ -10,6 +11,7 @@ here = os.path.dirname(os.path.abspath(__file__))
 p = argparse.ArgumentParser()
 p.add_argument("--transplant", default=os.path.join(here, "..", "out", "transplant"))
 p.add_argument("--moves", type=int, default=4)
+p.add_argument("--forks", type=int, default=0)
 a = p.parse_args()
 wrong = []
 
@@ -115,6 +117,12 @@ for f in forks:
     got = answers(f)
     check(got.get("secret") == secret, f"the fork {f['name']} on {on(f['machine'])} answers at {f['ports']['7000']}: {got}")
 well(world, "forks beside it")
+for n in range(a.forks):
+    transplant(f"point ledger again-{n}")
+    more = transplant("fork ledger --copies 2 --json")
+    said = [(on(f["machine"]), answers(f)) for f in more]
+    check(all(x[1].get("secret") == secret for x in said), f"{n + 1} times more two forks of a new point, on {[x[0] for x in said]}: {[x[1].get('here', x[1]) for x in said]}")
+    transplant("drop ledger " + " ".join(f["name"] for f in more) + f" again-{n}")
 
 # The walls of a fork, with the inner one taken away: does virtax alone hold back what goes to the old host's tunnel? The same packet from the original arrives.
 tunnel = next(p for p in json.loads(sh("vx port list --json"))["ports"] if (p.get("to") or {}).get("machine") == id and p["protocol"] == "udp")
