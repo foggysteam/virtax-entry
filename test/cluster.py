@@ -2,7 +2,7 @@
 # it on, from worker to worker, while its clients still come by way of the old host: one connection lasts from Docker to the end.
 # Runs as root on the old host, after test/cluster-up.sh.
 #   cluster.py [--moves 4] [--transplant PATH]
-import argparse, json, os, subprocess, sys, time
+import argparse, glob, json, os, subprocess, sys, time
 
 from moves import Asker, World, drop, sh
 
@@ -53,7 +53,22 @@ first = Asker("192.0.2.1", outside=True)
 began = first.ask()
 secret, well.asked = began["secret"], 1
 
-moved = transplant("move ledger --json")
+# While transplant copies the memory, virtax takes the new machine from one worker to the other. For a moment it calls the machine stopped then.
+# The move may go on or be given up, but not because of that.
+mover = subprocess.Popen([a.transplant, "move", "ledger", "--json"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+said, taken = [], ""
+for line in mover.stderr:
+    said.append(line.strip())
+    if "  files: " in line:
+        x = json.load(open(glob.glob("/var/lib/transplant/*/journal.json")[0]))["Machine"]["ID"]
+        source, began = on(x), time.monotonic()
+        out = sh(f"vx machine move {x} --to {next(w for w in workers if w != source)} --wait 2>&1", check=False)
+        taken = f"from {source} to {on(x)} in {time.monotonic() - began:.1f} s"
+moved = mover.stdout.read()
+rounds = sum("memory, round" in s for s in said)
+check(taken and "has stopped" not in "".join(said), f"virtax took the machine {taken} while its memory came, {rounds} rounds: the move {'went through' if mover.wait() == 0 else 'was given up'} {said[-3:]}")
+well(world, "     its clients")
+moved = json.loads(moved) if mover.returncode == 0 else transplant("move ledger --json")
 at = moved["machine"]
 id = json.loads(sh(f"vx machine get {at} --json"))["id"]
 well(world, f"out of Docker onto the worker {on(id)}, held still for {moved['held_ms']:.0f} ms")

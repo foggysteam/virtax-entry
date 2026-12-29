@@ -114,6 +114,55 @@ def machine_gone():
         gone()
 
 
+def lost_machine():
+    # Clients have answers from the copy, and then nobody can reach its agent, before the move is complete. The copy goes on meanwhile. If
+    # somebody says that its machine will never run again, virtax knows better. Then the machine is really gone, and nothing but that word
+    # lets the original go on.
+    world = World()
+    guard = subprocess.Popen([a.transplant, "move", "ledger"], env=os.environ | {"TRANSPLANT_HALT": "release:after"}, stderr=subprocess.PIPE, text=True)
+    pid = halted(guard)
+    x = json.load(open(sh("ls /var/lib/transplant/*/journal.json")))["Machine"]
+    agent, port = x["Agent"].rsplit(":", 1)
+    sh(f"nft 'add table inet cut; add chain inet cut o {{ type filter hook output priority -400; }}; add rule inet cut o ip daddr {agent} tcp dport {port} drop'")
+    os.kill(pid, signal.SIGKILL)
+    said = guard.communicate()[1].strip().splitlines()
+    r = run("recover", "ledger", "--original")
+    last = world.end()
+    check(r.returncode and "vx machine stop" in r.said[-1] and not last["wrong"] and last["last"] != host and inspect("ledger", ".State.Paused") == "true" and status()[0]["MachineID"] == x["ID"],
+          f"nobody reaches the machine's agent, but virtax says that it runs: the original does not go on, whoever asks for it. The copy does: {last['answered']} requests, none lost {last['wrong'] or ''} {said[-1:]} {r.said[-1:]}")
+    sh(f"vx machine stop {x['ID']} --force --wait")
+    r = run("recover")
+    check(r.returncode and "--original" in r.said[-1] and inspect("ledger", ".State.Paused") == "true", f"the machine has stopped for good: the original waits until somebody says so {r.said[-1:]}")
+    r = run("recover", "ledger", "--original")
+    now = patient().split()
+    check(r.returncode == 0 and len(now) == 6 and now[4] == host and not leftovers(), f"somebody says so: the original goes on and answers new clients {now} {r.said[-2:]} {leftovers()}")
+    sh("nft delete table inet cut", check=False)
+    gone()
+
+
+def silent_virtax():
+    # The mover is killed while the program stands still, and at that moment virtax takes questions and answers none. What the mover had asked
+    # must not hold up the one who comes after it.
+    world = World()
+    guard = subprocess.Popen([a.transplant, "move", "ledger"], env=os.environ | {"TRANSPLANT_HALT": "hold:after"}, stderr=subprocess.PIPE, text=True)
+    pid = halted(guard)
+    frozen = f"/sys/fs/cgroup{open('/proc/' + inspect('ledger', '.State.Pid') + '/cgroup').read().strip().split('::')[1]}/cgroup.freeze"
+    sh("systemctl kill -s STOP virtax-control")
+    os.kill(pid, signal.SIGCONT)
+    end = time.monotonic() + 5
+    while not (hit := open(frozen).read().strip() == "1" and sh(f"pgrep -P {pid} -x vx", check=False)) and time.monotonic() < end and guard.poll() is None:
+        time.sleep(0.002)
+    os.kill(pid, signal.SIGKILL)
+    time.sleep(9)
+    sh("systemctl kill -s CONT virtax-control")
+    said = guard.communicate()[1].strip().splitlines()
+    run("recover")
+    last = world.end()
+    check(hit and not last["wrong"] and last["last"] == host and last["longest_ms"] < 3000 and not leftovers(),
+          f"virtax is silent when the mover is killed in the pause: the original goes on, {last['answered']} requests, none lost, longest wait {last['longest_ms']} ms {'' if hit else 'the moment was missed'} {last['wrong'] or ''} {said[-3:]} {leftovers()}")
+    gone()
+
+
 def slow_answer():
     # The client has asked, and the answer takes longer than the move. Nobody may take that for a container with nothing to do.
     program = "import socket, time; s = socket.create_server((\"\", 7000)); c, _ = s.accept(); f = c.makefile(\"r\"); [(time.sleep(float(x)), c.sendall(b\"done\\n\")) for x in f]"
@@ -310,7 +359,7 @@ def old_copy():
 
 sh("docker network create shop; docker rm -f ledger slow squatter", check=False)
 outside()
-for part in failing_steps, cut_network, machine_gone, slow_answer, mptcp, kernel_files, way_back, forget_asks, old_copy:
+for part in failing_steps, cut_network, machine_gone, lost_machine, silent_virtax, slow_answer, mptcp, kernel_files, way_back, forget_asks, old_copy:
     if a.only in part.__name__:
         part()
 sh("docker rm -f ledger; docker network rm shop; docker volume rm ledger-files", check=False)
