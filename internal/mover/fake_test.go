@@ -49,6 +49,7 @@ func newVirtax(t *testing.T, there map[string][]thing) fakeVirtax {
 	}
 	t.Setenv("FAKE_VIRTAX", s.dir)
 	t.Setenv("PATH", s.dir+":"+os.Getenv("PATH"))
+	t.Setenv("GORACE", "atexit_sleep_ms=0") // or with the race detector each vx takes a second to end
 	s.keep(there)
 	return s
 }

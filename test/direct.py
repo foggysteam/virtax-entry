@@ -168,7 +168,7 @@ def test():
     for n in range(a.times):
         sh("docker rm -fv direct; docker volume rm direct", check=False)
         sh(f"docker run -d --name direct -p 7100:7100 {'' if a.layer else '-v direct:/data'} -v {here}/direct.py:/direct.py:ro --device-read-iops {disk}:{a.rate} --device-write-iops {disk}:{a.rate} --cpus 1.5 --cpuset-cpus 1-{os.cpu_count() - 1} --memory 400m python:3.13-alpine python3 -u /direct.py serve")
-        for _ in range(240):
+        for _ in range(240 + 2 * sum(FILES.values()) // PAGE // a.rate):  # some disks write its files block by block
             time.sleep(0.5)
             try:
                 if (before := ask())["done"] > 5 * a.rate:
