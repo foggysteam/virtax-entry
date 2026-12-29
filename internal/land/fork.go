@@ -274,11 +274,13 @@ func (a *agent) now() *oneNet {
 	}
 }
 
-// connect takes a client that came straight to this machine to the container. In a machine that has just woken up nothing may be in its
-// memory yet, not even what the kernel needs for that, and on a busy server that can take seconds. So it has much patience: whoever is not
-// there at all refuses at once. dialling has room for as many as may be connected at once.
+// patience is how long a client who came straight to this machine may wait for the program to take him. In a machine that has just woken up
+// nothing may be in its memory yet, not even what the kernel needs for that, and on a busy server that can take seconds. Whoever is not there
+// at all refuses at once.
+var patience = 20 * time.Second
+
+// connect takes a client that came straight to this machine to the container. dialling has room for as many as may be connected at once.
 func (a *agent) connect(address string, dialling chan struct{}) (net.Conn, error) {
-	const patience = 20 * time.Second
 	end := time.Now().Add(patience)
 	select {
 	case dialling <- struct{}{}:

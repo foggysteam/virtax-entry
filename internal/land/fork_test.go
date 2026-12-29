@@ -267,6 +267,8 @@ func TestPortThatTakesNobody(t *testing.T) {
 	}
 	go everyone(good, func(c net.Conn) { go io.Copy(c, c) })
 	port := good.Addr().(*net.TCPAddr).Port
+	defer func(was time.Duration) { patience = was }(patience)
+	patience = 4 * time.Second
 	a := &agent{ports: map[int]net.Listener{}, state: &state{Released: true}}
 	defer a.shutPorts()
 	if err := errors.Join(a.listen("127.0.0.1", port, "127.0.0.1"), a.listen("127.0.0.1", full, "127.0.0.1")); err != nil {
@@ -280,7 +282,7 @@ func TestPortThatTakesNobody(t *testing.T) {
 		}
 		defer c.Close()
 		go func() {
-			c.SetReadDeadline(began.Add(40 * time.Second))
+			c.SetReadDeadline(began.Add(4 * patience))
 			c.Read(make([]byte, 1))
 			last <- time.Since(began)
 		}()
@@ -294,7 +296,7 @@ func TestPortThatTakesNobody(t *testing.T) {
 	for range cap(last) - 2 { // the kernel itself takes one or two for it
 		longest = max(longest, <-last)
 	}
-	if longest > 25*time.Second {
+	if longest > patience*3/2 {
 		t.Errorf("somebody waited %v for a program that takes nobody", longest)
 	}
 }
