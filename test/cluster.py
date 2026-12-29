@@ -2,7 +2,7 @@
 # it on, from worker to worker, while its clients still come by way of the old host: one connection lasts from Docker to the end.
 # Runs as root on the old host, after test/cluster-up.sh.
 #   cluster.py [--moves 4] [--transplant PATH]
-import argparse, glob, json, os, subprocess, sys, time
+import argparse, glob, json, os, shlex, subprocess, sys, time
 
 from moves import Asker, World, drop, sh
 
@@ -100,9 +100,19 @@ sh(f"vx node undrain {source}")
 transplant("point ledger there")
 well(world, f"a point, taken on {on(id)}")
 forks = transplant("fork ledger --copies 2 --json")
+
+
+def answers(f):
+    """Asks a fork as its first client. If it does not answer, why: is its program there, and does the next client get an answer?"""
+    got = Asker(f["ports"]["7000"]).ask(2)
+    if got.get("secret") != secret:
+        inside = "cat /var/lib/transplant/land/*.json 2>/dev/null | head -c 600; ps -eo pid,etimes,stat,args | tail -12; ss -ltnp; ip -br addr; ip netns exec $(ls /run/netns | head -1) sh -c 'ip -br addr; ss -tanp | head -20'; dmesg | tail -15"
+        print(f"the next client: {Asker(f['ports']['7000']).ask(2)}\nin the fork: {sh(f'vx machine exec {f["machine"]} --no-terminal -- bash -c {shlex.quote(inside)} 2>&1', check=False)}\nits log: {sh(f'vx machine logs {f["machine"]} --tail 30 2>&1', check=False)}", flush=True)
+    return got
+
+
 for f in forks:
-    asker = Asker(f["ports"]["7000"])
-    got = asker.ask(2)
+    got = answers(f)
     check(got.get("secret") == secret, f"the fork {f['name']} on {on(f['machine'])} answers at {f['ports']['7000']}: {got}")
 well(world, "forks beside it")
 
@@ -129,7 +139,7 @@ check(got[0] == 3, f"and with virtax's rule gone too, to see that this check can
 sh("nft delete table inet heard")
 transplant("drop ledger " + " ".join(f["name"] for f in forks))
 alone = transplant("fork ledger --no-internet --json")[0]
-check(Asker(alone["ports"]["7000"]).ask().get("secret") == secret, f"a fork without the internet answers at {alone['ports']['7000']}")
+check(answers(alone).get("secret") == secret, f"a fork without the internet answers at {alone['ports']['7000']}")
 transplant(f"drop ledger {alone['name']} there")
 well(world, "with the forks gone")
 
