@@ -2,11 +2,11 @@ dump: read the signals after the timers
 
 The signals that wait for a task were read before its pages, and its timers after them. An
 alarm that rang in between was in neither, and a task that waits for it in the restored
-copy waits for ever. Now the signals come last. A timer that is found in them has rung, so
-it begins its next interval, or is done.
+copy waits for ever. Now the signals come last. A timer whose signal has come since the
+first look has rung, so it begins its next interval, or is done.
 
 diff --git a/criu/cr-dump.c b/criu/cr-dump.c
-index bc1e9a7..82a3299 100644
+index bc1e9a7..9b05afb 100644
 --- a/criu/cr-dump.c
 +++ b/criu/cr-dump.c
 @@ -782,9 +782,8 @@ int dump_thread_core(int pid, CoreEntry *core, const struct parasite_dump_thread
@@ -30,7 +30,7 @@ index bc1e9a7..82a3299 100644
  err:
  	pr_info("----------------------------------------\n");
  
-@@ -1078,6 +1074,49 @@ static int dump_task_signals(pid_t pid, struct pstree_item *item)
+@@ -1078,6 +1074,66 @@ static int dump_task_signals(pid_t pid, struct pstree_item *item)
  	return 0;
  }
  
@@ -49,27 +49,44 @@ index bc1e9a7..82a3299 100644
 +	return false;
 +}
 +
++/* The signals that wait now, those of each thread and then those of the whole task */
++static SignalQueueEntry **signals_now(struct pstree_item *item)
++{
++	SignalQueueEntry **now = xmalloc(sizeof(*now) * (item->nr_threads + 1));
++	int t;
++
++	if (!now || dump_task_signals(item->pid->real, item)) {
++		xfree(now);
++		return NULL;
++	}
++	for (t = 0; t < item->nr_threads; t++)
++		now[t] = item->core[t]->thread_core->signals_p;
++	now[t] = item->core[0]->tc->signals_s;
++
++	return now;
++}
++
 +/*
 + * The timers go on while the task is dumped, so one can ring after it was read, and before the signals were. It must not ring twice for that:
-+ * it has its whole interval before it again, or is done.
++ * it has its whole interval before it again, or is done. But if its signal has waited since before, that is from an earlier time, and the
++ * timer may have been set again since.
 + */
-+static void timers_that_rang(struct pstree_item *item)
++static void timers_that_rang(struct pstree_item *item, SignalQueueEntry **before, SignalQueueEntry **now)
 +{
 +	TaskTimersEntry *timers = item->core[0]->tc->timers;
-+	SignalQueueEntry *shared = item->core[0]->tc->signals_s;
-+	int i, t;
++	int i, t, shared = item->nr_threads;
 +
-+	if (has_rung(shared, SIGALRM, NULL)) {
++	if (has_rung(now[shared], SIGALRM, NULL) && !has_rung(before[shared], SIGALRM, NULL)) {
 +		timers->real->vsec = timers->real->isec;
 +		timers->real->vusec = timers->real->iusec;
 +	}
 +
 +	for (i = 0; i < timers->n_posix; i++) {
 +		PosixTimerEntry *timer = timers->posix[i];
-+		bool rang = has_rung(shared, timer->si_signo, timer);
++		bool rang = false;
 +
-+		for (t = 0; !rang && t < item->nr_threads; t++)
-+			rang = has_rung(item->core[t]->thread_core->signals_p, timer->si_signo, timer);
++		for (t = 0; !rang && t <= shared; t++)
++			rang = has_rung(now[t], timer->si_signo, timer) && !has_rung(before[t], timer->si_signo, timer);
 +		if (rang) {
 +			timer->vsec = timer->isec;
 +			timer->vnsec = timer->insec;
@@ -80,20 +97,28 @@ index bc1e9a7..82a3299 100644
  static int dump_thread_rseq(struct pstree_item *item, int i)
  {
  	struct __ptrace_rseq_configuration rseqc;
-@@ -1472,12 +1511,6 @@ static int dump_one_task(struct pstree_item *item, InventoryEntry *parent_ie)
+@@ -1426,6 +1482,7 @@ static int dump_one_task(struct pstree_item *item, InventoryEntry *parent_ie)
+ 	struct parasite_drain_fd *dfds = NULL;
+ 	struct proc_posix_timers_stat proc_args;
+ 	struct mem_dump_ctl mdc;
++	SignalQueueEntry **before = NULL, **now = NULL;
+ 
+ 	vm_area_list_init(&vmas);
+ 
+@@ -1472,9 +1529,9 @@ static int dump_one_task(struct pstree_item *item, InventoryEntry *parent_ie)
  
  	parasite_ensure_args_size(posix_timers_dump_size(proc_args.timer_n));
  
 -	ret = dump_task_signals(pid, item);
 -	if (ret) {
 -		pr_err("Dump %d signals failed %d\n", pid, ret);
--		goto err;
--	}
--
- 	ret = dump_task_rseq(pid, item);
- 	if (ret) {
- 		pr_err("Dump %d rseq failed %d\n", pid, ret);
-@@ -1589,7 +1622,7 @@ static int dump_one_task(struct pstree_item *item, InventoryEntry *parent_ie)
++	before = signals_now(item);
++	if (!before) {
++		pr_err("Dump %d signals failed\n", pid);
+ 		goto err;
+ 	}
+ 
+@@ -1589,7 +1646,7 @@ static int dump_one_task(struct pstree_item *item, InventoryEntry *parent_ie)
  		goto err_cure;
  	}
  
@@ -102,7 +127,7 @@ index bc1e9a7..82a3299 100644
  	if (ret) {
  		pr_err("Dump core (pid: %d) failed with %d\n", pid, ret);
  		goto err_cure;
-@@ -1607,6 +1640,23 @@ static int dump_one_task(struct pstree_item *item, InventoryEntry *parent_ie)
+@@ -1607,6 +1664,23 @@ static int dump_one_task(struct pstree_item *item, InventoryEntry *parent_ie)
  		goto err_cure;
  	}
  
@@ -110,12 +135,12 @@ index bc1e9a7..82a3299 100644
 +	 * This comes after the timers. An alarm that rings between the two would be lost otherwise, and all of the task's pages are
 +	 * read in that time.
 +	 */
-+	ret = dump_task_signals(pid, item);
-+	if (ret) {
-+		pr_err("Dump %d signals failed %d\n", pid, ret);
++	now = signals_now(item);
++	if (!now) {
++		pr_err("Dump %d signals failed\n", pid);
 +		goto err_cure;
 +	}
-+	timers_that_rang(item);
++	timers_that_rang(item, before, now);
 +
 +	ret = pb_write_one(img_from_set(cr_imgset, CR_FD_CORE), item->core[0], PB_CORE);
 +	if (ret) {
@@ -126,3 +151,12 @@ index bc1e9a7..82a3299 100644
  	ret = dump_task_threads(parasite_ctl, item);
  	if (ret) {
  		pr_err("Can't dump threads\n");
+@@ -1644,6 +1718,8 @@ err:
+ 	close_pid_proc();
+ 	free_mappings(&vmas);
+ 	xfree(dfds);
++	xfree(before);
++	xfree(now);
+ 	return exit_code;
+ 
+ err_cure:

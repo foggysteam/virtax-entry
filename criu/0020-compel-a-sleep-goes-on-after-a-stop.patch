@@ -6,16 +6,17 @@ would have gone on by restart_syscall, but forgets the call when we leave the ta
 sigreturn. The sleep of busybox ends then, so a container in which it is the first
 process ended. Now the call is made once more, a sleep with the time that is left.
 
-If a signal with a handler comes while the task is held, or before it runs, it has to get
-its EINTR all the same, and also in a pause, select or sigsuspend, that were always made
-once more: it may wait for nothing but this signal. So the kernel gets these calls back in
-the state that it knows, just before the task is let go, and decides that itself.
+If a signal with a handler comes while the task is held, or before it runs, a call that
+is made once more may have to end with an EINTR all the same, as an accept, a recv or a
+pause does that waits for this signal, or has it as its time limit. These were always
+made again, and could wait for ever. So the kernel gets each call back in the state that
+it knows, just before the task is let go, and decides that itself.
 
 diff --git a/compel/arch/x86/src/lib/infect.c b/compel/arch/x86/src/lib/infect.c
-index dca24cc..c74572b 100644
+index dca24cc..b7fe440 100644
 --- a/compel/arch/x86/src/lib/infect.c
 +++ b/compel/arch/x86/src/lib/infect.c
-@@ -37,6 +37,26 @@
+@@ -37,6 +37,14 @@
  #define ARCH_SHSTK_SHSTK	(1ULL << 0)
  #endif
  
@@ -23,26 +24,14 @@ index dca24cc..c74572b 100644
 +#ifndef __NR_poll
 +#define __NR_poll 7
 +#endif
-+#ifndef __NR_select
-+#define __NR_select 23
-+#endif
-+#ifndef __NR_pause
-+#define __NR_pause 34
-+#endif
-+#ifndef __NR_rt_sigsuspend
-+#define __NR_rt_sigsuspend 130
-+#endif
 +#ifndef __NR_clock_nanosleep
 +#define __NR_clock_nanosleep 230
-+#endif
-+#ifndef __NR_pselect6
-+#define __NR_pselect6 270
 +#endif
 +
  #ifndef NT_PRSTATUS
  #define NT_PRSTATUS 1 /* Contains copy of prstatus struct */
  #endif
-@@ -398,10 +418,94 @@ static int corrupt_extregs(pid_t pid)
+@@ -398,10 +406,101 @@ static int corrupt_extregs(pid_t pid)
  	return 0;
  }
  
@@ -94,10 +83,29 @@ index dca24cc..c74572b 100644
 +	return -1;
 +}
 +
++/* How a call ended that is to be made again. The rest is only to know it by */
++#define ENDED_WITH 0x7b1dc3a55e0f0000UL
++
++static bool at_syscall(pid_t pid, user_regs_struct_t *regs)
++{
++	return user_regs_native(regs) && (ptrace(PTRACE_PEEKDATA, pid, (void *)regs->native.ip, NULL) & 0xffff) == 0x050f;
++}
++
++/*
++ * The task is just before the instruction that makes the call again. This writes the address of the next one to rcx, so whatever is there now
++ * no program can miss. From there it gets into the restored task as well.
++ */
++static void keep_error(pid_t pid, user_regs_struct_t *regs, unsigned long error)
++{
++	if (at_syscall(pid, regs))
++		regs->native.cx = ENDED_WITH | error;
++}
++
 +/*
 + * The task is about to go on, and its first step may be to make a call again. If a signal with a handler has come while it was held, or comes
-+ * before it runs, that must not happen: it may wait for nothing but this signal, and has to get its EINTR. Only the kernel can see to that. So
-+ * the calls that end with EINTR after any handler are given back to it in the state that it knows. It makes them again if there is no signal.
++ * before it runs, it may have to get an EINTR instead: it may wait for nothing but this signal, or have it as a time limit. That depends on the
++ * handler and on how the call ended, and only the kernel can decide it. So the kernel gets the call back in the state that it knows. It makes
++ * it again if there is no signal.
 + */
 +void compel_give_back_call(pid_t pid)
 +{
@@ -105,26 +113,14 @@ index dca24cc..c74572b 100644
 +
 +	if (ptrace_get_regs(pid, &regs) || !user_regs_native(&regs))
 +		return;
-+
-+	switch (regs.native.ax) {
-+	case __NR_poll:
-+	case __NR_ppoll:
-+	case __NR_select:
-+	case __NR_pselect6:
-+	case __NR_pause:
-+	case __NR_rt_sigsuspend:
-+	case __NR_nanosleep:
-+	case __NR_clock_nanosleep:
-+		break;
-+	default:
-+		return;
-+	}
-+	if ((ptrace(PTRACE_PEEKDATA, pid, (void *)regs.native.ip, NULL) & 0xffff) != 0x050f) /* syscall */
++	if ((regs.native.cx & ~0xffffUL) != ENDED_WITH || !at_syscall(pid, &regs))
 +		return;
 +
 +	regs.native.orig_ax = regs.native.ax;
-+	regs.native.ax = -ERESTARTNOHAND;
++	regs.native.ax = -(regs.native.cx & 0xffff);
 +	regs.native.ip += 2;
++	regs.native.cx = regs.native.ip; /* as the instruction leaves them */
++	regs.native.r11 = regs.native.flags;
 +	if (ptrace_set_regs(pid, &regs))
 +		pr_perror("Can't give the call of %d back", pid);
 +}
@@ -133,18 +129,25 @@ index dca24cc..c74572b 100644
  			 void *arg, unsigned long flags)
  {
  	int ret = -1;
-+	long nr;
++	long nr, error;
  
  	pr_info("Dumping general registers for %d in %s mode\n", pid, user_regs_native(regs) ? "native" : "compat");
  
-@@ -416,6 +520,12 @@ int compel_get_task_regs(pid_t pid, user_regs_struct_t *regs, user_fpregs_struct
+@@ -412,10 +511,19 @@ int compel_get_task_regs(pid_t pid, user_regs_struct_t *regs, user_fpregs_struct
+ 		case -ERESTARTNOHAND:
+ 		case -ERESTARTSYS:
+ 		case -ERESTARTNOINTR:
++			error = -get_signed_user_reg(regs, ax);
+ 			set_user_reg(regs, ax, get_user_reg(regs, orig_ax));
  			set_user_reg(regs, ip, get_user_reg(regs, ip) - 2);
++			keep_error(pid, regs, error);
  			break;
  		case -ERESTART_RESTARTBLOCK:
 +			nr = call_to_repeat(regs);
 +			if (nr >= 0) {
 +				set_user_reg(regs, ax, nr);
 +				set_user_reg(regs, ip, get_user_reg(regs, ip) - 2);
++				keep_error(pid, regs, ERESTARTNOHAND);
 +				break;
 +			}
  			pr_warn("Will restore %d with interrupted system call\n", pid);

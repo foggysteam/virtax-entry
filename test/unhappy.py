@@ -350,60 +350,87 @@ for line in s.makefile():
 
 def alarms():
     # Many programs wait for ever, each in one of the ways to do so, and only an alarm wakes them, every quarter of a second. If one of them is
-    # lost, because it rang while the program was held or copied, that program waits for good. And nothing else may wake them.
+    # lost, because it rang while the program was held or copied, or if the kernel makes the call again instead of ending it, that program waits
+    # for good. And nothing else may wake them. One more has an alarm that has rung and is held back, and has set the next one since.
     program = """
-import ctypes, mmap, os, signal, socket, struct
-c, kinds, each = ctypes.CDLL(None), ['poll', 'poll-none', 'sleep', 'clock', 'select', 'pause'], 5
+import ctypes, mmap, os, signal, socket, struct, time
+c, each = ctypes.CDLL(None), 5
+kinds = ['poll', 'poll-none', 'sleep', 'clock', 'select', 'pause', 'accept', 'recv', 'read']
 class T(ctypes.Structure): _fields_ = [('s', ctypes.c_long), ('ns', ctypes.c_long)]
 class P(ctypes.Structure): _fields_ = [('fd', ctypes.c_int), ('events', ctypes.c_short), ('revents', ctypes.c_short)]
 class I(ctypes.Structure): _fields_ = [('again', T), ('first', T)]
-seen = mmap.mmap(-1, 16 * len(kinds) * each)
-def waits(at, kind):
-    rang, nothing, t, soon = [0], P(os.pipe()[0], 1, 0), T(1000, 0), I(T(0, 0), T(0, 200000 + 3000 * at))
+seen = mmap.mmap(-1, 16 * len(kinds) * each + 8)
+def counted():
+    rang = [0]
     def ring(*_): rang[0] += 1
     signal.signal(signal.SIGALRM, ring)
+    return rang
+def waits(at, kind):
+    rang, nothing, t, soon = counted(), P(os.pipe()[0], 1, 0), T(1000, 0), I(T(0, 0), T(0, 200000 + 3000 * at))
+    pair, listens, some = socket.socketpair(), socket.create_server(('127.0.0.1', 0)), ctypes.create_string_buffer(8)
     p, q, r = ctypes.byref(nothing), ctypes.byref(t), ctypes.byref(soon)
     call = {'poll': lambda: c.poll(p, 1, -1), 'poll-none': lambda: c.poll(None, 0, -1), 'sleep': lambda: c.sleep(1000), 'clock': lambda: c.clock_nanosleep(1, 0, q, q),
-            'select': lambda: c.select(0, None, None, None, None), 'pause': c.pause}[kind]
+            'select': lambda: c.select(0, None, None, None, None), 'pause': c.pause, 'accept': lambda: c.accept(listens.fileno(), None, None),
+            'recv': lambda: c.recv(pair[0].fileno(), some, 1, 0), 'read': lambda: c.read(nothing.fd, some, 1)}[kind]
     turns = unasked = 0
     while True:
         t.s, before = 1000, rang[0]
         c.setitimer(0, r, None); call()
         turns += 1; unasked += rang[0] == before
         struct.pack_into('qq', seen, 16 * at, turns, unasked)
+def twice(after):
+    rang, here = counted(), os.uname().release
+    signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGALRM])
+    signal.setitimer(signal.ITIMER_REAL, 0.1); time.sleep(0.5); signal.setitimer(signal.ITIMER_REAL, after)
+    while os.uname().release == here: time.sleep(0.05)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, [signal.SIGALRM])
+    while True: struct.pack_into('q', seen, 16 * len(kinds) * each, rang[0]); time.sleep(0.05)
 for at in range(len(kinds) * each):
     if not os.fork(): waits(at, kinds[at // each])
 s = socket.create_server(('', 7000)).accept()[0]
 for line in s.makefile():
-    s.sendall((os.uname().release + ' ' + ' '.join(f"{kinds[i // each]}:{t}:{u}" for i, (t, u) in enumerate(struct.iter_unpack('qq', seen))) + '\\n').encode())
+    if line.startswith('twice') and not os.fork(): twice(float(line.split()[1]))
+    all = struct.iter_unpack('qq', seen[:-8])
+    s.sendall((f"{os.uname().release} {struct.unpack('q', seen[-8:])[0]} " + ' '.join(f"{kinds[i // each]}:{t}:{u}" for i, (t, u) in enumerate(all)) + '\\n').encode())
 """
-    sh("docker rm -f alarms", check=False)
-    subprocess.run(["docker", "run", "-d", "--name", "alarms", "python:3.13-alpine", "python", "-uc", program], check=True, stdout=subprocess.DEVNULL)
-    time.sleep(2)
-    c = socket.create_connection((inspect("alarms", ".NetworkSettings.Networks.bridge.IPAddress"), 7000), 20)
 
-    def look():
-        c.sendall(b"look\n")
-        kernel, *all = c.makefile().readline().split()
-        return kernel, [(kind, int(turns), int(unasked)) for kind, turns, unasked in (x.split(":") for x in all)]
+    def look(what="look"):
+        c.sendall(what.encode() + b"\n")
+        kernel, rang, *all = c.makefile().readline().split()
+        return kernel, [(kind, int(turns), int(unasked)) for kind, turns, unasked in (x.split(":") for x in all)], int(rang)
 
     def well(what, moved):
-        kernel, one = look()
+        kernel, one, _ = look()
         time.sleep(1.5)
-        _, two = look()
+        _, two, _ = look()
         hang = [a[0] for a, b in zip(one, two) if a[1] == b[1]]
         early = [f"{kind} {unasked} times" for kind, _, unasked in two if unasked]
-        check(len(two) == 30 and (kernel != host) == moved and not hang and not early, f"{what}, all {len(two)} programs that wait for an alarm get theirs. Of {sum(x[1] for x in two)}, {len(hang)} hang {hang or ''}, and nothing else woke them {early or ''}")
+        check(len(two) == 45 and (kernel != host) == moved and not hang and not early, f"{what}, all {len(two)} programs that wait for an alarm get theirs. Of {sum(x[1] for x in two)}, {len(hang)} hang {hang or ''}, and nothing else woke them {early or ''}")
 
-    well("before the move", False)
-    for n in range(1, 5):
-        r = run("move", "alarms", "--rehearse")
-        r.returncode and check(False, f"it does not rehearse: {r.said[-3:]}")
-        well(f"after rehearsal {n}", False)
-    r = run("move", "alarms")
-    r.returncode and check(False, f"it does not move: {r.said[-3:]}")
-    well("after the move", True)
-    gone()
+    # Four times, because an alarm has to ring within a few ms of a copy to be lost.
+    for copy in range(1, 5):
+        sh("docker rm -f alarms", check=False)
+        subprocess.run(["docker", "run", "-d", "--name", "alarms", "python:3.13-alpine", "python", "-uc", program], check=True, stdout=subprocess.DEVNULL)
+        time.sleep(2)
+        c = socket.create_connection((inspect("alarms", ".NetworkSettings.Networks.bridge.IPAddress"), 7000), 20)
+        well("before the move", False)
+        for n in range(1, 5 if copy == 1 else 1):
+            r = run("move", "alarms", "--rehearse")
+            r.returncode and check(False, f"it does not rehearse: {r.said[-3:]}")
+            well(f"after rehearsal {n}", False)
+        look("twice 35")
+        began = time.monotonic()
+        time.sleep(1)
+        r = run("move", "alarms")
+        r.returncode and check(False, f"it does not move: {r.said[-3:]}")
+        well(f"after move {copy}", True)
+        if copy == 1:
+            soon, took = look()[2], time.monotonic() - began
+            time.sleep(max(0, 39 - took))
+            later = look()[2]
+            check((soon, later) == (1, 2) or took > 33, f"an alarm that had rung and was held back comes after the move, and so does the next one, that was set before it: {soon} of 1 after {took:.0f} s, then {later} of 2")
+        c.close()
+        gone()
     sh("docker rm -f alarms")
 
 
