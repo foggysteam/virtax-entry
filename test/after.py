@@ -191,7 +191,7 @@ silent = sh(f"ip netns exec outside python3 {here}/ask.py 192.0.2.1")
 sh(f"vx machine start {m} --wait")
 again = run("recover")
 answer = patient()
-check(r.returncode == 1 and "cannot go on" in r.stderr and silent.startswith("nobody") and again.returncode == 0 and len(answer.split()) == 6 and answer.split()[4] != os.uname().release,
+check(r.returncode == 1 and "does not go on for it" in r.stderr and silent.startswith("nobody") and again.returncode == 0 and len(answer.split()) == 6 and answer.split()[4] != os.uname().release,
       f"the machine ended after the copy spoke: the original keeps silent ({silent}), and the machine started again answers ({answer}) {again.stderr if again.returncode else ''}")
 run("forget", "ledger", "--yes")
 drop(m)
