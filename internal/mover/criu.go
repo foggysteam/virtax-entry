@@ -152,7 +152,9 @@ func (m *move) dump(ctx context.Context, round int, last bool) (ckpt.Dumped, err
 			err = context.Cause(ctx)
 		} else if strings.Contains(out, "page-server") || strings.Contains(out, "page server") { // the other side has ended, and knows why
 			soon, enough := context.WithTimeout(ctx, 5*time.Second)
-			if why := m.agent.Call(soon, "pages-done", wire.Pages{Round: round}, nil); why != nil {
+			if why := m.agent.Call(soon, "pages-done", wire.Pages{Round: round}, nil); errors.Is(why, unix.ECONNREFUSED) {
+				err = fmt.Errorf("%w: what receives it in the machine has ended, probably because the machine has too little memory. Give it more with --memory", err)
+			} else if why != nil {
 				err = fmt.Errorf("%w: in the machine: %w", err, why)
 			}
 			enough()

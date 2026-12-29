@@ -54,7 +54,7 @@ type container struct {
 	Names    map[string][]string // who it finds by name through Docker, if it does
 	Unsure   bool                // its neighbours may have other hardware addresses than those that it has in mind
 	OneTime  bool                // docker run --rm
-	Memory   int64               // what its processes hold, without the files the kernel keeps for them
+	Memory   int64               // what its processes hold, each counted alone, without the files the kernel keeps for them
 	Shared   int64               // the part of it that they share
 }
 
@@ -162,17 +162,37 @@ func examine(ctx context.Context, name string, copyShared bool) (*container, err
 	if err := c.tied(); err != nil {
 		return nil, fmt.Errorf("%s cannot move: %w", name, err)
 	}
+	pids, err := c.processes()
+	if err != nil {
+		return nil, err
+	}
 	raw, _ := os.ReadFile(filepath.Join("/sys/fs/cgroup", c.Cgroup, "memory.stat"))
+	var own int64
 	for _, line := range strings.Split(string(raw), "\n") {
-		if name, value, _ := strings.Cut(line, " "); name == "anon" || name == "shmem" {
-			n, _ := strconv.ParseInt(value, 10, 64)
-			c.Memory += n
-			if name == "shmem" {
-				c.Shared = n
-			}
+		name, value, _ := strings.Cut(line, " ")
+		n, _ := strconv.ParseInt(value, 10, 64)
+		switch name {
+		case "anon":
+			own = n
+		case "shmem":
+			c.Shared = n
 		}
 	}
+	c.Memory = c.Shared + max(own, anonymous(pids))
 	return c, nil
+}
+
+// anonymous is how much memory processes have for themselves, each counted on its own. What a process still has in common with the one that it
+// was forked from, the kernel has only once. But each process is copied alone, so it is on its way, and in the machine, once for each.
+func anonymous(pids []int) (bytes int64) {
+	for _, pid := range pids {
+		raw, _ := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+		_, after, _ := strings.Cut(string(raw), "\nRssAnon:")
+		var kib int64
+		fmt.Sscan(after, &kib)
+		bytes += kib << 10
+	}
+	return bytes
 }
 
 func tcpPort(name string) int {

@@ -204,3 +204,15 @@ func tidy(t *testing.T, text string) string {
 	raw, _ := json.Marshal(v)
 	return string(raw)
 }
+
+// Each process counts with all that it has, also with what the kernel has only once for several.
+func TestAnonymous(t *testing.T) {
+	me := os.Getpid()
+	one := anonymous([]int{me})
+	if two := anonymous([]int{me, me}); one < 1<<20 || two < one*3/2 {
+		t.Errorf("one process has %d bytes, and two of the same kind %d", one, two)
+	}
+	if none := anonymous([]int{1 << 30}); none != 0 {
+		t.Errorf("one that is not there has %d bytes", none)
+	}
+}
