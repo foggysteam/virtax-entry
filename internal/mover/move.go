@@ -125,6 +125,7 @@ func (m *move) step(name string, do func() error) error {
 func die(name, when string) {
 	if os.Getenv("TRANSPLANT_HALT") == name+":"+when {
 		unix.Kill(os.Getpid(), unix.SIGSTOP) // a test does something now, and lets it go on
+		time.Sleep(50 * time.Millisecond)    // it may be another thread that gets the signal, and this one would go on for a moment
 	}
 	if os.Getenv("TRANSPLANT_DIE") == name+":"+when {
 		unix.Kill(os.Getpid(), unix.SIGKILL)
