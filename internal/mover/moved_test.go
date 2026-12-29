@@ -641,18 +641,12 @@ func TestDown(t *testing.T) {
 
 func TestHolds(t *testing.T) {
 	for _, c := range []struct {
-		memory    int64
-		processes int
-		trip      time.Duration
-		least     time.Duration // what it may take without anything wrong
-		most      time.Duration
-	}{
-		{100 << 20, 1, 200 * time.Microsecond, time.Second, 5 * time.Second},
-		{4 * gib, 20, 200 * time.Microsecond, 6 * time.Second, 9 * time.Second},
-		{gib, 300, 20 * time.Millisecond, 8 * time.Second, 20 * time.Second},
-	} {
-		if got := holds(c.memory, c.processes, c.trip); got < c.least || got > c.most {
-			t.Errorf("%d MiB, %d processes, %s: %s", c.memory>>20, c.processes, c.trip, got)
+		memory      int64
+		processes   int
+		least, most time.Duration // what it may take without anything wrong, and what is too long for clients
+	}{{100 << 20, 1, time.Second, 5 * time.Second}, {4 * gib, 20, 6 * time.Second, 9 * time.Second}, {gib, 300, 6 * time.Second, 10 * time.Second}} {
+		if got := holds(c.memory, c.processes); got < c.least || got > c.most {
+			t.Errorf("%d MiB, %d processes: %s", c.memory>>20, c.processes, got)
 		}
 	}
 }

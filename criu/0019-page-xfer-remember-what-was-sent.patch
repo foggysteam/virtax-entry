@@ -1,0 +1,120 @@
+page-xfer: remember what was sent, instead of asking the page server
+
+A dump asked the page server for each task whether it has the task's pages of the round
+before, and waited for the answer while all tasks were held. With 300 tasks and a server
+20 ms away that is 6 seconds in each round, and if the server is gone, as long as it
+takes to find that out. But the round before came from here. So a note among the images
+says what was sent, and nothing is asked any more.
+
+diff --git a/criu/page-xfer.c b/criu/page-xfer.c
+index 84fa5fa..0a92a1a 100644
+--- a/criu/page-xfer.c
++++ b/criu/page-xfer.c
+@@ -350,11 +350,59 @@ static void close_server_xfer(struct page_xfer *xfer)
+ 	xfer->sk = -1;
+ }
+ 
++/*
++ * What was sent in which round is known on this side as well: for each pagemap that the page server was told to open there is an
++ * empty file among the images. So whether the round before had it needs no question. The tasks are held while CRIU would wait for
++ * the answer, and there is one question for each of them. They may be many, and the page server far away or gone.
++ */
++static void sent_name(char *name, size_t size, int fd_type, unsigned long img_id)
++{
++	snprintf(name, size, "sent-%d-%lu", fd_type, img_id);
++}
++
++static int note_sent(int fd_type, unsigned long img_id)
++{
++	char name[64];
++	int fd;
++
++	sent_name(name, sizeof(name), fd_type, img_id);
++	fd = openat(get_service_fd(IMG_FD_OFF), name, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
++	if (fd < 0) {
++		pr_perror("Can't note that %s is sent", name);
++		return -1;
++	}
++	close(fd);
++
++	return 0;
++}
++
++static int sent_before(int fd_type, unsigned long img_id)
++{
++	char name[64];
++	int pfd, ret;
++
++	if (open_parent(get_service_fd(IMG_FD_OFF), &pfd))
++		return -1;
++	if (pfd < 0)
++		return 0;
++
++	sent_name(name, sizeof(name), fd_type, img_id);
++	ret = faccessat(pfd, name, F_OK, 0);
++	if (ret && errno != ENOENT) {
++		pr_perror("Can't look for %s in the round before", name);
++		close(pfd);
++		return -1;
++	}
++	close(pfd);
++
++	return !ret;
++}
++
+ static int open_page_server_xfer(struct page_xfer *xfer, int fd_type, unsigned long img_id)
+ {
+-	char has_parent;
++	int has_parent;
+ 	struct page_server_iov pi = {
+-		.cmd = PS_IOV_OPEN2,
++		.cmd = PS_IOV_OPEN,
+ 	};
+ 
+ 	xfer->sk = page_server_sk;
+@@ -373,9 +421,11 @@ static int open_page_server_xfer(struct page_xfer *xfer, int fd_type, unsigned l
+ 	/* Push the command NOW */
+ 	tcp_nodelay(xfer->sk, true);
+ 
+-	if (recv_full(xfer->sk, &has_parent, sizeof(has_parent), "page-server open response")) {
++	if (note_sent(fd_type, img_id))
++		return -1;
++	has_parent = sent_before(fd_type, img_id);
++	if (has_parent < 0)
+ 		return -1;
+-	}
+ 
+ 	if (has_parent)
+ 		xfer->parent = (void *)1; /* This is required for generate_iovs() */
+@@ -1502,30 +1552,10 @@ static int page_server_check_parent(int sk, struct page_server_iov *pi)
+ 	return 0;
+ }
+ 
+-static int check_parent_server_xfer(int fd_type, unsigned long img_id)
+-{
+-	struct page_server_iov pi = {};
+-	int has_parent;
+-
+-	pi.cmd = PS_IOV_PARENT;
+-	pi.dst_id = encode_pm(fd_type, img_id);
+-
+-	if (send_psi(page_server_sk, &pi))
+-		return -1;
+-
+-	tcp_nodelay(page_server_sk, true);
+-
+-	if (recv_full(page_server_sk, &has_parent, sizeof(has_parent), "page-server parent response")) {
+-		return -1;
+-	}
+-
+-	return has_parent;
+-}
+-
+ int check_parent_page_xfer(int fd_type, unsigned long img_id)
+ {
+ 	if (opts.use_page_server)
+-		return check_parent_server_xfer(fd_type, img_id);
++		return sent_before(fd_type, img_id);
+ 	else
+ 		return check_parent_local_xfer(fd_type, img_id);
+ }
