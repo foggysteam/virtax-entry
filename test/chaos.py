@@ -69,7 +69,8 @@ def strike(move, how, when):
     if how in ("the machine", "the agent"):  # vx needs a moment to get there, so here it is the mover that begins later
         words = ["stop", "--force", machine()] if how == "the machine" else ["exec", machine(), "--no-terminal", "--", "sh", "-c", "pkill -9 -f '[t]ransplant agent'"]
         killer = subprocess.Popen(["vx", "machine", *words], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        time.sleep(when * 8)
+        trial.own = when * 8  # the program stands still for this test, and not because of the kill
+        time.sleep(trial.own)
         os.kill(worker, signal.SIGCONT)
         return killer.wait() == 0, how
     os.kill(move.pid, signal.SIGSTOP)
@@ -156,7 +157,7 @@ def trial(world, how, when, guard=True, late=False):
     move, began = subprocess.Popen([a.transplant, "move", NAME, *a.flags], env=env, stdout=log, stderr=log), time.monotonic()
     trial.hit, trial.where = True, ""
     trial.gone = trial.lost = trial.mended = False
-    trial.held = trial.new = 0
+    trial.held = trial.new = trial.own = 0
     if late:
         trial.hit, trial.where = strike(move, how, when)
     elif how in ("mid-dump", "mid-round"):
@@ -273,7 +274,7 @@ def trial(world, how, when, guard=True, late=False):
         wrong.append("more than one program answered")
     wrong += after["wrong"]
     trial.held, trial.new = after["longest_ms"], after["longest_new_ms"]
-    if max(trial.held, trial.new) > 3000:
+    if max(trial.held, trial.new) - trial.own * 1000 > 3000:
         wrong.append("somebody waited for longer than a kill explains")
     return owner, wrong
 
@@ -292,17 +293,20 @@ r = subprocess.run([a.transplant, "move", NAME, *a.flags, "--rehearse"], capture
 if r.returncode:
     raise SystemExit("the first rehearsal failed: " + r.stderr)
 if a.late:
-    # A move that nobody disturbs says how long the commit and what follows it take.
-    r = subprocess.run([a.transplant, "move", NAME, *a.flags, "--json"], capture_output=True, text=True)
-    if r.returncode:
-        raise SystemExit("the move failed: " + r.stderr)
-    sh(f"{a.transplant} forget {NAME} --yes")
-    done = json.loads(r.stdout)
-    drop(done["machine"])
-    world.clients.kill()
-    world = World(workers=a.workers)
-    rest = sum(s["ms"] for s in done["steps"] if s["name"] in ("commit", "release")) / 1000
-    print(f"the commit and the release take {rest * 1000:.0f} ms", flush=True)
+    # Moves that nobody disturbs say how long the commit and what follows it take. One alone may have been a slow one, and then most kills come too late.
+    rests = []
+    for _ in range(3):
+        r = subprocess.run([a.transplant, "move", NAME, *a.flags, "--json"], capture_output=True, text=True)
+        if r.returncode:
+            raise SystemExit("the move failed: " + r.stderr)
+        sh(f"{a.transplant} forget {NAME} --yes")
+        done = json.loads(r.stdout)
+        drop(done["machine"])
+        world.clients.kill()
+        world = World(workers=a.workers)
+        rests.append({s["name"]: round(s["ms"]) for s in done["steps"] if s["name"] in ("commit", "release")})
+    rest = min(sum(r.values()) for r in rests) / 1000
+    print(f"the commit and the release take {rest * 1000:.0f} ms, the shortest of {rests}", flush=True)
     ways = ["worker", "mover and guard", "all of it", "the machine", "the agent"]
     plan += [(ways[i % len(ways)], rng.uniform(0, rest * 1.2), True, True) for i in range(a.late)]
 if a.random:
