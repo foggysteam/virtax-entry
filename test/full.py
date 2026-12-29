@@ -84,10 +84,10 @@ settled()
 
 def begun():
     """A move that has looked whether there is room, and waits before it copies the files."""
-    move = subprocess.Popen([a.transplant, "move", "ledger"], env=dict(os.environ, TRANSPLANT_WORKER="1", TRANSPLANT_HALT="files:before"), stderr=subprocess.PIPE, text=True)
+    move = subprocess.Popen([a.transplant, "move", "ledger"], env=dict(os.environ, TRANSPLANT_WORKER="1", TRANSPLANT_HALT="prepare:after"), stderr=subprocess.PIPE, text=True)
     while open(f"/proc/{move.pid}/stat").read().rsplit(")", 1)[1].split()[0] != "T":
         if move.poll() is not None:
-            raise SystemExit(f"the move did not get to its files: {move.communicate()[1]}")
+            raise SystemExit(f"the move did not get as far as its files: {move.communicate()[1]}")
         time.sleep(0.02)
     return move
 

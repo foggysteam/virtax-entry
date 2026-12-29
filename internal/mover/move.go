@@ -297,6 +297,15 @@ func (m *move) run(ctx context.Context) error {
 
 	ctx, enough := m.watch(ctx)
 	defer enough()
+	watched := func(name string, do func() error) error {
+		return m.step(name, func() error {
+			err := do()
+			if why := context.Cause(ctx); err != nil && why != nil {
+				return why // whoever was at work only noticed that it was over
+			}
+			return err
+		})
+	}
 	// What the restore will need, the machine fetches from its host while files come in.
 	warmed := make(chan error, 1)
 	go func() {
@@ -312,7 +321,7 @@ func (m *move) run(ctx context.Context) error {
 			m.files.Pace = p.wait
 		}
 	}
-	err = m.step("files", func() error {
+	err = watched("files", func() error {
 		if err := m.sendFiles(ctx); err != nil {
 			return err
 		}
@@ -328,7 +337,7 @@ func (m *move) run(ctx context.Context) error {
 
 	last := 0
 	if !m.NoPrecopy {
-		err = m.step("memory", func() error {
+		err = watched("memory", func() error {
 			last, err = m.sendMemory(ctx)
 			if err != nil {
 				return err
@@ -340,7 +349,7 @@ func (m *move) run(ctx context.Context) error {
 		}
 	}
 	m.files.Pace = nil // what is left is little, and soon the container stands still for it
-	if err = m.step("sync", func() error {
+	if err = watched("sync", func() error {
 		if err := m.agent.Call(ctx, "sync", struct{}{}, nil); err != nil {
 			return err
 		}
