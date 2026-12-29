@@ -70,8 +70,9 @@ def failing_steps():
 
 
 def cut_network():
-    # Nothing goes from here to the machine, or to the server it is on, for 17 seconds, and the mover gives up after 15.
-    for at, copy in {"copy:before": False, "commit:after": True}.items():
+    # Nothing goes from here to the machine, or to the server it is on, for 17 seconds, and the mover gives up after 15. While the program
+    # stands still it does so earlier: in the pause, and also in a round before it, when CRIU has just stopped the program.
+    for at, copy in {"memory:stopped": False, "copy:before": False, "commit:after": True}.items():
         world = World()
         guard = subprocess.Popen([a.transplant, "move", "ledger"], env=os.environ | {"TRANSPLANT_HALT": at}, stderr=subprocess.PIPE, text=True)
         pid = halted(guard)
@@ -87,7 +88,7 @@ def cut_network():
         time.sleep(3)
         run("recover")
         last = world.end()
-        good = not last["wrong"] and (last["last"] != host) == copy and took < 90
+        good = not last["wrong"] and (last["last"] != host) == copy and took < 90 and (copy or last["longest_ms"] < 7000)
         left = "" if copy else leftovers()
         waited = f"which waited {during['waiting_ms'] / 1000:.1f} s at that moment" if copy else f"longest wait {last['longest_ms'] / 1000:.1f} s"
         check(good and not left, f"the network is cut for 17 s at {at}: the {'copy' if copy else 'original'} goes on, {last['answered']} requests, none lost, {waited}; ended after {took:.0f} s {'' if good else (guard.returncode, said[-6:], last['wrong'])} {left}")

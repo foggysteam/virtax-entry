@@ -283,7 +283,8 @@ func (x machine) whileUp(ctx context.Context) (context.Context, func()) {
 			case <-time.After(300 * time.Millisecond):
 			}
 			if x.down(ctx) {
-				cancel(errors.New("it has stopped"))
+				cancel(errors.New("the machine has stopped"))
+				return
 			}
 		}
 	}()

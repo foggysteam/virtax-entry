@@ -28,6 +28,8 @@ func (c *container) images(round int) string { return filepath.Join(c.scratch(),
 // running and note which pages it writes from then on.
 func (m *move) dump(ctx context.Context, round int, last bool) (ckpt.Dumped, error) {
 	c, dir := m.c, m.c.images(round)
+	ctx, cut := context.WithCancelCause(ctx)
+	defer cut(nil)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return ckpt.Dumped{}, err
 	}
@@ -107,6 +109,13 @@ func (m *move) dump(ctx context.Context, round int, last bool) (ckpt.Dumped, err
 				_, err = ours.Write(word)
 			}
 			stopped <- err
+			// Before CRIU lets them go on, it asks the machine what it has of the round before, and waits for the answer.
+			most := min(m.HeldAtMost, 4*time.Second+time.Duration(float64(m.needs())/gib*float64(time.Second)))
+			for end := time.Now().Add(most); err == nil && ctx.Err() == nil && traced(c.PID); time.Sleep(20 * time.Millisecond) {
+				if time.Now().After(end) {
+					cut(fmt.Errorf("a copy of its memory while it runs held it still for more than %s", most.Round(100*time.Millisecond)))
+				}
+			}
 		}()
 	}
 	// CRIU has helpers, and one that lost its CRIU can stay for ever. So nothing here waits for a pipe that such a helper
@@ -231,3 +240,10 @@ func (c *container) mend() (int, error) {
 var errUnaccepted = errors.New("clients have connected that the container does not accept, and such a connection cannot be carried over")
 
 var errStrangers = errors.New("processes that did not come from the container's first one, such as a docker exec or a health check, keep running in it")
+
+// traced says whether somebody holds a process as a debugger does, and so CRIU too.
+func traced(pid int) bool {
+	raw, _ := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+	_, by, found := strings.Cut(string(raw), "\nTracerPid:\t")
+	return found && !strings.HasPrefix(by, "0\n")
+}

@@ -375,6 +375,8 @@ func (m *move) run(ctx context.Context) error {
 	}
 	limited, cancel := context.WithTimeoutCause(ctx, m.HeldAtMost, fmt.Errorf("it stood still for %s, the most that was allowed", m.HeldAtMost))
 	defer cancel()
+	limited, over := m.j.Machine.whileUp(limited)
+	defer over()
 	m.agent.Reach = 0
 	if err = m.step("hold", func() error { return c.holdNew(limited) }); err != nil {
 		return err
@@ -641,6 +643,8 @@ const (
 // sendMemory copies the memory while the container runs, then again what it wrote meanwhile, until a round is small or does
 // not get smaller. It returns the number of the round that is left for the pause.
 func (m *move) sendMemory(ctx context.Context) (int, error) {
+	ctx, over := m.j.Machine.whileUp(ctx) // each round holds the program for a moment, and that should not get long because nobody answers
+	defer over()
 	before, topped := ckpt.Dumped{}, false
 	for round := 0; ; round++ {
 		d, err := m.dump(ctx, round, false)

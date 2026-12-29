@@ -106,7 +106,7 @@ def leftovers():
     return found
 
 
-def gone(world, s):
+def gone(world, s, move=None):
     """The machine ended after the container had moved into it, so its memory is lost, as with any computer. What still has to
     hold: the original keeps silent, and the machine, started again, brings the container back from its files."""
     trial.held = trial.new = 0
@@ -117,6 +117,11 @@ def gone(world, s):
     if after["answered"] != before["answered"]:
         return [f"somebody answers although the machine is gone: {after}"]
     sh(f"vx machine start {s['MachineID']} --wait")
+    if move:
+        try:
+            move.wait(90)
+        except subprocess.TimeoutExpired:
+            return ["the machine is up again, and the move does not end"]
     recovered = subprocess.run([a.transplant, "recover"], capture_output=True, text=True)
     answer = patient(os.uname().release)
     if recovered.returncode or answer.startswith("nobody"):
@@ -175,6 +180,11 @@ def trial(world, how, when, guard=True, late=False):
                 pass
         trial.count += 1
     elif how != "step":
+        trial.there = None
+        if how in ("the machine in a round", "the machine in the last copy"):
+            while not trial.there and move.poll() is None:
+                trial.there = machine()
+            dump(move, "pre-dump" if how == "the machine in a round" else "dump")
         time.sleep(when)
         # Before the machine is there, or after the move has ended, there is nothing to hit. That must not count as a kill.
         if how in ("worker", "mover and guard"):
@@ -189,8 +199,8 @@ def trial(world, how, when, guard=True, late=False):
             trial.hit = kill("criu (pre-)?dump") > 0
         elif how == "all of it":
             trial.hit = kill("transplant move|criu (pre-)?dump|nft -f|ip -batch") > 0
-        elif how == "the machine":
-            there, asked = machine(), time.monotonic()
+        elif how.startswith("the machine"):
+            there, asked = trial.there or machine(), time.monotonic()
             trial.hit = bool(there) and subprocess.run(["vx", "machine", "stop", "--force", there], capture_output=True).returncode == 0
             log.write(f"        (the test had asked virtax to stop the machine {asked - began:.2f} s after the start of the move, and that took {time.monotonic() - asked:.2f} s)\n")
             log.flush()
@@ -200,7 +210,13 @@ def trial(world, how, when, guard=True, late=False):
     try:
         move.wait(60)
     except subprocess.TimeoutExpired:
-        return None, ["the move does not end"]
+        # The copy may have been heard, and then its machine ended before it could say that it was released. Nobody may go on for it, and
+        # the mover's guard says so, and waits for somebody to start the machine.
+        s = status()
+        if not (how.startswith("the machine") and s and s["Owner"] == "moved" and "the copy was heard, or may have been" in open("/tmp/chaos.log").read()):
+            return None, ["the move does not end"]
+        trial.gone = True
+        return "moved", gone(world, s, move)
     recovered = subprocess.run([a.transplant, "recover"], capture_output=True, text=True)
     log.write(recovered.stderr)
     log.close()
@@ -208,7 +224,7 @@ def trial(world, how, when, guard=True, late=False):
     wrong = [f"recover: {recovered.stderr}"] if recovered.returncode else []
     s = status()
     owner = s["Owner"] if s else "original"
-    trial.gone = how == "the machine" and trial.hit and owner == "moved"
+    trial.gone = how.startswith("the machine") and trial.hit and owner == "moved"
     if trial.gone:
         return owner, gone(world, s)
     trial.lost = owner == "original" and how in ("criu", "mid-dump", "mid-round", "all of it") and not os.path.exists(f"/proc/{program}")
@@ -257,6 +273,8 @@ def trial(world, how, when, guard=True, late=False):
         wrong.append("more than one program answered")
     wrong += after["wrong"]
     trial.held, trial.new = after["longest_ms"], after["longest_new_ms"]
+    if max(trial.held, trial.new) > 3000:
+        wrong.append("somebody waited for longer than a kill explains")
     return owner, wrong
 
 
@@ -266,7 +284,7 @@ if a.steps:
     # When CRIU has stopped the container, and asks whether the disk is done. And when all is over, but for the end of the process.
     # And when the restore has failed, and all is cleaned up but for the journal, which had said already that a commit may have been.
     plan += [("step", s, g) for s in ("memory:stopped", "done:after", "undo:after") for g in (True, False)]
-hows = ["worker", "mover and guard", "criu", "mid-dump", "mid-round", "all of it", "stop", "stop in a round", "stop in the last copy", "stop all of it", "the machine", "the agent"]
+hows = ["worker", "mover and guard", "criu", "mid-dump", "mid-round", "all of it", "stop", "stop in a round", "stop in the last copy", "stop all of it", "the machine", "the machine in a round", "the machine in the last copy", "the agent"]
 hows = [h for h in hows if h.startswith(a.only)]
 world = World(workers=a.workers)
 # The first move on a server makes the disk that all machines start from. That downloads a system, which no try below has the time for.
@@ -297,7 +315,7 @@ if a.random:
     first = max(span - sum(took[s] for s in ("hold", "pause", "close", "copy", "restore")) - 1.5, 0) if a.near else 0
     for i in range(a.random):
         how = hows[i % len(hows)]
-        inside = took["copy"] * 0.8 if how in ("mid-dump", "stop in the last copy") else 0.03 if how in ("mid-round", "stop in a round") else 0
+        inside = took["copy"] * 0.8 if how == "mid-dump" or how.endswith("in the last copy") else 0.03 if how == "mid-round" or how.endswith("in a round") else 0
         plan.append((how, rng.uniform(0, inside) if inside else rng.uniform(first, span * 1.02), True))
 rng.shuffle(plan)
 tally, hits, late_hits, failed, lost_machines, died, waits, requests = collections.Counter(), collections.Counter(), collections.Counter(), 0, 0, 0, [], 0
@@ -315,8 +333,6 @@ for i, (how, when, guard, *late) in enumerate(plan):
     if wrong:
         failed += 1
         print("        " + open("/tmp/chaos.log").read().replace("\n", "\n        "))
-    if waits[-1] > 3000 and not wrong:
-        print("         that was long:\n        " + open("/tmp/chaos.log").read().replace("\n", "\n        "))
     if trial.lost:
         died += 1
         print("         kill -9 hit CRIU in the moment when it enters the program, which ended the program. Docker has started it again")

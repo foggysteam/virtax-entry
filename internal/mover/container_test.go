@@ -4,8 +4,11 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"unsafe"
 
@@ -57,6 +60,32 @@ func TestTied(t *testing.T) {
 	defer unix.Close(int(fd))
 	if err := tied(os.Getpid()); err == nil || !strings.Contains(err.Error(), "io_uring") {
 		t.Errorf("a program with io_uring: %v", err)
+	}
+}
+
+// A round of the memory's copy may not hold the program for long, and it is over when nobody traces the program any more.
+func TestTraced(t *testing.T) {
+	runtime.LockOSThread() // only the thread that traces it can let it go
+	defer runtime.UnlockOSThread()
+	cmd := exec.Command("sleep", "60")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Ptrace: true}
+	if err := cmd.Start(); err != nil {
+		t.Skip("nobody may trace here: ", err)
+	}
+	defer cmd.Wait()
+	defer cmd.Process.Kill()
+	var how unix.WaitStatus
+	if _, err := unix.Wait4(cmd.Process.Pid, &how, 0, nil); err != nil || !how.Stopped() {
+		t.Fatal("it did not stop at its start:", err)
+	}
+	if !traced(cmd.Process.Pid) {
+		t.Error("it is held, and nobody sees it")
+	}
+	if err := unix.PtraceDetach(cmd.Process.Pid); err != nil {
+		t.Fatal(err)
+	}
+	if traced(cmd.Process.Pid) || traced(1<<30) {
+		t.Error("nobody holds it any more")
 	}
 }
 
