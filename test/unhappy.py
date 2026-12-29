@@ -434,6 +434,44 @@ for line in s.makefile():
     sh("docker rm -f alarms")
 
 
+def swapped():
+    # It holds more than it may have in memory, and the rest is on this host's disk. A machine has no place there, so it gets room for all of it.
+    if not open("/proc/swaps").read().count("\n") > 1:
+        sh("fallocate -l 1G /swap-for-this && chmod 600 /swap-for-this && mkswap /swap-for-this && swapon /swap-for-this")
+    program = """
+import hashlib, os, socket
+mib, all = 1 << 20, bytearray(90 << 20)
+for i in range(90): all[i * mib:(i + 1) * mib] = os.urandom(mib)
+c = socket.create_server(('', 7000)).accept()[0]
+for line in c.makefile():
+    c.sendall(f"{os.uname().release} {hashlib.sha1(all).hexdigest()} {open('/sys/fs/cgroup/memory.max').read()}".encode())
+"""
+    sh("docker rm -f swapped", check=False)
+    subprocess.run(["docker", "run", "-d", "--name", "swapped", "--memory", "64m", "python:3.13-alpine", "python", "-uc", program], check=True, stdout=subprocess.DEVNULL)
+    c = None
+    for _ in range(60):
+        time.sleep(0.5)
+        try:
+            c = socket.create_connection((inspect("swapped", ".NetworkSettings.Networks.bridge.IPAddress"), 7000), 2)
+            break
+        except OSError:
+            pass
+    c.settimeout(60)
+
+    def ask():
+        c.sendall(b"look\n")
+        return c.recv(200).decode().split()
+
+    before = ask()
+    out = int(sh(f"cat /sys/fs/cgroup/system.slice/docker-{inspect('swapped', '.Id')}.scope/memory.swap.current")) >> 20
+    r = run("move", "swapped")
+    after = ask() if r.returncode == 0 else [host, "", ""]
+    check(out > 20 and before[2] == str(64 << 20) and after[0] != host and after[1] == before[1] and after[2] == str(128 << 20),
+          f"a container with {out} MiB in swap moves, and all of it is right: it may have {int(after[2] or 0) >> 20} MiB of memory there, and had 64 and as much swap {r.said[-3:] if r.returncode else ''}")
+    gone()
+    sh("docker rm -f swapped")
+
+
 def way_back():
     # Somebody writes all the time while it goes back. Whatever was confirmed until then has to be in the point before.
     world = World(workers=1)
@@ -521,7 +559,7 @@ def old_copy():
 
 sh("docker network create shop; docker rm -f ledger slow squatter", check=False)
 outside()
-for part in failing_steps, cut_network, machine_gone, lost_machine, silent_virtax, slow_answer, mptcp, kernel_files, sleepers, alarms, way_back, forget_asks, old_copy:
+for part in failing_steps, cut_network, machine_gone, lost_machine, silent_virtax, slow_answer, mptcp, kernel_files, sleepers, alarms, swapped, way_back, forget_asks, old_copy:
     if a.only in part.__name__:
         part()
 sh("docker rm -f ledger; docker network rm shop; docker volume rm ledger-files", check=False)
