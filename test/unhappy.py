@@ -281,6 +281,66 @@ for line in c.makefile():
     sh("docker rm -f files")
 
 
+def sleepers():
+    # A move stops the program some times for a moment. Who sleeps then, or waits with a time limit, must not notice, in the original and in the
+    # copy. The sleep of busybox ends at once if something wakes it, and with it a container that has nothing else.
+    sh("docker rm -f only naps", check=False)
+    sh("docker run -d --name only python:3.13-alpine sleep 9999")
+    time.sleep(1)
+    begun = inspect("only", ".State.StartedAt")
+    r = run("move", "only", "--rehearse")
+    runs = inspect("only", ".State.Running") == "true" and inspect("only", ".State.StartedAt") == begun
+    check(r.returncode == 0 and runs, f"a container that only sleeps goes on after a rehearsal {r.said[-3:] if r.returncode or not runs else ''}")
+    r = run("move", "only", "--json")
+    check(r.returncode == 0 and json.loads(r.stdout)["processes"] == 1, f"and it moves {r.said[-3:] if r.returncode else ''}")
+    gone()
+
+    program = """
+import ctypes, glob, os, socket, threading, time
+c, ended, long = ctypes.CDLL(None, use_errno=True), {}, 150
+class T(ctypes.Structure): _fields_ = [('s', ctypes.c_long), ('ns', ctypes.c_long)]
+class P(ctypes.Structure): _fields_ = [('fd', ctypes.c_int), ('events', ctypes.c_short), ('revents', ctypes.c_short)]
+nothing = os.pipe()[0]
+def nanosleep(): t = T(long, 0); return c.nanosleep(ctypes.byref(t), None)
+def clock(): t = T(long, 0); return c.clock_nanosleep(1, 0, ctypes.byref(t), ctypes.byref(t))
+def poll(ms): return c.poll(ctypes.byref(P(nothing, 1, 0)), 1, ms)
+def do(name, what):
+    began = time.monotonic(); r = what(); ended[name] = f'{r}/{ctypes.get_errno()}/{time.monotonic() - began:.1f}'
+for name, what in {'sleep': lambda: c.sleep(long), 'clock': clock, 'nanosleep': nanosleep, 'poll': lambda: poll(long * 1000), 'for-ever': lambda: poll(-1)}.items():
+    threading.Thread(target=do, args=(name, what), daemon=True).start()
+s = socket.create_server(('', 7000)).accept()[0]
+for line in s.makefile():
+    sleeps = sum(open(p).read().startswith('sleep') for p in glob.glob('/proc/[0-9]*/cmdline'))
+    s.sendall(f"{os.uname().release} {sleeps} {' '.join(f'{k}={v}' for k, v in ended.items())}\\n".encode())
+"""
+    subprocess.run(["docker", "run", "-d", "--name", "naps", "python:3.13-alpine", "sh", "-c", 'sleep 9998 & sleep 9999 & exec python -uc "$0"', program], check=True, stdout=subprocess.DEVNULL)
+    time.sleep(2)
+    began = time.monotonic()
+    c = socket.create_connection((inspect("naps", ".NetworkSettings.Networks.bridge.IPAddress"), 7000), 20)
+
+    def ask():
+        c.sendall(b"look\n")
+        kernel, sleeps, *ended = c.recv(500).decode().split()
+        return kernel == host, sleeps, dict(x.split("=") for x in ended)
+
+    r = run("move", "naps", "--rehearse")
+    said = ask()
+    check(r.returncode == 0 and said == (True, "2", {}), f"after a rehearsal all that slept or waited in the original still does, {time.monotonic() - began:.0f} s after it began: {said} {r.said[-3:] if r.returncode else ''}")
+    r = run("move", "naps")
+    said, at = ask(), time.monotonic() - began
+    check(r.returncode == 0 and said == (False, "2", {}) and at < 145, f"after the move it still does in the copy, {at:.0f} s after it began: {said} {r.said[-3:] if r.returncode else ''}")
+    time.sleep(max(0, 162 - (time.monotonic() - began)))
+    _, sleeps, ended = ask()
+    exact = [ended.get(x, "").split("/") for x in ("sleep", "clock")]
+    check(sleeps == "2" and all(x[0] == "0" and 149.9 < float(x[2]) < 158 for x in exact), f"those that say where the time that is left belongs wake when they wanted to, after 150 s: {ended}")
+    time.sleep(max(0, 150 + at + 10 - (time.monotonic() - began)))
+    _, _, ended = ask()
+    late = [ended.get(x, "").split("/") for x in ("nanosleep", "poll")]
+    check(all(x[0] == "0" and 149.9 < float(x[2]) < 150 + at + 8 for x in late) and "for-ever" not in ended, f"the others wake later, but not too early, and one without a limit still waits: {ended}")
+    gone()
+    sh("docker rm -f only naps")
+
+
 def way_back():
     # Somebody writes all the time while it goes back. Whatever was confirmed until then has to be in the point before.
     world = World(workers=1)
@@ -368,7 +428,7 @@ def old_copy():
 
 sh("docker network create shop; docker rm -f ledger slow squatter", check=False)
 outside()
-for part in failing_steps, cut_network, machine_gone, lost_machine, silent_virtax, slow_answer, mptcp, kernel_files, way_back, forget_asks, old_copy:
+for part in failing_steps, cut_network, machine_gone, lost_machine, silent_virtax, slow_answer, mptcp, kernel_files, sleepers, way_back, forget_asks, old_copy:
     if a.only in part.__name__:
         part()
 sh("docker rm -f ledger; docker network rm shop; docker volume rm ledger-files", check=False)

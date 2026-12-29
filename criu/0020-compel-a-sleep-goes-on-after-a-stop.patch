@@ -1,0 +1,89 @@
+compel: a sleep and a poll go on after a stop
+
+A task that slept or polled when it was stopped got an EINTR afterwards, without any
+signal of its own, in the original after each round and in the restored copy. The kernel
+would have gone on by restart_syscall, but forgets the call when we leave the task by a
+sigreturn. The sleep of busybox ends then, so a container in which it is the first
+process ended. Now the call is made once more, a sleep with the time that is left.
+
+diff --git a/compel/arch/x86/src/lib/infect.c b/compel/arch/x86/src/lib/infect.c
+index dca24cc..b575ab2 100644
+--- a/compel/arch/x86/src/lib/infect.c
++++ b/compel/arch/x86/src/lib/infect.c
+@@ -37,6 +37,14 @@
+ #define ARCH_SHSTK_SHSTK	(1ULL << 0)
+ #endif
+ 
++/* compel has numbers only for what it calls itself */
++#ifndef __NR_poll
++#define __NR_poll 7
++#endif
++#ifndef __NR_clock_nanosleep
++#define __NR_clock_nanosleep 230
++#endif
++
+ #ifndef NT_PRSTATUS
+ #define NT_PRSTATUS 1 /* Contains copy of prstatus struct */
+ #endif
+@@ -398,6 +406,49 @@ static int corrupt_extregs(pid_t pid)
+ 	return 0;
+ }
+ 
++/*
++ * After a stop the kernel goes on with a sleep or a poll by restart_syscall, and the task does not notice. But it forgets what that was
++ * when the task returns from a signal, which is how it leaves us, and the kernel of a restored task never knew. The task would get an
++ * EINTR without any signal of its own. Some do not expect that: the sleep of busybox ends, for one.
++ *
++ * So the call is made again. sleep() lets the kernel write the time that is left to where it reads the time from, so that is exact.
++ * Where nothing was written, and in a poll, all of the time begins anew, which is later than asked for, but not too early.
++ *
++ * If the task was stopped before, the number of the call is gone, and only its arguments are left. They are taken for a call only if no
++ * other one that is restarted like this could have been waiting with them. A pointer to a stack is above 4 GiB.
++ *
++ * Returns the number of the call, or -1 if it is not known, or if the task has another place for the time that is left: then it looks there.
++ */
++static long call_to_repeat(user_regs_struct_t *regs)
++{
++	unsigned long nr, di, si, dx, r10;
++	bool lost;
++
++	if (!user_regs_native(regs))
++		return -1;
++
++	nr = regs->native.orig_ax;
++	di = regs->native.di;
++	si = regs->native.si;
++	dx = regs->native.dx;
++	r10 = regs->native.r10;
++	lost = nr == __NR_restart_syscall;
++
++	/* nanosleep(time, left) */
++	if ((lost && di == si && di >> 32) || (nr == __NR_nanosleep && (di == si || !si)))
++		return __NR_nanosleep;
++
++	/* clock_nanosleep(clock, flags, time, left) */
++	if ((lost && di < 16 && !si && dx == r10 && dx >> 32) || (nr == __NR_clock_nanosleep && (dx == r10 || !r10)))
++		return __NR_clock_nanosleep;
++
++	/* poll(fds, how many, timeout). A futex(address, op, value, timeout) looks alike if op is FUTEX_WAIT or FUTEX_WAIT_BITSET */
++	if ((lost && di >> 32 && si && si < 4096 && (si & 127) != 0 && (si & 127) != 9) || nr == __NR_poll)
++		return __NR_poll;
++
++	return -1;
++}
++
+ int compel_get_task_regs(pid_t pid, user_regs_struct_t *regs, user_fpregs_struct_t *xs, save_regs_t save,
+ 			 void *arg, unsigned long flags)
+ {
+@@ -416,6 +467,11 @@ int compel_get_task_regs(pid_t pid, user_regs_struct_t *regs, user_fpregs_struct
+ 			set_user_reg(regs, ip, get_user_reg(regs, ip) - 2);
+ 			break;
+ 		case -ERESTART_RESTARTBLOCK:
++			if (call_to_repeat(regs) >= 0) {
++				set_user_reg(regs, ax, call_to_repeat(regs));
++				set_user_reg(regs, ip, get_user_reg(regs, ip) - 2);
++				break;
++			}
+ 			pr_warn("Will restore %d with interrupted system call\n", pid);
+ 			set_user_reg(regs, ax, -EINTR);
+ 			break;

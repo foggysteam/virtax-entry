@@ -1,5 +1,5 @@
-# A program of many processes moves, and one client asks it all the time. How long it waits depends on how far away the machine is, because
-# CRIU asks the machine something for each process. Runs as root on the old host. test/outage.py away makes the way longer.
+# A program of many processes moves, and one client asks it all the time. How long it waits must not depend much on how far away the machine is.
+# Runs as root on the old host. test/outage.py away makes the way longer.
 #   away.py [--processes 300] [--transplant PATH] -- FLAGS FOR transplant move
 import argparse, json, os, subprocess, sys, threading, time
 
@@ -36,8 +36,9 @@ asking.join()
 good = r.returncode == 0 and all(right)
 if r.returncode == 0:
     m = json.loads(r.stdout)
+    good = good and m["processes"] == a.processes + 1
     print(f"{'ok   ' if good else 'FAIL '} {m['processes']} processes moved, and stood still for {m['held_ms'] / 1000:.2f} s, after stops of {[round(x['frozen_ms']) for x in m['rounds']]} ms while the memory was copied. "
-          f"The client had {len(right)} answers on one connection, {'none lost' if all(right) else 'and some are wrong'}, and waited {max(waits):.2f} s at most", flush=True)
+          f"The client had {len(right)} answers on one connection, {'none lost' if all(right) else 'and some are wrong'}, and waited {max(waits):.2f} s at most\n{m['copy']} {m['restore']} {m['steps']}", flush=True)
     sh(f"{a.transplant} forget many --yes")
     drop(m["machine"])
 else:
