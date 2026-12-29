@@ -23,6 +23,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"transplant/internal/mirror"
 	"transplant/internal/run"
 	"transplant/internal/wire"
 )
@@ -405,11 +406,20 @@ func addressIn(raw json.RawMessage) string {
 }
 
 func diskUsed(path string) (total int64) {
-	filepath.WalkDir(path, func(path string, _ os.DirEntry, err error) error {
+	seen := map[mirror.Inode]bool{}
+	filepath.WalkDir(path, func(path string, d os.DirEntry, err error) error {
 		var st unix.Stat_t
-		if err == nil && unix.Lstat(path, &st) == nil {
-			total += st.Blocks * 512
+		if err != nil || unix.Lstat(path, &st) != nil {
+			return nil
 		}
+		if st.Nlink > 1 && !d.IsDir() { // one file with many names, such as all the commands of busybox
+			i := mirror.Inode{Dev: st.Dev, Ino: st.Ino}
+			if seen[i] {
+				return nil
+			}
+			seen[i] = true
+		}
+		total += st.Blocks * 512
 		return nil
 	})
 	return total

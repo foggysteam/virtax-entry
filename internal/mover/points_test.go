@@ -1,6 +1,7 @@
 package mover
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"os"
@@ -32,6 +33,25 @@ func TestPool(t *testing.T) {
 	}
 	if err := errors.Join((pool{}).takes(gib, "this"), (pool{}).lasts(gib)); err != nil {
 		t.Error("a virtax that says nothing stops somebody:", err)
+	}
+}
+
+func TestDiskUsed(t *testing.T) {
+	dir := t.TempDir()
+	empty := diskUsed(dir)
+	if err := os.WriteFile(filepath.Join(dir, "a"), bytes.Repeat([]byte("x"), 1<<20), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"b", "c"} {
+		if err := os.Link(filepath.Join(dir, "a"), filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "d"), bytes.Repeat([]byte("x"), 1<<20), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if used := diskUsed(dir) - empty; used < 2<<20 || used > 2<<20+64<<10 {
+		t.Errorf("two files of 1 MiB, one of them with three names, take %d bytes", used)
 	}
 }
 
