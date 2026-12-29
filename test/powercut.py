@@ -69,6 +69,17 @@ was = json.load(open(KEPT))
 answered = int((open("/var/tmp/powercut.answers").read().split() or ["0"])[0])
 state = lambda: sh("docker inspect -f '{{.State.Running}} {{.HostConfig.RestartPolicy.Name}}' paper")
 
+
+def lines(log):
+    """The numbers in the file. The program may have been stopped after it wrote a line and before it made sure that it is on the disk. Nobody was
+    told about that one, and after a power cut the file system may have its length and not its text. No more than this one line may be like that."""
+    all = log.split()
+    if all and "\0" in all[-1] and len(all[-1]) <= len(f"{len(all)}\n"):
+        print(f"line {len(all)}, which nobody was told about, was not on the disk yet", flush=True)
+        all.pop()
+    return [int(x) if x.isdigit() else x for x in all]
+
+
 if a.lost:
     wrong = []
     agent, port = json.loads(sh("cat /var/lib/transplant/*/journal.json"))["Machine"]["Agent"].rsplit(":", 1)
@@ -86,9 +97,11 @@ if a.lost:
     sh(f"vx machine stop {was['machine']} --force --wait")
     ends(["paper", "--original"], True, "is started", "the machine is stopped for good, and somebody says so")
     sh("nft delete table inet cut")
-    lines = [int(x) for x in sh("docker run --rm -v paper:/data python:3.13-alpine cat /data/log").split()]
-    if len(lines) < 20 or lines != list(range(1, len(lines) + 1)):
-        wrong.append(f"the file of the original has {len(lines)} lines, the last ones are {lines[-3:]}")
+    there = lines(sh("docker run --rm -v paper:/data python:3.13-alpine cat /data/log"))
+    if len(there) < 20 or there != list(range(1, len(there) + 1)):
+        wrong.append(f"the file of the original has {len(there)} lines, the last ones are {there[-3:]}")
+    if not was["released"] and len(there) < answered:  # or the copy has given some of the answers
+        wrong.append(f"{answered} answers were given, and the file has {len(there)} lines")
     if state().split()[1:] != [was["policy"]] or was["machine"] in sh("vx machine list --json"):
         wrong.append(f"not all is as it was: {state()}")
     print(f"{'FAIL' if wrong else 'PASS'}  the power went at {was['at']}, and then the machine was lost: the original goes on only when somebody says so and virtax does not know better {wrong or ''}")
@@ -111,10 +124,10 @@ else:
         wrong.append(f"the original does not run: {state}")
     if was["machine"] in machines:
         wrong.append("the machine is left over")
-lines = [int(x) for x in log.split()]
+there = lines(log)
 if answered < 20:
     wrong.append(f"only {answered} answers were written down, which proves nothing")
-if lines[:answered] != list(range(1, answered + 1)):
-    wrong.append(f"{answered} answers were given, and the file has {len(lines)} lines")
+if there != list(range(1, len(there) + 1)) or len(there) < answered:
+    wrong.append(f"{answered} answers were given, and the file has {len(there)} lines, the last ones are {there[-3:]}")
 print(f"{'FAIL' if wrong else 'PASS'}  the power went at {was['at']}: {'the copy' if was['released'] else 'the original'} goes on, with all {answered} answers in its file {wrong or ''}")
 sys.exit(1 if wrong else 0)

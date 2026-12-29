@@ -74,7 +74,10 @@ func (a aio) ended(t *testing.T) int {
 	t.Helper()
 	events := make([]done, 1024)
 	var now unix.Timespec
-	n, _, e := unix.Syscall6(unix.SYS_IO_GETEVENTS, a.ring, 0, uintptr(len(events)), uintptr(unsafe.Pointer(&events[0])), uintptr(unsafe.Pointer(&now)), 0)
+	n, e := uintptr(0), unix.EINTR
+	for e == unix.EINTR { // Go interrupts its own threads
+		n, _, e = unix.Syscall6(unix.SYS_IO_GETEVENTS, a.ring, 0, uintptr(len(events)), uintptr(unsafe.Pointer(&events[0])), uintptr(unsafe.Pointer(&now)), 0)
+	}
 	if e != 0 {
 		t.Fatal(e)
 	}
