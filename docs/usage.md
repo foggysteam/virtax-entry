@@ -31,7 +31,7 @@ Build it first: `docker build -o out .` makes `out/transplant` and `out/criu`, t
 | `leave NAME` | Once its clients use that address: it needs this host for nothing any more |
 | `status` | Shows who has each container's connection, by which way clients come, its points and its forks |
 | `watch --install` | A service that keeps all this in order, also after this host or its Docker has started again |
-| `recover` | The same, once |
+| `recover` | The same, once. `recover NAME --original`: the original goes on, if nobody can say any more whether a move was complete, because its machine will never run again |
 | `drop NAME FORK\|POINT` | Removes a fork or a point |
 | `free NAME` | Ends the old copy in Docker, which still holds its memory |
 | `forget NAME --yes` | This host keeps nothing for it any more, and its clients lose it |

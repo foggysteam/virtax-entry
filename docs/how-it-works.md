@@ -32,7 +32,7 @@ CRIU can write down a process and make it again elsewhere. What is hard is to do
 
 ## What is hard about it
 
-- **Exactly one copy may answer, whatever fails.** One transaction in the old host's kernel is the commit, and a note on the machine's disk decides when a power cut takes that kernel away. In the [tests](measurements.md#killed-at-every-moment) it was killed or stopped 336 times, at each of its 12 steps, at random moments, and by cutting the power. Each time exactly one copy went on, the right one, and nothing was lost or done twice.
+- **Exactly one copy may answer, whatever fails.** One transaction in the old host's kernel is the commit, and a note on the machine's disk decides when a power cut takes that kernel away. In the [tests](measurements.md#killed-at-every-moment) it was killed or stopped 347 times, at each of its 12 steps, at random moments, and by cutting the power. Each time exactly one copy went on, the right one, and nothing was lost or done twice.
 - **No client may notice.** While nobody can answer, packets wait in the kernel instead of being lost, and new connections wait outside.
 - **The other side has another kernel**, and CRIU, which writes down processes and makes them again, was not made for that, nor for a database with 25 processes that share a gigabyte. It took [eighteen patches](../criu/). Now 40 images from Docker Hub move as they are.
 - **A fork wakes up in the middle of the original's life**, with its connections and its secrets, and must never answer its clients. Two walls see to that before the fork itself knows that it is one, and one of them is virtax's own.
@@ -75,7 +75,7 @@ Moving a process with [CRIU](https://criu.org/Main_Page) is not new. Containers 
 
 Used, and not mine:
 
-- [CRIU](https://github.com/checkpoint-restore/criu) 4.3.1, GPL-2.0-only. It is not in this repository: the [Dockerfile](../Dockerfile) builds it from its own source at a fixed commit. My patches to it are in [`criu/`](../criu/) under the same licence, whose text is [there](../criu/COPYING). transplant only runs it as a separate program.
+- [CRIU](https://github.com/checkpoint-restore/criu) 4.3.1, GPL-2.0-only. It is not in this repository: the [Dockerfile](../Dockerfile) builds it from its own source at a fixed commit. My patches to it are in [`criu/`](../criu/) under the same licence, whose text is [there](../criu/COPYING). transplant only runs it as a separate program. They are made for 4.3.1, the newest release. On CRIU's code in development (28 December 2026) twelve of the eighteen apply as they are, and six would have to be adapted.
 - [runc](https://github.com/opencontainers/runc) (Apache-2.0), from Ubuntu's packages, inside the machine.
 - [golang.org/x/sys](https://pkg.go.dev/golang.org/x/sys) (BSD-3-Clause), the only library.
 - [virtax](https://github.com/boxd-sh/virtax), through its `vx` program.

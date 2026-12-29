@@ -15,7 +15,7 @@ All of this ran on GitHub's standard runner, with virtax 0.1.24: 4 processors, w
 | The demo's Postgres, with 300 payments a second | 0.51 s | 0.52 s |
 | Postgres with 1 GiB in its shared buffers, 20 clients | 0.96 s | 0.97 s |
 
-These are the slowest of three runs, each with a rehearsal and a move ([1](https://github.com/foggysteam/virtax-entry/actions/runs/52415783976), [2](https://github.com/foggysteam/virtax-entry/actions/runs/52389449660), [3](https://github.com/foggysteam/virtax-entry/actions/runs/52390473992), and the demo: [1](https://github.com/foggysteam/virtax-entry/actions/runs/52414711747), [2](https://github.com/foggysteam/virtax-entry/actions/runs/52390662250), [3](https://github.com/foggysteam/virtax-entry/actions/runs/52391194100)). The commands are `python3 -u test/real.py`, `test/crowd.py`, `test/large.py` and `demo/run.sh`. "Stood still" is the last pause, and its clock begins before Docker is even asked to pause, so a client can wait for less than that. The rounds before it stop the program as well, for a moment each, and clients are answered in between: four times for 0.06 to 0.07 seconds in the move [shown here](usage.md#the-demo). The pause grows with the memory, because in it every shared page is compared once more, and the marks of all others are read: from 0.35 seconds to 0.92 for 1 GiB in the table below. No request was lost in any of them, and no connection broke.
+These are the slowest of three runs, each with a rehearsal and a move ([1](https://github.com/foggysteam/virtax-entry/actions/runs/52505147201), [2](https://github.com/foggysteam/virtax-entry/actions/runs/52389449660), [3](https://github.com/foggysteam/virtax-entry/actions/runs/52390473992), and the demo: [1](https://github.com/foggysteam/virtax-entry/actions/runs/52505118819), [2](https://github.com/foggysteam/virtax-entry/actions/runs/52390662250), [3](https://github.com/foggysteam/virtax-entry/actions/runs/52391194100)). The commands are `python3 -u test/real.py`, `test/crowd.py`, `test/large.py` and `demo/run.sh`. "Stood still" is the last pause, and its clock begins before Docker is even asked to pause, so a client can wait for less than that. The rounds before it stop the program as well, for a moment each, and clients are answered in between: four times for 0.06 to 0.07 seconds in the move [shown here](usage.md#the-demo). The pause grows with the memory, because in it every shared page is compared once more, and the marks of all others are read: from 0.30 seconds to 1.08 for 1 GiB in the table below. No request was lost in any of them, and no connection broke.
 
 The whole move takes longer, while the program goes on: 25, 28 and 29 seconds for the Postgres with 1 GiB, nearly all of it for its files, because the copy gives way when the disk is busy. Its rounds stopped it five to six times before the pause, for 0.19 seconds at most and 0.87 together.
 
@@ -29,44 +29,47 @@ After every try exactly one copy went on, the right one, and nothing was lost or
 
 | Killed or stopped | Tries | Hits | Repeat it with |
 | - | - | - | - |
-| Mover killed before and after each of the 12 steps, while it waits for the disk, and when all is done, with and without its guard | [52](https://github.com/foggysteam/virtax-entry/actions/runs/52414945014) | 52 | `python3 -u test/chaos.py --steps` |
-| Mover, guard, CRIU, agent or machine killed at a random moment | [45](https://github.com/foggysteam/virtax-entry/actions/runs/52414945014) and [90](https://github.com/foggysteam/virtax-entry/actions/runs/52416764273) | 119 | `python3 -u test/chaos.py --random 90` |
-| The same, only in the moments between the commit and the end | [40](https://github.com/foggysteam/virtax-entry/actions/runs/52399773055) | 40 | `python3 -u test/chaos.py --late 40` |
-| Ctrl-C, a closed terminal, a service manager's stop | [60](https://github.com/foggysteam/virtax-entry/actions/runs/52379597767) | 59 | `python3 -u test/chaos.py --only stop --random 60` |
+| Mover killed before and after each of the 12 steps, while it waits for the disk, and when all is done, with and without its guard | [54](https://github.com/foggysteam/virtax-entry/actions/runs/52504265132) | 54 | `python3 -u test/chaos.py --steps` |
+| Mover, guard, CRIU, agent or machine killed at a random moment | [45](https://github.com/foggysteam/virtax-entry/actions/runs/52504265132) and [90](https://github.com/foggysteam/virtax-entry/actions/runs/52502143890) | 122 | `python3 -u test/chaos.py --random 90` |
+| The same, only in the moments between the commit and the end | [40](https://github.com/foggysteam/virtax-entry/actions/runs/52506341486) | 39 | `python3 -u test/chaos.py --late 40` |
+| Ctrl-C, a closed terminal, a service manager's stop | [60](https://github.com/foggysteam/virtax-entry/actions/runs/52506544725) | 60 | `python3 -u test/chaos.py --only stop --random 60` |
 | `sleep`, `wake` and `back` killed at each step, and at random | [32](https://github.com/foggysteam/virtax-entry/actions/runs/52404388949) | 32 | `python3 -u test/nights.py` |
 | `leave` killed at each step, and at random | [33](https://github.com/foggysteam/virtax-entry/actions/runs/52381807814) | 27 | `python3 -u test/leave.py --kills 22` |
-| Power cut on the old server, at seven moments of a move ([three](https://github.com/foggysteam/virtax-entry/actions/runs/52222454840), [four](https://github.com/foggysteam/virtax-entry/actions/runs/52222459545)) | 7 | 7 | `python3 -u test/outage.py power`, with *outage* |
+| Power cut on the old server, at seven moments of a move ([three](https://github.com/foggysteam/virtax-entry/actions/runs/52509197387), [four](https://github.com/foggysteam/virtax-entry/actions/runs/52495427594)) | 7 | 7 | `python3 -u test/outage.py power`, with *outage* |
+| The same on one server that has both Docker and all of virtax, at six moments ([three](https://github.com/foggysteam/virtax-entry/actions/runs/52485186820), [three](https://github.com/foggysteam/virtax-entry/actions/runs/52508825810)) | 6 | 6 | the same, with *alone* |
 
-In the first four rows a small counter moves that keeps everything in memory, because that shows best what was lost or done twice. It answered 2.5 million requests meanwhile, and the longest that a client waited was 1.48 seconds.
+In the first four rows a small counter moves that keeps everything in memory, because that shows best what was lost or done twice. It answered 2.4 million requests meanwhile, and the longest that a client waited was 1.89 seconds.
 
 ## The pause against the memory of a program
 
-The middle of three moves each ([run](https://github.com/foggysteam/virtax-entry/actions/runs/52382150282), `test/pause.py`):
+The middle of three moves each ([run](https://github.com/foggysteam/virtax-entry/actions/runs/52504736833), `test/pause.py`):
 
 | In memory | Stood still for | If all of it were copied in the pause |
 | - | - | - |
-| nothing | 0.35 s | 0.4 s |
-| 256 MiB | 0.40 s | 2.7 s |
-| 1 GiB | 0.92 s | 6.4 s |
-| 1 GiB, and it writes 40 MiB a second | 0.94 s | |
+| nothing | 0.30 s | 0.5 s |
+| 256 MiB | 0.45 s | 3.5 s |
+| 1 GiB | 1.08 s | 8.2 s |
+| 1 GiB, and it writes 40 MiB a second | 1.10 s | |
 
 ## Other things that go wrong
 
 Nothing that a client had been told was lost in any of them.
 
-- A step of the move fails, and in half of the tries so does cleaning up after it: in six tries the original went on four times and the copy twice, and a client waited 0.37 seconds at most ([run](https://github.com/foggysteam/virtax-entry/actions/runs/52242913028), `test/unhappy.py`, also for the next two).
-- The network to the machine is cut for 17 seconds. Just before the copy, the original goes on, and a client waits 4.1 seconds. Just after the commit, the copy goes on, after 17.2 seconds.
-- The machine is killed after the commit, before the copy was heard: the original goes on, after 0.9 seconds.
+- A step of the move fails, and in half of the tries so does cleaning up after it: in six tries the original went on four times and the copy twice, and a client waited 0.35 seconds at most ([run](https://github.com/foggysteam/virtax-entry/actions/runs/52506544725), `test/unhappy.py`, also for the next two).
+- The network to the machine is cut for 17 seconds. If the program stands still at that moment, in the pause or in a round before it, the original goes on, and a client waits 4.2 seconds. Just after the commit, the copy goes on, after 17.2 seconds.
+- The machine is killed right after the commit, before the copy was heard: the original goes on, after 1.1 seconds.
+- The machine is killed shortly before the pause or in it, 234 times ([1](https://github.com/foggysteam/virtax-entry/actions/runs/52502122390), [2](https://github.com/foggysteam/virtax-entry/actions/runs/52502100899), `python3 -u test/chaos.py --only "the machine" --near --random 130`): a client waited 0.68 seconds at most. The copy had already taken over in 14 of them. Then the memory is lost with the machine, and the container starts again from its files when the machine does. These are not among the 347 above.
 - The old server restarts, or only its Docker, or the watcher is killed ([run](https://github.com/foggysteam/virtax-entry/actions/runs/52381212826), `test/outage.py restart`): a client was answered again 1.2 seconds after Docker had restarted, and 10 seconds after the old server had started again, whether the container slept at that time or not. With the watcher killed while the container slept, the next request took 3.7 seconds.
-- One server that has both Docker and all of virtax starts again ([run](https://github.com/foggysteam/virtax-entry/actions/runs/52389367879), `test/outage.py alone`). A container that slept meanwhile answers 13 seconds after the start, with its memory. One that was awake answers after 21 seconds, as a new process with all its files: for its machine it was a power cut.
-- A compose stack with a web server and its database moves, sleeps, and goes through two restarts of the old server ([run](https://github.com/foggysteam/virtax-entry/actions/runs/52400040058), `test/outage.py shop`).
-- virtax's storage pool is short of room, or full ([run](https://github.com/foggysteam/virtax-entry/actions/runs/52415441846), `test/full.py`): transplant refuses a point, a fork, a sleep, a way back and a move within 0.8 seconds, and the program goes on. If somebody fills the pool during a move, that ends within a second, and the original goes on. Its clients waited 28 ms at most.
+- One server that has both Docker and all of virtax starts again ([run](https://github.com/foggysteam/virtax-entry/actions/runs/52491161572), `test/outage.py alone`). A container that slept meanwhile answers 13 seconds after the start, with its memory. One that was awake answers after 19 seconds, as a new process with all its files: for its machine it was a power cut.
+- A compose stack with a web server and its database moves, sleeps, and goes through two restarts of the old server ([run](https://github.com/foggysteam/virtax-entry/actions/runs/52491982677), `test/outage.py shop`).
+- virtax's storage pool is short of room, or full ([run](https://github.com/foggysteam/virtax-entry/actions/runs/52487257575), `test/full.py`): transplant refuses a point, a fork, a sleep, a way back and a move within 0.8 seconds, and the program goes on. If somebody fills the pool during a move, that ends within a second, and the original goes on. Its clients waited 28 ms at most.
+- In a cluster, the machine's worker has used up its share of the pool, and another has 47 GiB left ([run](https://github.com/foggysteam/virtax-entry/actions/runs/52486981227), `test/share.py`): a move onto the full one is refused before it copies anything, one that is under way ends by itself, and the same container then moves to the other worker.
 
 ## Databases that do not wait for their disk
 
 MySQL and MariaDB hand their reads and writes to the disk, past the page cache, and go on. When such a container is stopped, the disk is not: it still writes into its files and into its memory. So each stop waits until the disk is done.
 
-- [`test/mysql.py`](../test/mysql.py): both, with data four times as large as the memory that they have for it. Six clients pay into it and two read large parts of it. After 6 moves every payment that was confirmed was there, once, and every page of the tables was whole. On a disk that is held back to 3,000 reads and 3,000 writes a second they stood still for 0.5 to 0.9 seconds, and where they wrote as fast as the disk took it, for 1.5 to 2.3 ([run](https://github.com/foggysteam/virtax-entry/actions/runs/52398052385)). That depends on the server's disk: in another run, on the same kind of server, it was up to 3.4 ([run](https://github.com/foggysteam/virtax-entry/actions/runs/52355354325)).
+- [`test/mysql.py`](../test/mysql.py): both, with data four times as large as the memory that they have for it. Six clients pay into it and two read large parts of it. After 6 moves every payment that was confirmed was there, once, and every page of the tables was whole. On a disk that is held back to 3,000 reads and 3,000 writes a second they stood still for 0.8 to 3.0 seconds, and where they wrote as fast as the disk took it, for 3.1 to 3.8 ([run](https://github.com/foggysteam/virtax-entry/actions/runs/52510341582)). That depends on the server's disk: in another run, on the same kind of server, it was up to 5.6 ([run](https://github.com/foggysteam/virtax-entry/actions/runs/52495397641)).
 - [`test/direct.py`](../test/direct.py): a program that has up to 64 such requests under way at any moment, and knows what has to be in each block of its files and in each page of its memory. In 12 moves nothing was missing and nothing was wrong ([run](https://github.com/foggysteam/virtax-entry/actions/runs/52398890070)). With a version that does not wait, some of its requests never came to an end in 3 of 7 moves ([run](https://github.com/foggysteam/virtax-entry/actions/runs/52339307447)). MySQL and MariaDB showed no damage in six moves with that version ([run](https://github.com/foggysteam/virtax-entry/actions/runs/52342540422)), so for them the wait is a precaution.
 
 ## Files that need not be read again
@@ -75,7 +78,7 @@ While the program stands still, a move reads only the files, and in large ones o
 
 ## More tests
 
-Forks, points, sleep and rollback as such (`test/payoff.py`), and a stack whose machine is stopped, started and killed after the move (`test/stack.py`, both in [this run](https://github.com/foggysteam/virtax-entry/actions/runs/52398470222)). In that run also a stack of which two containers have moved, and which `docker compose` takes down and up three times: both were found again 1.2 seconds after `up` had ended, or sooner, by name and at their published ports. And a container that leaves, with Docker stopped behind it ([run](https://github.com/foggysteam/virtax-entry/actions/runs/52262040081), `test/leave.py`).
+Forks, points, sleep and rollback as such (`test/payoff.py`), and a stack whose machine is stopped, started and killed after the move (`test/stack.py`, both in [this run](https://github.com/foggysteam/virtax-entry/actions/runs/52507246966)). In that run also a stack of which two containers have moved, and which `docker compose` takes down and up three times: both were found again 1.2 seconds after `up` had ended, or sooner, by name and at their published ports. And a container that leaves, with Docker stopped behind it ([run](https://github.com/foggysteam/virtax-entry/actions/runs/52262040081), `test/leave.py`).
 
 ## Which programs
 
