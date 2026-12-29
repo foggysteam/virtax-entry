@@ -148,6 +148,8 @@ def trial(world, how, when, guard=True, late=False):
     program = sh(f"docker inspect -f '{{{{.State.Pid}}}}' {NAME}")
     move = subprocess.Popen([a.transplant, "move", NAME, *a.flags], env=env, stdout=log, stderr=log)
     trial.hit, trial.where = True, ""
+    trial.gone = trial.lost = trial.mended = False
+    trial.held = trial.new = 0
     if late:
         trial.hit, trial.where = strike(move, how, when)
     elif how in ("mid-dump", "mid-round"):
@@ -263,26 +265,27 @@ if a.steps:
 hows = ["worker", "mover and guard", "criu", "mid-dump", "mid-round", "all of it", "stop", "stop in a round", "stop in the last copy", "stop all of it", "the machine", "the agent"]
 hows = [h for h in hows if h.startswith(a.only)]
 world = World(workers=a.workers)
+# The first move on a server makes the disk that all machines start from. That downloads a system, which no try below has the time for.
+r = subprocess.run([a.transplant, "move", NAME, *a.flags, "--rehearse"], capture_output=True, text=True)
+if r.returncode:
+    raise SystemExit("the first rehearsal failed: " + r.stderr)
 if a.late:
-    # A move that nobody disturbs says how long the commit and what follows it take. Again the second one: see below.
-    for _ in range(2):
-        r = subprocess.run([a.transplant, "move", NAME, *a.flags, "--json"], capture_output=True, text=True)
-        if r.returncode:
-            raise SystemExit("the move failed: " + r.stderr)
-        sh(f"{a.transplant} forget {NAME} --yes")
-        done = json.loads(r.stdout)
-        drop(done["machine"])
-        world.clients.kill()
-        world = World(workers=a.workers)
+    # A move that nobody disturbs says how long the commit and what follows it take.
+    r = subprocess.run([a.transplant, "move", NAME, *a.flags, "--json"], capture_output=True, text=True)
+    if r.returncode:
+        raise SystemExit("the move failed: " + r.stderr)
+    sh(f"{a.transplant} forget {NAME} --yes")
+    done = json.loads(r.stdout)
+    drop(done["machine"])
+    world.clients.kill()
+    world = World(workers=a.workers)
     rest = sum(s["ms"] for s in done["steps"] if s["name"] in ("commit", "release")) / 1000
     print(f"the commit and the release take {rest * 1000:.0f} ms", flush=True)
     ways = ["worker", "mover and guard", "all of it", "the machine", "the agent"]
     plan += [(ways[i % len(ways)], rng.uniform(0, rest * 1.2), True, True) for i in range(a.late)]
 if a.random:
-    # One move that nobody disturbs says how long a move and its last copy take, so that the kills fall all over them. The
-    # second one: the first may also have to make the disk that all machines start from.
-    for _ in range(2):
-        r = subprocess.run([a.transplant, "move", NAME, *a.flags, "--rehearse", "--json"], capture_output=True, text=True)
+    # One move that nobody disturbs says how long a move and its last copy take, so that the kills fall all over them.
+    r = subprocess.run([a.transplant, "move", NAME, *a.flags, "--rehearse", "--json"], capture_output=True, text=True)
     if r.returncode:
         raise SystemExit("the rehearsal failed: " + r.stderr)
     took = {s["name"]: s["ms"] / 1000 for s in json.loads(r.stdout)["steps"]}
@@ -295,7 +298,7 @@ tally, hits, late_hits, failed, lost_machines, died, waits, requests = collectio
 for i, (how, when, guard, *late) in enumerate(plan):
     owner, wrong = trial(world, how, when, guard, bool(late))
     tally[owner] += 1
-    waits.append(getattr(trial, "held", 0))
+    waits.append(trial.held)
     label = when if how == "step" else f"{how} at the end, {trial.where}" if late else f"{how} at {when:.3f} s"
     if late and trial.hit:
         late_hits[f"{trial.where} -> {owner}"] += 1
