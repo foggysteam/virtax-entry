@@ -3,6 +3,7 @@
 #   outage.py restart    its Docker, the watcher and all of it start again after a move
 #   outage.py shop       a stack of docker compose, one of three moved, goes through what happens to a stack, two restarts among it
 #   outage.py off        a container leaves it, and then it is switched off for good
+#   outage.py away       a program of many processes moves to a machine that is far away
 #   outage.py alone      virtax is on it as well (ALONE=1 test/cluster-up.sh), and all of it starts again, twice
 # The first one goes there too, and then virtax and its machines lose their power with it.
 import json, os, shlex, signal, subprocess, sys, time
@@ -71,6 +72,17 @@ if sys.argv[1] == "power":
             said(r)
         old("out/transplant forget paper --yes")
         old("for m in $(vx machine list --json | jq -r '.machines[].id'); do vx machine stop $m --force --wait; vx machine remove $m --disks all; done; sleep 2")
+
+if sys.argv[1] == "away":
+    # All that goes to the old host comes later, by so many milliseconds. Its network card is a device of this host.
+    for later in sys.argv[2:] or ["0", "20"]:
+        if later != "0":
+            sh(f"modprobe sch_netem; tc qdisc replace dev old root netem delay {later}ms limit 100000")
+        rtt = subprocess.run(["ping", "-c", "3", "-q", OLD], capture_output=True, text=True).stdout.strip().splitlines()[-1]
+        print(f"      {later} ms later: {rtt}", flush=True)
+        r = old("python3 -u test/away.py")
+        said(r)
+        check(r.returncode == 0, f"test/away.py, {later} ms later")
 
 parts = {"restart": ("services", "asleep", "judge"), "shop": ("first", "second", "last"), "alone": ("first", "second", "last")}.get(sys.argv[1], ())
 if sys.argv[1] == "shop":
