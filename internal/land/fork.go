@@ -165,18 +165,26 @@ func (a *agent) nowFork(own string) error {
 }
 
 // forkNetwork begins again if one of its commands fails, as may happen in a machine that has just woken up on a busy host.
-func (a *agent) forkNetwork(ctx context.Context) (err error) {
-	a.now().over() // whoever is being connected by way of the old one begins again with the new one, and does not hold it up
+func (a *agent) forkNetwork(ctx context.Context) error {
+	return a.another(func() (err error) {
+		for range 5 {
+			if err = a.ownNetwork(ctx); err == nil || ctx.Err() != nil {
+				break
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+		return err
+	})
+}
+
+// another gives the container another network. Whoever is being connected by way of the old one begins again with the new one, and does not
+// hold it up.
+func (a *agent) another(network func() error) error {
+	a.now().over()
 	a.anew.Lock()
 	defer a.anew.Unlock()
 	a.network.Store(nil)
-	for range 5 {
-		if err = a.ownNetwork(ctx); err == nil || ctx.Err() != nil {
-			break
-		}
-		time.Sleep(200 * time.Millisecond)
-	}
-	return err
+	return network()
 }
 
 func (a *agent) ownNetwork(ctx context.Context) error {
@@ -268,10 +276,17 @@ func (a *agent) now() *oneNet {
 
 // connect takes a client that came straight to this machine to the container. In a machine that has just woken up nothing may be in its
 // memory yet, not even what the kernel needs for that, and on a busy server that can take seconds. So it has much patience: whoever is not
-// there at all refuses at once.
-func (a *agent) connect(address string) (net.Conn, error) {
+// there at all refuses at once. dialling has room for as many as may be connected at once.
+func (a *agent) connect(address string, dialling chan struct{}) (net.Conn, error) {
 	const patience = 20 * time.Second
-	for end := time.Now().Add(patience); ; time.Sleep(time.Millisecond) {
+	end := time.Now().Add(patience)
+	select {
+	case dialling <- struct{}{}:
+		defer func() { <-dialling }()
+	case <-time.After(patience):
+		return nil, errors.New("the program takes nobody, and too many wait for it")
+	}
+	for ; ; time.Sleep(time.Millisecond) {
 		a.anew.RLock()
 		n := a.now()
 		soon, enough := context.WithDeadline(n, end)

@@ -2,6 +2,7 @@ package land
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -218,6 +219,83 @@ func TestClientsWhileTheNetworkIsMade(t *testing.T) {
 		if err := <-answer; err != nil {
 			t.Errorf("a program that is slow, and its network made anew is %v: %v after %v", anew, err, time.Since(began))
 		}
+	}
+}
+
+// One port of the program takes nobody, and more wait for it than may. Clients of another port do not notice, and those get to know in time.
+func TestPortThatTakesNobody(t *testing.T) {
+	if os.Getuid() != 0 {
+		t.Skip("needs root")
+	}
+	if os.Getenv("FORKTEST") == "" {
+		const host = "forktest"
+		for _, ns := range []string{host, netns} {
+			defer run.Out(t.Context(), "ip", "netns", "del", ns)
+			if _, err := run.In(t.Context(), "netns add "+ns+"\n", "ip", "-batch", "-"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := run.Out(t.Context(), "ip", "-n", ns, "link", "set", "lo", "up"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cmd := exec.CommandContext(t.Context(), "ip", "netns", "exec", host, os.Args[0], "-test.run", "^"+t.Name()+"$")
+		cmd.Env = append(os.Environ(), "FORKTEST=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		return
+	}
+	var good net.Listener
+	var full int
+	if err := inside(func() (err error) {
+		if good, err = net.Listen("tcp4", "127.0.0.1:0"); err != nil {
+			return err
+		}
+		// Who comes to this one is not even refused.
+		fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM, 0)
+		if err == nil {
+			err = errors.Join(unix.Bind(fd, &unix.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}}), unix.Listen(fd, 0))
+		}
+		if err == nil {
+			var at unix.Sockaddr
+			at, err = unix.Getsockname(fd)
+			full = at.(*unix.SockaddrInet4).Port
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	go everyone(good, func(c net.Conn) { go io.Copy(c, c) })
+	port := good.Addr().(*net.TCPAddr).Port
+	a := &agent{ports: map[int]net.Listener{}, state: &state{Released: true}}
+	defer a.shutPorts()
+	if err := errors.Join(a.listen("127.0.0.1", port, "127.0.0.1"), a.listen("127.0.0.1", full, "127.0.0.1")); err != nil {
+		t.Fatal(err)
+	}
+	began, last := time.Now(), make(chan time.Duration, 600)
+	for range cap(last) {
+		c, err := net.Dial("tcp4", fmt.Sprintf("127.0.0.1:%d", full))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		go func() {
+			c.SetReadDeadline(began.Add(40 * time.Second))
+			c.Read(make([]byte, 1))
+			last <- time.Since(began)
+		}()
+	}
+	time.Sleep(500 * time.Millisecond)
+	soon := time.Now()
+	if err := asked(fmt.Sprintf("127.0.0.1:%d", port)); err != nil || time.Since(soon) > time.Second {
+		t.Errorf("the other port answered after %v: %v", time.Since(soon), err)
+	}
+	longest := time.Duration(0)
+	for range cap(last) - 2 { // the kernel itself takes one or two for it
+		longest = max(longest, <-last)
+	}
+	if longest > 25*time.Second {
+		t.Errorf("somebody waited %v for a program that takes nobody", longest)
 	}
 }
 

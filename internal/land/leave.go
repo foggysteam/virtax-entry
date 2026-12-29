@@ -213,6 +213,7 @@ func (a *agent) listen(host string, port int, ip string) error {
 		return err
 	}
 	a.ports[port] = l
+	dialling := make(chan struct{}, 256) // each who is being connected takes a thread for as long as it lasts. Clients of another port do not wait for that
 	go everyone(l, func(conn net.Conn) {
 		c := conn.(*net.TCPConn)
 		a.sure(c.LocalAddr())
@@ -223,9 +224,7 @@ func (a *agent) listen(host string, port int, ip string) error {
 		}
 		go func() {
 			defer a.direct.exit(c)
-			dialling <- struct{}{}
-			to, err := a.connect(fmt.Sprintf("%s:%d", ip, port))
-			<-dialling
+			to, err := a.connect(fmt.Sprintf("%s:%d", ip, port), dialling)
 			if err != nil {
 				if last, now := a.refused.Load(), time.Now().Unix(); now-last > 10 && a.refused.CompareAndSwap(last, now) {
 					fmt.Fprintf(os.Stderr, "transplant: a client of port %d was turned away: %v\n", port, err)
@@ -238,9 +237,6 @@ func (a *agent) listen(host string, port int, ip string) error {
 	})
 	return nil
 }
-
-// dialling bounds how many are being connected with the container at once. Each takes a thread for as long as it lasts.
-var dialling = make(chan struct{}, 256)
 
 // everyone accepts connections until the listener is closed. That one could not be accepted, for example because too many files
 // are open, must not keep out all who come later.

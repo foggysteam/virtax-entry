@@ -75,7 +75,7 @@ func (a *agent) startAgain(ctx context.Context) error {
 	if err := makeCgroup(s.Cgroup); err != nil {
 		return err
 	}
-	if err := network(ctx, s.Prepare, sysctls); err != nil {
+	if err := a.another(func() error { return network(ctx, s.Prepare, sysctls) }); err != nil {
 		return err
 	}
 	if s.apart() {
