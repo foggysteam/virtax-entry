@@ -224,11 +224,12 @@ func (a *agent) listen(host string, port int, ip string) error {
 		go func() {
 			defer a.direct.exit(c)
 			dialling <- struct{}{}
-			a.anew.RLock()
-			to, err := dialInside(fmt.Sprintf("%s:%d", ip, port))
-			a.anew.RUnlock()
+			to, err := a.connect(fmt.Sprintf("%s:%d", ip, port))
 			<-dialling
 			if err != nil {
+				if last, now := a.refused.Load(), time.Now().Unix(); now-last > 10 && a.refused.CompareAndSwap(last, now) {
+					fmt.Fprintf(os.Stderr, "transplant: a client of port %d was turned away: %v\n", port, err)
+				}
 				c.Close()
 				return
 			}

@@ -166,8 +166,10 @@ func (a *agent) nowFork(own string) error {
 
 // forkNetwork begins again if one of its commands fails, as may happen in a machine that has just woken up on a busy host.
 func (a *agent) forkNetwork(ctx context.Context) (err error) {
+	a.now().over() // whoever is being connected by way of the old one begins again with the new one, and does not hold it up
 	a.anew.Lock()
 	defer a.anew.Unlock()
+	a.network.Store(nil)
 	for range 5 {
 		if err = a.ownNetwork(ctx); err == nil || ctx.Err() != nil {
 			break
@@ -248,10 +250,44 @@ func (a *agent) openPorts() error {
 	return err
 }
 
+// oneNet lasts until the container gets another one.
+type oneNet struct {
+	context.Context
+	over context.CancelFunc
+}
+
+func (a *agent) now() *oneNet {
+	for {
+		if n := a.network.Load(); n != nil {
+			return n
+		}
+		ctx, over := context.WithCancel(context.Background())
+		a.network.CompareAndSwap(nil, &oneNet{ctx, over})
+	}
+}
+
+// connect takes a client that came straight to this machine to the container. In a machine that has just woken up nothing may be in its
+// memory yet, not even what the kernel needs for that, and on a busy server that can take seconds. So it has much patience: whoever is not
+// there at all refuses at once.
+func (a *agent) connect(address string) (net.Conn, error) {
+	const patience = 20 * time.Second
+	for end := time.Now().Add(patience); ; time.Sleep(time.Millisecond) {
+		a.anew.RLock()
+		n := a.now()
+		soon, enough := context.WithDeadline(n, end)
+		conn, err := dialInside(soon, address)
+		enough()
+		a.anew.RUnlock()
+		if err == nil || n.Err() == nil {
+			return conn, err
+		}
+	}
+}
+
 // dialInside connects from within the container's network namespace.
-func dialInside(address string) (conn net.Conn, err error) {
+func dialInside(ctx context.Context, address string) (conn net.Conn, err error) {
 	err = inside(func() (err error) {
-		conn, err = net.DialTimeout("tcp4", address, 3*time.Second)
+		conn, err = new(net.Dialer).DialContext(ctx, "tcp4", address)
 		return err
 	})
 	return conn, err

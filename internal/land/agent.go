@@ -49,6 +49,8 @@ type agent struct {
 	direct  direct
 	self    atomic.Pointer[string] // the address that it takes for its own
 	anew    sync.RWMutex           // held while the container's network is made anew. Whoever comes straight here waits for that
+	network atomic.Pointer[oneNet]
+	refused atomic.Int64 // when it was last said that a client was turned away
 	names   []io.Closer
 	known   atomic.Pointer[map[string][]string] // the containers that it finds by name, and where
 	left    *state                              // of a copy whose machine ended before it was released

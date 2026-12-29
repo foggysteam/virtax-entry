@@ -192,6 +192,33 @@ func TestClientsWhileTheNetworkIsMade(t *testing.T) {
 			t.Fatal("it does not know that it is a fork")
 		}
 	}
+
+	// The container's side does not answer for some seconds, as in a machine whose memory is still on its way. The client waits. And if the
+	// network is made anew while he waits, that does not wait for him.
+	in := func(script string) {
+		if _, err := run.In(t.Context(), script, "ip", "netns", "exec", netns, "nft", "-f", "-"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, anew := range []bool{false, true} {
+		in(fmt.Sprintf("table ip slow { chain in { type filter hook input priority 0; tcp dport %d tcp flags syn drop; }; }\n", port))
+		answer, began := make(chan error, 1), time.Now()
+		go func() { answer <- asked(net.JoinHostPort(own, strconv.Itoa(port))) }()
+		time.Sleep(200 * time.Millisecond)
+		if anew {
+			if err := a.forkNetwork(t.Context()); err != nil {
+				t.Error(err)
+			}
+			if took := time.Since(began); took > 2*time.Second {
+				t.Errorf("its network waited %v for a client", took)
+			}
+		}
+		time.Sleep(4 * time.Second)
+		in("delete table ip slow\n")
+		if err := <-answer; err != nil {
+			t.Errorf("a program that is slow, and its network made anew is %v: %v after %v", anew, err, time.Since(began))
+		}
+	}
 }
 
 // Somebody on the machine's network knows the container's address, and sends what is for it to the machine. That must not lead to a port
