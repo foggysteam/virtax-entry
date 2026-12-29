@@ -147,6 +147,7 @@ def silent_virtax():
     guard = subprocess.Popen([a.transplant, "move", "ledger"], env=os.environ | {"TRANSPLANT_HALT": "copy:before"}, stderr=subprocess.PIPE, text=True)
     pid = halted(guard)
     sh("systemctl kill -s STOP virtax-control")
+    time.sleep(0.4)  # the mover asks 0.3 s after it began to hold the program. A short pause can be over by then, and here it must not be
 
     def asks():
         for path in glob.glob(f"/proc/{pid}/task/*/children"):
