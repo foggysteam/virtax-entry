@@ -129,7 +129,12 @@ func writeSafely(path string, raw []byte) error {
 	if err := os.Rename(path+".new", path); err != nil {
 		return err
 	}
-	dir, err := os.Open(filepath.Dir(path))
+	return listed(filepath.Dir(path))
+}
+
+// listed returns when the disk has what was added to a directory, and taken from it.
+func listed(path string) error {
+	dir, err := os.Open(path)
 	if err != nil {
 		return err
 	}
@@ -208,6 +213,10 @@ func (c *container) remove() error {
 		if err := os.Remove(filepath.Join(c.dir(), name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
+	}
+	// A journal that is back after a power cut would take a container for moved that this host has nothing to do with any more.
+	if err := listed(c.dir()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 	return os.RemoveAll(c.dir())
 }
