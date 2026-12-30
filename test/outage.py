@@ -3,6 +3,7 @@
 #   outage.py restart    its Docker, the watcher and all of it start again after a move
 #   outage.py shop       a stack of docker compose, one of three moved, goes through what happens to a stack, two restarts among it
 #   outage.py off        a container leaves it, and then it is switched off for good
+#   outage.py left       a container leaves it, and in the next moment it loses its power
 #   outage.py away       a program of many processes moves to a machine that is far away
 #   outage.py alone      virtax is on it as well (ALONE=1 test/cluster-up.sh), and all of it starts again, twice
 # The first one goes there too, and then virtax and its machines lose their power with it.
@@ -71,6 +72,22 @@ if sys.argv[1] == "power":
         if r.returncode:
             said(r)
         old("out/transplant forget paper --yes")
+        old("for m in $(vx machine list --json | jq -r '.machines[].id'); do vx machine stop $m --force --wait; vx machine remove $m --disks all; done; sleep 2")
+
+if sys.argv[1] == "left":
+    for n in range(int((sys.argv[2:] or ["4"])[0])):
+        r = old("docker run -d --name ledger --restart unless-stopped -p 7000:7000 -v /root/transplant/test/ledger.py:/ledger.py:ro python:3.13-alpine python -u /ledger.py")
+        id = r.stdout.strip()[-64:]
+        check(r.returncode == 0, f"a container of that name starts: {id[:12]} {r.stderr.strip()[-300:]}")
+        time.sleep(2)
+        r = old("out/transplant move ledger 2>&1 && out/transplant open ledger --from 10.200.0.1 2>&1 && out/transplant leave ledger --quiet-for 1s 2>&1")
+        check(r.returncode == 0, "it moves and leaves: " + r.stdout.strip().splitlines()[-1])
+        before = boot()
+        old("echo b > /proc/sysrq-trigger")
+        again(before)
+        r = old("docker ps -aq --no-trunc; ls /var/lib/docker/containers; ls /var/lib/transplant; docker ps -a")
+        check(id not in r.stdout, f"after the power cut Docker does not know it any more: {r.stdout.split()}")
+        old("systemctl stop docker.socket docker; rm -rf /var/lib/docker/containers/*; systemctl start docker")  # for the next try, if it does
         old("for m in $(vx machine list --json | jq -r '.machines[].id'); do vx machine stop $m --force --wait; vx machine remove $m --disks all; done; sleep 2")
 
 if sys.argv[1] == "away":
