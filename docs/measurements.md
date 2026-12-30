@@ -21,7 +21,7 @@ The whole move takes longer, while the program goes on: 27, 28 and 29 seconds fo
 
 **Larger databases** moved once each, in the same way: a Postgres stood still for 1.24 seconds with 2 GiB in its shared buffers, for 1.54 with 4 GiB ([run](https://github.com/foggysteam/virtax-entry/actions/runs/52407816431), whose 5 GiB did not fit into virtax's storage), and for 2.51 with 5 GiB ([run](https://github.com/foggysteam/virtax-entry/actions/runs/52413047544)). Clients waited for up to 1.27, 1.57 and 2.53 seconds. The last one took 11 minutes, because the copy of its 10 GiB of files gave way to a busy disk. The original and its machine share the runner's 16 GiB of memory until the end.
 
-**Between two real servers** the only numbers so far are from 27 December, with older code and without a log that you could open: two rented machines with 4 processors each. The demo's Postgres stood still for 0.69 seconds there, and one with 4 GiB in its shared buffers for 1.61.
+**Between two real servers** (30 December, this version): two rented machines with 4 processors each, virtax alone on one of them, and the old server a virtual machine on the other. That is not a run that you can open, but the commands are the same. The demo's Postgres stood still for 0.68 and 0.67 seconds in two takes, and none of the 37,907 and 27,724 payments was lost, through a killed move, three forks, a sleep, a way back, and an old server that was switched off. The video is drawn from the first. The programs of `test/real.py` stood still for 0.35 to 0.58 seconds, and a Postgres for 0.93 with 1 GiB in its shared buffers, for 1.19 with 2, and for 1.48 with 4.
 
 ## Killed at every moment
 
