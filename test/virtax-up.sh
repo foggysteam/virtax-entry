@@ -3,7 +3,7 @@
 # Only for a server you can throw away: virtax has no uninstall. Writes ./virtax.env for the tests.
 set -euo pipefail
 trap 'echo "virtax-up.sh: line $LINENO failed: $BASH_COMMAND" >&2' ERR
-version=${VIRTAX_VERSION:-0.1.24}; base=https://storage.googleapis.com/virtax-releases; dir=${VIRTAX_DIR:-$HOME/virtax}
+version=${VIRTAX_VERSION:-0.1.28}; base=https://storage.googleapis.com/virtax-releases; dir=${VIRTAX_DIR:-$HOME/virtax}
 pool=${POOL:-12}   # GiB
 # virtax keeps 20 GiB of the disk free for itself. Below that a machine hangs at its first write, without a reason.
 room() { [ "$(df -BG --output=avail / | tail -1 | tr -dc 0-9)" -ge $((pool + 22)) ]; }

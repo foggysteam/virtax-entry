@@ -7,7 +7,7 @@
 # Only for a host you can throw away. Writes ./virtax.env for the tests.
 set -euo pipefail
 trap 'echo "cluster-up.sh: line $LINENO failed: $BASH_COMMAND" >&2' ERR
-here=$(cd "$(dirname "$0")" && pwd); version=${VIRTAX_VERSION:-0.1.24}; base=https://storage.googleapis.com/virtax-releases; dir=${VIRTAX_DIR:-$HOME/virtax}
+here=$(cd "$(dirname "$0")" && pwd); version=${VIRTAX_VERSION:-0.1.28}; base=https://storage.googleapis.com/virtax-releases; dir=${VIRTAX_DIR:-$HOME/virtax}
 net=10.200.0; subsystem=nqn.2026-12.dev.transplant:pool; nguid=$(cat /proc/sys/kernel/random/uuid)
 mkdir -p "$dir" ~/.ssh ~/.local/bin; cd "$dir"
 image=https://cloud-images.ubuntu.com/releases/26.04/release; image_file=ubuntu-26.04-server-cloudimg-amd64.img
