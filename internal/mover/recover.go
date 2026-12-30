@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -744,5 +745,22 @@ func (j *journal) letGo(ctx context.Context) error {
 		}
 	}
 	os.RemoveAll(c.scratch())
+	written(ctx)
 	return c.remove()
+}
+
+// written waits until what was removed is gone from this host's disks too. If the power fails before that, Docker finds its record of the old copy
+// again, without its files, and stumbles over it. The journal goes after that, because as long as it is there, recover puts such things right.
+// A disk that is that slow holds up nobody for longer: it is a program of its own, so nobody has to wait for its end.
+func written(ctx context.Context) {
+	sync, done := exec.Command("sync"), make(chan error, 1)
+	if sync.Start() != nil {
+		return
+	}
+	go func() { done <- sync.Wait() }()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	case <-time.After(20 * time.Second):
+	}
 }

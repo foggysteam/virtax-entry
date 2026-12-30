@@ -253,6 +253,18 @@ func TestFits(t *testing.T) {
 			t.Log(err)
 		}
 	}
+	// What its neighbours have in swap stays there, however much it is. What they have in memory counts for the limit that they share.
+	for _, x := range []struct {
+		swap, limit, theirs int64
+		good                bool
+	}{{0, 0, 10, true}, {10, 0, 10, true}, {10, 100, 70, true}, {10, 100, 95, false}, {0, 100, 95, true}} {
+		stat := "anon %d\nkernel 0\nshmem 0\nswapcached 0\nslab_reclaimable 0\n"
+		set(c.Cgroup, map[string]string{"memory.max": "max", "memory.swap.current": strconv.FormatInt(x.swap*mib, 10), "memory.stat": fmt.Sprintf(stat, 5*mib)})
+		set("some.slice", map[string]string{"memory.max": strconv.FormatInt(x.limit*mib, 10), "memory.swap.current": strconv.FormatInt(1<<50, 10), "memory.stat": fmt.Sprintf(stat, x.theirs*mib)})
+		if err := c.fits(); (err == nil) != x.good {
+			t.Errorf("with neighbours, %+v: %v", x, err)
+		}
+	}
 }
 
 // What processes have in common here, each has for itself in the machine. That must not be more than it may have there.

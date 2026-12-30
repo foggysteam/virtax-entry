@@ -198,35 +198,40 @@ func examine(ctx context.Context, name string, copyShared bool) (*container, err
 // those that were on this host's disk. If that is more than the container may have, the kernel ends the program, and it is the original that
 // ends then. So this is asked before each round.
 func (c *container) fits() error {
-	// The groups above it may have a limit too.
-	for at := filepath.Join(cgroups, c.Cgroup); len(at) > len(cgroups); at = filepath.Dir(at) {
-		number := func(name string) int64 { // 0 also for "max", and if there is no such file
-			raw, _ := os.ReadFile(filepath.Join(at, name))
-			n, _ := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
-			return n
-		}
+	own := filepath.Join(cgroups, c.Cgroup)
+	number := func(at, name string) int64 { // 0 also for "max", and if there is no such file
+		raw, _ := os.ReadFile(filepath.Join(at, name))
+		n, _ := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+		return n
+	}
+	in := func(at string) map[string]int64 {
 		stat := map[string]int64{}
 		raw, _ := os.ReadFile(filepath.Join(at, "memory.stat"))
 		for line := range strings.Lines(string(raw)) {
 			name, value, _ := strings.Cut(strings.TrimSpace(line), " ")
 			stat[name], _ = strconv.ParseInt(value, 10, 64)
 		}
-		out := number("memory.swap.current") - stat["swapcached"]
-		if out <= 0 {
-			continue // it all fits already, and CRIU itself takes next to nothing
-		}
-		most, needs := number("memory.max"), stat["anon"]+stat["shmem"]+stat["kernel"]-stat["slab_reclaimable"]+out+4<<20
+		return stat
+	}
+	out := number(own, "memory.swap.current") - in(own)["swapcached"]
+	if out <= 0 {
+		return nil // it is all in memory already, and CRIU itself takes next to nothing
+	}
+	// The groups above it may have a limit too. What their other members have in swap stays there.
+	for at := own; len(at) > len(cgroups); at = filepath.Dir(at) {
+		stat := in(at)
+		most, needs := number(at, "memory.max"), stat["anon"]+stat["shmem"]+stat["kernel"]-stat["slab_reclaimable"]+out+4<<20
 		if most > 0 && needs > most {
 			enough := needs>>20 + 1
-			how := fmt.Sprintf("docker update --memory %dm --memory-swap %dm %s", enough, max(enough, (most+number("memory.swap.max"))>>20), c.Name)
-			if at != filepath.Join(cgroups, c.Cgroup) {
+			how := fmt.Sprintf("docker update --memory %dm --memory-swap %dm %s", enough, max(enough, (most+number(at, "memory.swap.max"))>>20), c.Name)
+			if at != own {
 				how = "the limit is in " + at
 			}
 			return fmt.Errorf("while %s is copied, all of its memory has to be in memory at once, and %s of it is in swap. That takes %s, and it may have %s. Beyond that the kernel would end it. So give it more first: %s", c.Name, size(out), size(needs), size(most), how)
 		}
-		if free := available(); free > 0 && out > free*3/4 {
-			return fmt.Errorf("while %s is copied, all of its memory has to be in memory at once, and %s of it is in swap. This host has only %s free", c.Name, size(out), size(free))
-		}
+	}
+	if free := available(); free > 0 && out > free*3/4 {
+		return fmt.Errorf("while %s is copied, all of its memory has to be in memory at once, and %s of it is in swap. This host has only %s free", c.Name, size(out), size(free))
 	}
 	return nil
 }
