@@ -71,23 +71,23 @@ An open connection cannot be told to go on at another address. So after a move a
 5. The database sleeps, with `psql` connected. The next question from `psql` wakes it.
 6. Somebody runs an `UPDATE` without a `WHERE`. The database goes back to the point before it, and the `psql` from step 1 is still connected.
 
-This is what the move and the sleep look like, cut from [a run](https://github.com/foggysteam/virtax-entry/actions/runs/52391194100):
+This is what the move and the sleep look like, cut from [a run](https://github.com/foggysteam/virtax-entry/actions/runs/52670447045):
 
 ```
 $ transplant move transplant-demo-db-1
-   1.50s  machine transplant-demo-db-1-9c047c at 10.127.238.240, kernel 6.18.66
-  14.57s  files: 463 MiB while it runs
-  15.46s  memory, round 1: 145 MiB, with a stop of 71 ms
+   1.61s  machine transplant-demo-db-1-1bde30 at 10.127.235.33, kernel 6.18.66
+   7.54s  files: 460 MiB while it runs
+   8.47s  memory, round 1: 139 MiB, with a stop of 82 ms
           ...
-  15.89s  memory, round 4: 8.0 MiB, with a stop of 60 ms
-  16.97s  moved: 18 processes, held still for 509 ms
-ok    the same Postgres, never restarted, now on the kernel of machine mch_4a310b3539060716689f
-ok    psql is still in its open transaction: server process 101, transaction 1502
+   8.88s  memory, round 4: 7.9 MiB, with a stop of 71 ms
+   9.68s  moved: 18 processes, held still for 631 ms
+ok    the same Postgres, never restarted, now on the kernel of machine mch_f3d872fdfa9e33ab5922
+ok    psql is still in its open transaction: server process 100, transaction 1488
 ok    and commits it: "written before the move"
 ok    no connection broke, and no payment failed
-ok    the shop had 21484 payments confirmed, and the database has exactly as many: none lost, none made twice
+ok    the shop had 17161 payments confirmed, and the database has exactly as many: none lost, none made twice
 
 $ transplant sleep transplant-demo-db-1
-   6.23s  transplant-demo-db-1 sleeps, after 6.2 s, with 1 connection open. The first packet that says anything wakes it
-ok    psql asks something, which wakes it, and has its answer from server process 101 after 0.3 s
+   3.42s  transplant-demo-db-1 sleeps, after 3.4 s, with 1 connection open. The first packet that says anything wakes it
+ok    psql asks something, which wakes it, and has its answer from server process 100 after 0.4 s
 ```
