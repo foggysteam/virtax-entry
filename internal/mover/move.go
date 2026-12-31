@@ -332,7 +332,7 @@ func (m *move) run(ctx context.Context) error {
 		return err
 	}
 	say("files: %s while it runs", size(m.r.FilesBytes[0]))
-	if m.r.FilesWhole > 256<<20 {
+	if m.r.FilesWhole > muchWhole {
 		say("  %s of them in large files, which have to be read again while it stands still, because this host cannot tell what is written to them", size(m.r.FilesWhole))
 	}
 
@@ -348,15 +348,14 @@ func (m *move) run(ctx context.Context) error {
 				}
 				// A database that writes its memory to its disk just now makes that a long pass, and a long pass leaves much of
 				// both for the pause. Then all of it once more, and the rounds need some of the memory that was fetched.
-				now := m.r.FilesBytes[len(m.r.FilesBytes)-1]
-				if !worthMore(now, before) || try == mostTries {
+				if !m.filesWorthMore(before) || try == mostTries {
 					return nil
 				}
-				before = now
+				before = m.lastFiles()
 				if err := m.settleFiles(ctx); err != nil {
 					return err
 				}
-				if err := m.agent.Call(ctx, "spend", wire.Warm{Bytes: 256 << 20}, nil); err != nil {
+				if err := m.agent.Call(ctx, "spend", wire.Warm{Bytes: c.Memory/8 + 256<<20}, nil); err != nil {
 					return err
 				}
 			}
@@ -657,12 +656,20 @@ func (m *move) settleFiles(ctx context.Context) error {
 		if err := m.sendFiles(ctx); err != nil {
 			return err
 		}
-		now := m.r.FilesBytes[len(m.r.FilesBytes)-1]
-		if !worthMore(now, before) || pass == mostPasses {
+		if !m.filesWorthMore(before) || pass == mostPasses {
 			return nil
 		}
-		before = now
+		before = m.lastFiles()
 	}
+}
+
+// lastFiles is how much the last pass over the files sent.
+func (m *move) lastFiles() int64 { return m.r.FilesBytes[len(m.r.FilesBytes)-1] }
+
+// filesWorthMore says whether another pass would leave less for the pause. Large files that have to be read as a whole each time
+// are read in the pause anyway, and one more time before it would only take long.
+func (m *move) filesWorthMore(before int64) bool {
+	return m.r.FilesWhole <= muchWhole && worthMore(m.lastFiles(), before)
 }
 
 // worthMore says whether files should be copied once more after a pass that sent so many bytes, and one before it.
@@ -674,6 +681,7 @@ const (
 	mostRounds = 8
 	fewBytes   = 64 << 20 // of files, not worth another pass
 	mostPasses = 5
+	muchWhole  = 256 << 20
 	mostTries  = 3
 )
 
