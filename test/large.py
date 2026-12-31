@@ -1,6 +1,6 @@
 # How long a large Postgres stands still: its shared buffers are filled, and a shop pays into it 300 times a second. Every
 # number is a real move. The books have to balance afterwards. Runs as root on the old host.
-#   large.py [--sizes 1,2,4] [--writes] [--clients 20] [--transplant PATH] -- FLAGS FOR transplant move
+#   large.py [--sizes 1,2,4] [--writes | --checkpoint 5min] [--clients 20] [--transplant PATH] -- FLAGS FOR transplant move
 import argparse, json, os, re, subprocess, sys, time
 
 from moves import drop, sh
@@ -9,6 +9,7 @@ here = os.path.dirname(os.path.abspath(__file__))
 p = argparse.ArgumentParser()
 p.add_argument("--sizes", default="1,2,4", help="GiB of shared_buffers")
 p.add_argument("--writes", action="store_true", help="it writes what has changed in its tables to the disk all the time, and not once an hour")
+p.add_argument("--checkpoint", default="60min", help="how often it writes all that has changed to the disk, spread over nine tenths of that time. With 5min that falls into the move")
 p.add_argument("--clients", type=int, default=20)
 p.add_argument("--transplant", default=os.path.join(here, "..", "out", "transplant"))
 p.add_argument("flags", nargs="*")
@@ -19,7 +20,7 @@ psql = lambda sql: sh(f"docker exec bank-client psql -h bank -qAtXc \"{sql}\"")
 
 for size in map(int, a.sizes.split(",")):
     sh("docker rm -fv bank bank-client bank-shop; docker volume rm bank; docker network create bank", check=False)
-    sh(f"docker run -d --name bank --network bank --shm-size {size + 1}g -v bank:/var/lib/postgresql -e POSTGRES_HOST_AUTH_METHOD=trust {IMAGE} -c shared_buffers={size}GB -c max_connections=300 -c max_wal_size=8GB -c checkpoint_timeout={'30s' if a.writes else '60min'}")
+    sh(f"docker run -d --name bank --network bank --shm-size {size + 1}g -v bank:/var/lib/postgresql -e POSTGRES_HOST_AUTH_METHOD=trust {IMAGE} -c shared_buffers={size}GB -c max_connections=300 -c max_wal_size=8GB -c checkpoint_timeout={'30s' if a.writes else a.checkpoint}")
     sh(f"docker run -d --init --name bank-client --network bank -e PGUSER=postgres {IMAGE} sleep infinity")
     while sh("docker exec bank-client pg_isready -h bank -q && echo yes", check=False) != "yes":
         time.sleep(0.5)
