@@ -323,7 +323,7 @@ func (m *move) run(ctx context.Context) error {
 		}
 	}
 	err = watched(ctx, "files", func() error {
-		if err := m.sendFiles(ctx); err != nil {
+		if err := m.settleFiles(ctx); err != nil {
 			return err
 		}
 		return <-warmed
@@ -339,11 +339,27 @@ func (m *move) run(ctx context.Context) error {
 	last := 0
 	if !m.NoPrecopy {
 		err = watched(ctx, "memory", func() error {
-			last, err = m.sendMemory(ctx)
-			if err != nil {
-				return err
+			for before, try := int64(math.MaxInt64), 1; ; try++ {
+				if last, err = m.sendMemory(ctx, last); err != nil {
+					return err
+				}
+				if err := m.sendFiles(ctx); err != nil {
+					return err
+				}
+				// A database that writes its memory to its disk just now makes that a long pass, and a long pass leaves much of
+				// both for the pause. Then all of it once more, and the rounds need some of the memory that was fetched.
+				now := m.r.FilesBytes[len(m.r.FilesBytes)-1]
+				if !worthMore(now, before) || try == mostTries {
+					return nil
+				}
+				before = now
+				if err := m.settleFiles(ctx); err != nil {
+					return err
+				}
+				if err := m.agent.Call(ctx, "spend", wire.Warm{Bytes: 256 << 20}, nil); err != nil {
+					return err
+				}
 			}
-			return m.sendFiles(ctx)
 		})
 		if err != nil {
 			return err
@@ -634,26 +650,47 @@ func (m *move) sendFiles(ctx context.Context) error {
 	return nil
 }
 
+// settleFiles copies the files while the container runs, then again what was written meanwhile, until that is little or does
+// not get less.
+func (m *move) settleFiles(ctx context.Context) error {
+	for before, pass := int64(math.MaxInt64), 1; ; pass++ {
+		if err := m.sendFiles(ctx); err != nil {
+			return err
+		}
+		now := m.r.FilesBytes[len(m.r.FilesBytes)-1]
+		if !worthMore(now, before) || pass == mostPasses {
+			return nil
+		}
+		before = now
+	}
+}
+
+// worthMore says whether files should be copied once more after a pass that sent so many bytes, and one before it.
+func worthMore(now, before int64) bool { return now > fewBytes && now < before/4*3 }
+
 const (
 	page       = 4096
 	fewPages   = 8 << 20 / page // not worth another round
 	mostRounds = 8
+	fewBytes   = 64 << 20 // of files, not worth another pass
+	mostPasses = 5
+	mostTries  = 3
 )
 
 // sendMemory copies the memory while the container runs, then again what it wrote meanwhile, until a round is small or does
-// not get smaller. It returns the number of the round that is left for the pause.
-func (m *move) sendMemory(ctx context.Context) (int, error) {
+// not get smaller. It begins with round first, and returns the number of the round that is left for the pause.
+func (m *move) sendMemory(ctx context.Context, first int) (int, error) {
 	ctx, over := m.j.Machine.whileUp(ctx) // each round holds the program for a moment, and that should not get long because nobody answers
 	defer over()
 	before, topped := ckpt.Dumped{}, false
-	for round := 0; ; round++ {
+	for round := first; ; round++ {
 		d, err := m.dump(ctx, round, false)
 		if err != nil {
 			return 0, err
 		}
 		m.r.Rounds = append(m.r.Rounds, Round{d.Pages, float64(d.FrozenUS) / 1000})
 		m.Say("memory, round %d: %s, with a stop of %.0f ms", round+1, size(int64(d.Pages)*page), float64(d.FrozenUS)/1000)
-		if d.Pages <= fewPages || round+1 >= mostRounds || round > 0 && d.Pages > before.Pages*3/4 {
+		if d.Pages <= fewPages || round-first+1 >= mostRounds || round > first && d.Pages > before.Pages*3/4 {
 			if topped {
 				return round + 1, nil
 			}

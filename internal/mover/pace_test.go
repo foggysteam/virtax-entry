@@ -46,3 +46,24 @@ func TestPace(t *testing.T) {
 		t.Errorf("20 MiB at 100 MiB a second took %v", took)
 	}
 }
+
+// The first three are the passes over the files of a Postgres that wrote 5 GiB of its memory to its disk during the move.
+func TestWorthMore(t *testing.T) {
+	const mib = 1 << 20
+	for _, x := range []struct {
+		now, before int64
+		want        bool
+	}{
+		{6467 * mib, 1 << 62, true},
+		{4320 * mib, 6467 * mib, true},
+		{562 * mib, 4320 * mib, true},
+		{30 * mib, 562 * mib, false},
+		{30 * mib, 1 << 62, false},
+		{500 * mib, 562 * mib, false}, // it writes as fast as it is copied
+		{4320 * mib, 100 * mib, false},
+	} {
+		if got := worthMore(x.now, x.before); got != x.want {
+			t.Errorf("%d MiB after %d: %v", x.now/mib, x.before/mib, got)
+		}
+	}
+}
