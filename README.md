@@ -60,7 +60,7 @@ Files and memory are copied while the program works, then again only what has ch
 
 **Without a server:** fork this repository, open *Actions* and allow workflows there, choose *demo* and press *Run workflow*. It installs virtax on GitHub's machine and runs the whole demo there, in 5 to 7 minutes.
 
-**On a virtax server with Docker:** `demo/run.sh`
+**On a virtax server with Docker:** `demo/run.sh` (tested with virtax 0.1.24 and [0.1.28](docs/measurements.md#on-virtax-0128))
 
 [Usage](docs/usage.md) has the other ways, all commands, and what to do about Docker Compose.
 
